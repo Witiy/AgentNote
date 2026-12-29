@@ -20,6 +20,10 @@ UNITS=/etc/systemd/system
 BIN=${1:-/usr/local/bin/caddy}
 [[ $BIN == /* && -f $BIN && -x $BIN ]] || fail '请提供 Caddy 可执行文件的绝对路径。'
 cd -- "$(dirname -- "$0")/.."
+SOURCE=$PWD
+python3 -IB deploy/release.py check
+[[ ! -e /usr/local/bin/agentnote && ! -L /usr/local/bin/agentnote && ! -e /var/lib/agentnote-manager ]] \
+    || fail '已有维护命令或版本记录，请核对安装环境。'
 server_files=(server/{access,admin,app,database,models,prefs,push}.py server/requirements.txt)
 web_files=(web/{index.html,app.js,style.css,sw.js,manifest.webmanifest,icon.svg,icon-192.png,icon-512.png})
 for item in "${server_files[@]}" "${web_files[@]}" deploy/{render.py,Caddyfile.in,agentnote.service,agentnote-https.service}; do
@@ -66,6 +70,7 @@ read -rp '确认已核对地址和源代码。输入 INSTALL 继续 > ' confirma
 
 # Installation is deliberately split into public files and private state.
 install -d -m 0755 "$APP" "$APP/server" "$APP/web" "$ETC"
+install -m 0644 VERSION "$APP/VERSION"
 install -m 0644 "${server_files[@]}" "$APP/server/"
 install -m 0644 "${web_files[@]}" "$APP/web/"
 install -m 0755 "$BIN" "$APP/caddy"
@@ -90,6 +95,7 @@ chmod -R u=rwX,go=rX "$APP/.venv"
 runuser -u agentnote -- env AGENTNOTE_HOME="$DATA" "$APP/.venv/bin/python" -IB \
     "$APP/server/admin.py" init --email="$email"
 read -rp '请保存上方两把令牌，按回车启动服务。' _
+"$APP/.venv/bin/python" -IB "$SOURCE/deploy/manager.py" server init
 systemctl enable --now agentnote.service
 curl --noproxy '*' --retry 12 --retry-delay 1 --retry-connrefused --max-time 4 \
     --silent --show-error --fail http://127.0.0.1:8765/healthz

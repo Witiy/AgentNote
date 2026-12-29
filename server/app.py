@@ -18,8 +18,9 @@ from pydantic import UUID4
 
 os.umask(0o077)
 config = load()
-WEB = Path(__file__).resolve().parents[1] / "web"
-VERSION = "0.2"
+ROOT = Path(__file__).resolve().parents[1]
+WEB = ROOT / "web"
+VERSION = (ROOT / "VERSION").read_text(encoding="ascii").strip()
 access = Access(config)
 AGENT = access.require("agent")
 PHONE = access.require("phone")

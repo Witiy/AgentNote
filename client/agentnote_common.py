@@ -16,7 +16,13 @@ class AgentNoteError(RuntimeError):
 
 
 def config_file():
-    return Path.home() / ".config" / "agentnote" / "client.json"
+    # The original per-user installer registered this exact runtime directory.
+    # Keep its credential isolated even when another client is installed.
+    legacy = Path.home() / ".local" / "share" / "agentnote-school"
+    name = (
+        "agentnote-school" if Path(__file__).resolve().parent == legacy.resolve() else "agentnote"
+    )
+    return Path.home() / ".config" / name / "client.json"
 
 
 def origin(value):

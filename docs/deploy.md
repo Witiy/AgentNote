@@ -49,10 +49,10 @@ sudo install -m 0755 "$HOME/caddy" /usr/local/bin/agentnote-caddy
 /usr/local/bin/agentnote-caddy version
 ```
 
-在 GitHub 项目主页选择 **Code → Download ZIP**，上传到服务器后解压，进入包含 `server/`、`web/` 和 `deploy/` 的项目根目录。也可以运行以下命令获取源码。
+在 GitHub 项目主页切换到 **stable**，选择 **Code → Download ZIP**，上传到服务器后解压，进入包含 `server/`、`web/` 和 `deploy/` 的项目根目录。也可以运行以下命令获取源码。
 
 ```bash
-git clone https://github.com/Witiy/AgentNote.git
+git clone --branch stable https://github.com/Witiy/AgentNote.git
 cd AgentNote
 ```
 
@@ -124,9 +124,11 @@ sudo -u agentnote env AGENTNOTE_HOME=/var/lib/agentnote \
   /opt/agentnote/.venv/bin/python -IB /opt/agentnote/server/admin.py init --email '替换为自己的邮箱'
 ```
 
-保存令牌后，执行 `sudo systemctl enable --now agentnote agentnote-https` 并从第 4 步继续。
+保存令牌后，回到本次安装使用的源码根目录，执行 `sudo /opt/agentnote/.venv/bin/python -IB deploy/manager.py server init`，然后执行 `sudo systemctl enable --now agentnote agentnote-https` 并从第 4 步继续。
 
 ## 6. 运维和升级
+
+以下路径适用于公开版安装。原离线包使用另一套解释器和代理配置，请按[旧版迁移与维护](upgrade.md)操作。不要在运行目录执行 Git 拉取或再次初始化。
 
 ### 更改允许的发送端
 
@@ -155,22 +157,15 @@ umask 077
 out="/root/agentnote-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 trap 'systemctl start agentnote agentnote-https' EXIT
 systemctl stop agentnote-https agentnote
-tar -C / -czf "$out" opt/agentnote etc/agentnote var/lib/agentnote var/lib/agentnote-https \
+tar -C / -czf "$out" opt/agentnote etc/agentnote var/lib/agentnote var/lib/agentnote-https var/lib/agentnote-manager usr/local/bin/agentnote \
     etc/systemd/system/agentnote.service etc/systemd/system/agentnote-https.service
 tar -tzf "$out" >/dev/null
 printf '%s\n' "$out"
 BACKUP
 ```
 
-首次安装脚本只处理空白主机。后续请把新版源码解压到另一目录，检查变更和迁移说明，再备份。若只改变了 Python 或网页文件，**依赖、目录结构、服务单元、配置和数据格式均保持兼容**，可以从新版源码根目录更新。
+### 日常更新
 
-```bash
-sudo bash -eu <<'UPDATE'
-systemctl stop agentnote-https agentnote
-install -m 0644 server/{access,admin,app,database,models,prefs,push}.py /opt/agentnote/server/
-install -m 0644 web/{index.html,app.js,style.css,sw.js,manifest.webmanifest,icon.svg,icon-192.png,icon-512.png} /opt/agentnote/web/
-systemctl start agentnote agentnote-https
-UPDATE
-```
+首次安装会登记本机版本。先执行 `sudo /usr/local/bin/agentnote status`，查看目标版本和发布记录。执行 `sudo /usr/local/bin/agentnote update` 后按提示确认。更新通过后请按第 4 步从外部网络复测。撤销时执行 `sudo /usr/local/bin/agentnote rollback`。详细说明见[迁移与回退](upgrade.md)。
 
-按第 4 步复测。兼容版本回退时，使用旧源码再执行同样的文件更新，保留升级后收到的回复。遇到依赖变更、文件移除或数据库迁移，遵循该版本的迁移说明。若需使用完整快照恢复，请先另存当前数据，避免丢失备份后收到的消息。更换主机时仅在可信环境恢复应用数据和密钥，按新系统重新创建虚拟环境，不要跨系统直接复用 Python 虚拟环境。
+恢复整机备份之前，请另存当前数据，避免丢失备份后收到的消息。更换主机时只在可信环境恢复应用数据和密钥，按新系统重新创建虚拟环境，不要跨系统直接复用 Python 虚拟环境。

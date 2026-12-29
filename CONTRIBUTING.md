@@ -47,3 +47,21 @@ python3 -m venv .venv
 ## 提交前
 
 检查 `git diff --check` 和 `git diff --cached`。不要提交令牌、服务器真实地址、订阅端点、私钥或消息数据。示例请使用保留地址和虚构内容。涉及数据边界的改动请更新 [SECURITY.md](SECURITY.md)。涉及用户操作的改动同步更新 [README](README.md) 和对应指南。持续集成配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)。
+
+## 发布一个兼容更新
+
+开发用 `main`，安装和更新使用 `stable`。稳定分支只推进到已经审查、CI 全部通过且明确发布的提交。不自动把每次推送部署到用户机器。请为两条分支启用符合团队需要的审核及写入限制。
+
+1. 修改程序后，在仓库根运行 `python3 -IB deploy/release.py build`，提交更新后的 `RELEASE.json`。CI 会核对清单。只改文档不用重建。
+2. 发布前把 `VERSION` 改为更高的三段数字版本，在 CHANGELOG 记录兼容范围与迁移说明，再生成清单。先验证旧实例升级、旧客户端互通、新装以及回退。更新器当前只支持格式 1，依赖、文件清单、存储格式和回退逻辑必须兼容。非兼容版本请先提供专门的迁移说明及工具。
+3. 将发布提交合入 `main`。查看对应提交的 GitHub Actions 检查结果。仅在通过后，从干净的开发副本按下列步骤推进 `stable`。确认命令中的提交与检查结果完全一致，不要强制推送。
+
+```bash
+git fetch origin main stable
+git log -1 --oneline origin/main
+git diff --stat origin/stable..origin/main
+git show origin/main:VERSION
+git push origin refs/remotes/origin/main:refs/heads/stable
+```
+
+必要时在同一提交另建版本标签，更新器只跟随 `stable`。一旦发布，请用更高的版本修复，不要复用同一个版本号改变文件内容。修改文件清单时同步检查 `deploy/release.py`、两个更新模块、首次安装器和迁移回归测试。派生仓库请在首次分发前设置 `deploy/release.py` 中的 `REPO`、重新生成清单，并建立自己的稳定分支。

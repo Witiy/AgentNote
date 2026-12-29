@@ -1,4 +1,4 @@
-"""AgentNote 0.2. Never issue Codex decisions or forward transcript data."""
+"""AgentNote hooks never issue Codex decisions or forward transcript data."""
 
 import hmac
 import json

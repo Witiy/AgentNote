@@ -115,7 +115,10 @@ class Fixture:
             return route.fulfill(status=401, json={})
         if path == "/api/inbox":
             data = dict(
-                items=self.items, settings_revision=self.prefs["revision"], vapid_key="ZmFrZQ"
+                items=self.items,
+                settings_revision=self.prefs["revision"],
+                vapid_key="ZmFrZQ",
+                version=(ROOT / "VERSION").read_text(encoding="ascii").strip(),
             )
         elif path == "/api/preferences":
             if req.method == "POST":
@@ -153,6 +156,14 @@ def smoke(page, screenshots):
     page.fill("#token", "example")
     page.click("#loginSubmit")
     page.wait_for_selector("#quickState")
+    # An upgraded home-screen app should recognize the remembered v0.2 key.
+    page.evaluate("""() => {
+        sessionStorage.clear();
+        localStorage.setItem("agentnote.phone", "example");
+    }""")
+    page.reload()
+    page.wait_for_selector("#quickState")
+    assert not fixture.actions
     assert "×3" in page.inner_text("#cards")
     page.click(".choice:first-child")
     page.mouse.move(0, 0)
@@ -164,6 +175,7 @@ def smoke(page, screenshots):
     assert page.locator("article:visible").count() == 1
     page.click("#settings")
     page.wait_for_selector("#prefs")
+    assert page.inner_text("footer") == "AgentNote · v" + (ROOT / "VERSION").read_text().strip()
     if screenshots:
         page.mouse.move(0, 0)
         page.screenshot(path=directory / "settings.png")

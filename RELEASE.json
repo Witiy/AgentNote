@@ -1,0 +1,33 @@
+{
+  "files": {
+    "VERSION": "d915cc95d6ca8f47ae297713ed46d4e5c5d99ddd29fc3c61e263bdf305f2b5b0",
+    "client/agentnote_common.py": "4be94d5d1ff1a76a512dde2d76fe5b68e57eebe46802cea07a0311888b704c00",
+    "client/agentnote_hook.py": "e1358c66a86c10eaa0899df551d768b91c8c522dc483d24da97f44de9ccb6332",
+    "client/agentnote_mcp.py": "ada1d41133bee86203095a1f574b5ed8529da4938b11663dfc078d35b9691c11",
+    "client/manage.py": "7cc284b0bb9f309cbdeaa2bc224cfcfc53de412cecdd90a5072e3cc4fa94748f",
+    "client/requirements.txt": "47d33b50bb38601f200fab9c1b9c7213ad3f6e81db6412903cc37f5a4b094bfa",
+    "deploy/client_update.py": "97f7ff4acf005a716d398f0d02916edfa3b12d50770a894d86d0d0a09b6a1f2a",
+    "deploy/manager.py": "af4644672c2f932541517bf557a7d8c5837a286e7f29d06ad8e8b254c69a3aa8",
+    "deploy/release.py": "cb669bc32cbd1718cd96d32d383ba02afda01656d4a13711734a15c41b537ef1",
+    "deploy/server_update.py": "97e5fb3cc305b487c8b132cca5d6b08856a7d832b27c9bc18c59eb3fa87f1db2",
+    "deploy/ship.py": "5fb19cee0806ea190bafaf7c42c266df0949b77f22663b528cd64b22aca71d67",
+    "server/access.py": "46b5c0470c43f2b853edc6307f1aff7b53e3502d1d32c192a5f4b0e1a45113bd",
+    "server/admin.py": "0a9daa40e8fc7860bc8cabe9216023946d97966c171c6327e8c0cfd1b0e64a9e",
+    "server/app.py": "7adba051ad010a6b67565cf38df6e8ea630c6953385b39c7392454901285d8fc",
+    "server/database.py": "5ebcd8eca38eb028a638d3b369b1a37576bf9e4232334ce5a50cd47a5d00e02f",
+    "server/models.py": "68412403ec0823814d8b44a13c07acbaa018a48924c9d3173229c278e10f8b84",
+    "server/prefs.py": "5a094699edcc78c123386c6d2cac99507d04940ba0195910f8373edd43925d7d",
+    "server/push.py": "9052291600b547c3e125d20217806c92ac6399b111f36adb03672042baffaf66",
+    "server/requirements.txt": "4b1d8dbb11b1307352a9c31d6df78a147a32e4ff9d559d80edab9f01d585c24e",
+    "web/app.js": "ccf06c87755892930e62b704d767d0e367d719e1920a54393b638a154323a373",
+    "web/icon-192.png": "ffc1d47fb5e73500f7a9c52d3070902ca3827cc276c5c7b6acaac78d02f43576",
+    "web/icon-512.png": "155db0870b530a8907a6c16cdaf63ea401917c58c115ec18a9ed03d557b7ee62",
+    "web/icon.svg": "d44604c75513ae4e7a016e06b12f5bb98e7fe6df2894200ce2688c2de783a7ec",
+    "web/index.html": "08d913e36c700959fd7edb2b92c3076fc0f7156b976f19d415e44a122719ca1d",
+    "web/manifest.webmanifest": "d793a49ad60d86b5de3fdcd866f45c6a57c057fc6ddd412952cd7327447bba06",
+    "web/style.css": "2ff75af3debd7dd98b4fc7432307ae64d6136eceb09a2a00acd70219f463d3f9",
+    "web/sw.js": "8e6b07333e0d2d30f0a2ddca99f7bb9d13e1090d4ff351ce006ab98e353e2e98"
+  },
+  "format": 1,
+  "version": "0.3.0"
+}

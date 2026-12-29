@@ -19,12 +19,18 @@
 
 **权限申请只提醒。** 在原 Codex 客户端完成审批。AgentNote 不提供远程终端，不执行手机回复，也不会唤醒已经退出的 Codex 会话。
 
+## 已经安装过 AgentNote？
+
+**v0.3.0** 提供[旧版迁移、更新与回退](docs/upgrade.md)。原离线服务器和学校客户端可以保留现有运行时及密钥。先在云端预检，再迁移客户端。已经迁移的用户可用 `sudo /usr/local/bin/agentnote status` 和 `~/.local/bin/agentnote-client status` 分别检查稳定版。更新需要手动确认。
+
+一台公网服务器可以承载独立的收件箱。需要和同学分别收发消息时，请先看[共享服务器与隐私隔离](docs/sharing.md)。
+
 ## 先在电脑上试一遍
 
 在 Linux 或 macOS 上准备 Python 3.11 或 3.12，已有源码时直接在项目根目录从第三行开始。以下演示无需公网服务器、Codex 账号或 iPhone。
 
 ```bash
-git clone https://github.com/Witiy/AgentNote.git
+git clone --branch stable https://github.com/Witiy/AgentNote.git
 cd AgentNote
 python3 -m venv .venv
 .venv/bin/python -m pip install -r server/requirements.txt -r client/requirements.txt
@@ -43,7 +49,7 @@ python3 -m venv .venv
 | 2 | [iPhone](docs/iphone.md) | iOS 16.4+，Safari 添加到主屏幕，从图标打开。用 `an_phone_` 令牌登录，订阅本机推送，测试锁屏提醒 |
 | 3 | [运行 Codex 的机器](docs/codex.md) | 用 `an_agent_` 令牌配置并注册 MCP，发出真实问题，验证手机回复。按需启用两个 Hook |
 
-推荐使用 Debian 12 或 Ubuntu 24.04 的独立 systemd 环境。默认 TCP 8443 提供 HTTPS，TCP 80 用于申请和续签证书。可选择标准 HTTPS 端口 443。后端 8765 始终只监听本机。已有同名服务的主机请先阅读[维护和升级说明](docs/deploy.md)，不要在原安装上重复初始化。
+推荐使用 Debian 12 或 Ubuntu 24.04 的独立 systemd 环境。默认 TCP 8443 提供 HTTPS，TCP 80 用于申请和续签证书。可选择标准 HTTPS 端口 443。后端 8765 始终只监听本机。已有同名服务的主机请先阅读[维护和升级说明](docs/upgrade.md)，不要在原安装上重复初始化。
 
 ### 第一个 Codex 测试
 
@@ -95,7 +101,7 @@ sequenceDiagram
 | [server/](server/) | FastAPI 路由、角色鉴权、SQLite、通知规则和 Web Push |
 | [web/](web/) | 无构建步骤的 PWA、Service Worker、手机通知设置 |
 | [client/](client/) | MCP stdio 服务、Hook、配置和注册命令 |
-| [deploy/](deploy/) | 首次安装脚本、配置生成器、Caddy 和 systemd 模板 |
+| [deploy/](deploy/) | 首次安装、版本管理、备份与回退、Caddy 和 systemd 模板 |
 | [tests/](tests/) | 自动化测试、浏览器交互和本地 HTTPS 测试 |
 
 [开发与测试](CONTRIBUTING.md) · [HTTP 和 MCP 接口](docs/api.md) · [安全说明](SECURITY.md) · [版本记录](CHANGELOG.md)

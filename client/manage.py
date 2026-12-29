@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -91,8 +92,12 @@ def configure():
         ) from None
     source = input("设备简称（1 至 40 字）  ").strip()
     code, data = api(url, "/api/version")
+    version = data.get("version")
     require(
-        code == 200 and data.get("version") == "0.2", f"未找到 AgentNote 0.2 服务，HTTP {code}。"
+        code == 200
+        and isinstance(version, str)
+        and re.fullmatch(r"0\.(?:2|3\.(?:0|[1-9][0-9]{0,5}))", version),
+        f"需要兼容的 AgentNote 服务（0.2 或 0.3.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)

@@ -1,0 +1,348 @@
+"""In-place AgentNote maintenance. The active application and private state live outside this tool."""
+
+import argparse
+import contextlib
+import fcntl
+import importlib
+import json
+import os
+import re
+import shlex
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def atomic(path, data, mode=0o600):
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+            file.flush()
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        os.replace(tmp, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def store(path, data):
+    atomic(path, (json.dumps(data, sort_keys=True) + "\n").encode())
+
+
+def directory(path, private=True, create=True):
+    if create:
+        path.mkdir(mode=0o700 if private else 0o755, parents=True, exist_ok=True)
+    info = path.lstat()
+    require(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.getuid()
+        and not info.st_mode & (0o077 if private else 0o022),
+        f"请核对目录的属主和权限 {path}",
+    )
+
+
+@contextlib.contextmanager
+def lock(root):
+    directory(root)
+    with os.fdopen(
+        os.open(root / "lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "wb"
+    ) as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("已有维护任务在运行。") from None
+        yield
+
+
+def confirm(word, yes):
+    if yes:
+        return
+    require(sys.stdin.isatty(), "请在交互终端核对目标并确认。")
+    require(input(f"输入 {word} 继续 > ") == word, "已取消。")
+
+
+class Manager:
+    def __init__(self, role):
+        self.role = role
+        self.module = importlib.import_module(role + "_update")
+        if role == "server":
+            self.root = Path("/var/lib/agentnote-manager")
+            self.command = Path("/usr/local/bin/agentnote")
+        else:
+            self.root = Path.home() / ".local/share/agentnote-manager"
+            self.command = Path.home() / ".local/bin/agentnote-client"
+
+    @property
+    def pending(self):
+        return self.root / "pending.json"
+
+    @property
+    def state(self):
+        return self.root / "state.json"
+
+    def current(self):
+        if not self.state.exists():
+            return {}
+        state = json.loads(self.state.read_bytes())
+        if state:
+            require(state["role"] == self.role, "维护记录与本机角色不匹配。")
+            release.version(state["version"])
+        return state
+
+    def status(self, offline):
+        if self.pending.exists():
+            print("检测到中断的操作，请先核对并执行 rollback。")
+        state = self.current()
+        print("本机版本", state.get("version", "尚未纳入管理或已回退到旧安装"))
+        if state.get("backup"):
+            print("可回退备份", self.root / "backups" / state["backup"])
+        if state and not self.pending.exists():
+            self.installed_files(state["files"])
+        print(self.module.status())
+        if not offline:
+            try:
+                sha, meta = release.latest()
+                print(f"稳定版 v{meta['version']} · {sha[:12]}")
+                if state and release.version(state["version"]) < release.version(meta["version"]):
+                    print("可运行 update 安装。")
+            except Exception:
+                print("无法确认 GitHub 稳定版本。本机状态检查已完成。")
+
+    def command_check(self):
+        # Do not replace an unrelated program or follow a dangling symlink.
+        if os.path.lexists(self.command.parent):
+            directory(self.command.parent, private=False, create=False)
+        marker = b"#!/bin/sh\n# AgentNote manager v1\n"
+        if os.path.lexists(self.command):
+            st = self.command.lstat()
+            require(
+                stat.S_ISREG(st.st_mode)
+                and st.st_uid == os.getuid()
+                and not st.st_mode & 0o022
+                and self.command.read_bytes().startswith(marker),
+                f"命令路径已被占用 {self.command}",
+            )
+        return marker
+
+    def launcher(self, source, meta):
+        directory(self.command.parent, private=False)
+        marker = self.command_check()
+        tools = self.root / (
+            "tools-" + release.digest(json.dumps(meta, sort_keys=True).encode())[:16]
+        )
+        directory(tools)
+        for name in ("manager.py", "release.py", self.role + "_update.py"):
+            item = "deploy/" + name
+            content = release.read(source, item)
+            require(release.digest(content) == meta["files"][item], "维护工具内容发生变化。")
+            atomic(tools / name, content)
+        argv = [sys.executable, "-IB", str(tools / "manager.py"), self.role]
+        atomic(self.command, marker + f'exec {shlex.join(argv)} "$@"\n'.encode(), 0o700)
+
+    def installed_files(self, hashes):
+        if self.role == "server":
+            for key in release.SERVER:
+                require(
+                    release.digest(release.read(self.module.APP, key)) == hashes[key],
+                    f"本机文件与受管版本不一致 {key}，请先核对修改。",
+                )
+
+        else:
+            target = self.module.installation()
+            for key in release.CLIENT:
+                data, _ = self.module.read(target.root / Path(key).name)
+                require(
+                    data is not None and release.digest(data) == hashes[key],
+                    f"客户端文件与受管版本不一致 {key}，请先核对修改。",
+                )
+
+    def change(self, source, action, yes=False, dry_run=False, sha=None):
+        # Use exactly the bytes we validated, even if the local checkout changes mid-flight.
+        source = source.resolve()
+        with tempfile.TemporaryDirectory(prefix="agentnote-stage-") as temp:
+            staged = Path(temp)
+            for name in (release.MANIFEST, *release.PAYLOAD):
+                dest = staged / name
+                dest.parent.mkdir(mode=0o700, exist_ok=True)
+                dest.write_bytes(release.read(source, name))
+            meta = release.verify(staged)
+            self._change(staged, meta, action, yes, dry_run, sha)
+
+    def _change(self, source, meta, action, yes, dry_run, sha):
+        self.command_check()
+        before = self.current()
+        number = meta["version"]
+        print(f"{self.role} · {before.get('version', '原安装')} → {number}")
+        require(not self.pending.exists(), "上次操作中断，请先核对并执行 rollback。")
+        if before:
+            self.installed_files(before["files"])
+            if before["version"] == number:
+                require(
+                    before["files"] == meta["files"], "相同版本号对应不同内容，请先核对发布记录。"
+                )
+                print(self.module.status())
+                print("已经是这个版本，未改写。")
+                return
+            require(
+                release.version(number) > release.version(before["version"]),
+                "降级请使用 rollback。",
+            )
+        if action == "init":
+            require(not before, "已纳入管理，请使用 update。")
+            self.installed_files(meta["files"])
+        else:
+            print(self.module.check(source))
+            if dry_run:
+                print("预检完成。未安装、未重启。")
+                return
+            print(
+                "将创建私有备份。"
+                + (
+                    "两项 AgentNote 服务将短暂停机。"
+                    if self.role == "server"
+                    else "请先退出运行中的 Codex。"
+                )
+            )
+            confirm("UPDATE", yes)
+        with lock(self.root):
+            require(
+                self.current() == before and not self.pending.exists(), "状态已变化，请重新检查。"
+            )
+            require(release.verify(source) == meta, "源码在检查期间发生变化。")
+            if before:
+                self.installed_files(before["files"])
+            self.launcher(source, meta)
+            state = {"role": self.role, "version": number, "files": meta["files"], "commit": sha}
+            if action == "init":
+                if self.role == "client":
+                    self.module.adopt(source)
+            else:
+                directory(self.root / "backups")
+                backup = Path(
+                    tempfile.mkdtemp(prefix="before-" + number + "-", dir=self.root / "backups")
+                )
+                store(backup / "previous.json", before)
+                state["backup"] = backup.name
+                store(self.pending, {"backup": backup.name})
+                print("备份目录", backup, flush=True)
+                try:
+                    self.module.apply(source, backup)
+                except BaseException:
+                    if not (backup / "failed-restore").exists():
+                        self.pending.unlink()
+                    raise
+            store(self.state, state)
+            self.pending.unlink(missing_ok=True)
+        print(f"已安装 v{number} · {self.command} status")
+        if self.role == "client":
+            print("请重新打开 Codex，在 /hooks 核对原来的通知规则。")
+
+    def rollback(self, yes=False):
+        with lock(self.root):
+            state = (
+                json.loads(self.pending.read_bytes()) if self.pending.exists() else self.current()
+            )
+            name = state.get("backup", "")
+            require(re.fullmatch(r"before-[0-9.]+-[a-z0-9_]+", name), "当前没有可用的回退记录。")
+            backup = self.root / "backups" / name
+            require(
+                not backup.is_symlink() and (backup / "previous.json").is_file(), "找不到回退记录。"
+            )
+            before = json.loads((backup / "previous.json").read_bytes())
+            print("回退目标", before.get("version", "接管前的安装"), "·", backup)
+            confirm("ROLLBACK", yes)
+            if (backup / "ready").exists():
+                store(self.pending, {"backup": name})
+                self.module.rollback(backup)
+            else:
+                require(self.pending.exists() and self.current() == before, "缺少有效的回退快照。")
+                print("操作在备份阶段中断，未切换应用。")
+            store(self.state, before)
+            self.pending.unlink(missing_ok=True)
+            print("回退完成。保留当前数据和维护命令。")
+            if self.role == "client":
+                print("请重启 Codex。")
+
+    def online(self, yes, dry_run):
+        sha, meta = release.latest()
+        print(f"稳定版 v{meta['version']} · https://github.com/{release.REPO}/commit/{sha}")
+        before = self.current()
+        require(not self.pending.exists(), "上次操作中断，请先核对并执行 rollback。")
+        if before and release.version(meta["version"]) <= release.version(before["version"]):
+            self.installed_files(before["files"])
+            require(
+                meta["version"] != before["version"] or meta["files"] == before["files"],
+                "同一版本的发布内容已变化，拒绝更新。",
+            )
+            print("没有更新的稳定版本。")
+            return
+        with tempfile.TemporaryDirectory(prefix="agentnote-release-") as td:
+            source = Path(td)
+            release.download(source, sha, meta)
+            if dry_run:
+                print("已核验远程包，未执行其中的代码。完整本机预检请使用受信任的 --source 目录。")
+                return
+            # The client probe imports the staged client. Require consent before that import.
+            print("请审查上述提交。确认后将执行本机预检、备份和更新。")
+            confirm("UPDATE", yes)
+            self.change(source, "update", yes=True, sha=sha)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("role", choices=["server", "client"])
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("status").add_argument("--offline", action="store_true")
+    commands.add_parser("init", help="登记已安装的同版程序")
+    for name in ("migrate", "update", "rollback"):
+        command = commands.add_parser(name)
+        command.add_argument("--yes", action="store_true", help="已审核并确认操作")
+        if name != "rollback":
+            command.add_argument("--dry-run", action="store_true")
+            command.add_argument("--source", type=Path, help="可信的本地发布目录")
+    args = parser.parse_args()
+    require(sys.version_info >= (3, 11), "请使用 Python 3.11 或更高版本。")
+    os.umask(0o077)
+    require(
+        (args.role == "server") == (os.getuid() == 0),
+        "服务端请使用 root，客户端请使用 Codex 账号。",
+    )
+    if args.role == "server":
+        os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    mgr = Manager(args.role)
+    if args.action == "status":
+        mgr.status(args.offline)
+    elif args.action == "init":
+        mgr.change(release.ROOT, "init")
+    elif args.action == "rollback":
+        mgr.rollback(args.yes)
+    elif args.action == "update" and args.source is None:
+        mgr.online(args.yes, args.dry_run)
+    else:
+        mgr.change(args.source or release.ROOT, args.action, args.yes, args.dry_run)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, EOFError) as exc:
+        sys.exit(f"停止。{exc}")
+    except KeyboardInterrupt:
+        sys.exit("操作被中断，请核对 status。")
+    except Exception as exc:
+        sys.exit(f"操作失败（{type(exc).__name__}），请检查本机环境、备份及 status。")

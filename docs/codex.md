@@ -2,12 +2,14 @@
 
 在**实际运行 Codex CLI 的机器**上操作。比如你从 Mac 通过 SSH 登录 Linux 运行 Codex，下面的命令就应该在 Linux 里执行。发送端只向自己的 AgentNote 服务发出请求，无需开放入站端口。
 
+已经注册旧客户端时，请先按[迁移指南](upgrade.md)确认原安装。下列步骤用于新安装。
+
 ## 1. 准备
 
 - 准备 Linux 或 macOS、Python 3.11+、可用的 `codex` 命令，以及服务端初始化时生成的 `an_agent_` 发送端令牌。手机端令牌只留在手机上。
 - 确保发送端可以直接连接服务 HTTPS 地址。如果服务限制了发送端网络，先在服务端允许这台机器访问外网时使用的出口 IP。
-- 使用自己的普通账号，在**可信、固定、只有自己能改写**的仓库副本中执行命令。Codex 将直接运行这里的代码。不要从共享可写目录、其他项目的临时副本或未经审核的分支注册 Hook。更新仓库前请审查改动。
-- 如果这台机器尚无项目，请先执行 `git clone https://github.com/Witiy/AgentNote.git` 和 `cd AgentNote`。以下命令都从仓库根目录执行。有多个 Python 版本时，把第一条命令的 `python3` 换成合适的解释器。若系统缺少 `venv`，请安装对应 Python 版本的 venv 组件。
+- 使用自己的普通账号，在**可信、固定、只有自己能改写**的仓库副本中执行命令。Codex 将直接运行这里的代码。不要从共享可写目录、其他项目的临时副本或未经审核的分支注册 Hook。安装副本只用于运行。开发与发布请使用另一份独立副本。
+- 如果这台机器尚无项目，请先执行 `git clone --branch stable https://github.com/Witiy/AgentNote.git` 和 `cd AgentNote`。以下命令都从仓库根目录执行。有多个 Python 版本时，把第一条命令的 `python3` 换成合适的解释器。若系统缺少 `venv`，请安装对应 Python 版本的 venv 组件。
 
 ```bash
 python3 -m venv .venv
@@ -32,6 +34,7 @@ HTTPS 证书需要受当前 Python 信任。客户端直连，不跟随重定向
 ```bash
 .venv/bin/python -I client/manage.py register
 codex mcp list
+.venv/bin/python -IB deploy/manager.py client init
 ```
 
 看到已启用的 `agentnote` 后，重启 Codex CLI。注册使用 Codex 自带的 `mcp add` 命令。如果已存在指向其他路径的同名注册，工具会停止。先检查原注册，确定不再使用后才能移除。MCP 注册本身不会在每轮结束时自动提醒。
@@ -82,6 +85,8 @@ codex mcp list
 随后验证 Codex 真实触发。在 iPhone 的通知设置里把「回合结束」改成「推送」并保存，确认没有全局静音或定时免打扰。距离上次同类测试超过 60 秒后，在新会话中输入“只回答 OK，不调用任何工具”。保持会话打开，检查手机。模拟测试通过但没有真实提醒时，在 `/hooks` 检查信任状态与命令路径，确认 CLI 版本支持异步 Hook。
 
 ## 4. 维护与卸载
+
+用 `~/.local/bin/agentnote-client status` 检查版本和注册。升级和回退请按[维护指南](upgrade.md)操作。更新后重新启动 Codex。以下 `client/manage.py` 命令只管理注册与配置。
 
 `status` 只检查本地配置和 Codex 注册，不能验证网络、推送订阅或 Hook 信任。HTTP 401 时检查发送端令牌，403 时检查服务端允许的出口地址，429 时稍后再试。出现证书问题请修复服务证书、机器时间或本机 CA 配置，不要关闭证书校验。
 

@@ -208,6 +208,7 @@ async function sync() {
     if (key !== revision) return;
     items = result.items;
     vapid = result.vapid_key;
+    if (result.version) document.querySelector('footer').textContent = 'AgentNote · v' + result.version;
     $('intro').hidden = true;
     $('inbox').hidden = !$('panel').hidden;
     if (

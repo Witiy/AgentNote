@@ -117,7 +117,9 @@ class ServerTest(unittest.TestCase):
 
     def test_roles_and_proxy_boundary(self):
         self.assertEqual(self.c.get("/healthz").json(), {"ok": True})
-        self.assertEqual(self.c.get("/api/version").json()["version"], "0.2")
+        version = (SERVER.parent / "VERSION").read_text(encoding="ascii").strip()
+        self.assertEqual(self.c.get("/api/version").json(), {"version": version})
+        self.assertEqual(self.c.get("/api/inbox", headers=self.phone).json()["version"], version)
         self.assertEqual(self.c.get(PREFS).status_code, 403)
         self.assertEqual(self.c.get(PREFS, headers=self.agent).status_code, 401)
         for headers, status in [
