@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#f4f6f3" />
+    <title>AgentNote · 收件箱</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <section id="intro">
+        <div class="brand"><img src="/icon.svg" alt="" width="36" height="36" />AgentNote</div>
+        <h1>连接收件箱</h1>
+        <p class="lead">接收 Agent 通知，回复正在等待你的问题。</p>
+        <form id="login">
+          <label for="token">手机端令牌</label>
+          <input
+            type="password"
+            id="token"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            required
+            placeholder="粘贴手机端令牌"
+          />
+          <label class="check"
+            ><input id="remember" type="checkbox" />在这台私人设备上保持登录</label
+          >
+          <button id="loginSubmit" class="solid" type="submit">连接</button>
+        </form>
+        <p class="tip">
+          在 iPhone 的 Safari 里轻点「分享」→「添加到主屏幕」。从主屏幕打开并登录即可设置推送。
+        </p>
+      </section>
+      <section id="inbox" hidden>
+        <header>
+          <div class="brand"><img src="/icon.svg" alt="" width="32" height="32" />AgentNote</div>
+          <button id="settings" aria-controls="panel">
+            <span data-icon="sliders"></span>通知设置
+          </button>
+        </header>
+        <div class="row">
+          <h1>收件箱</h1>
+          <button id="refresh" aria-label="刷新收件箱">
+            <span data-icon="refresh"></span>
+            <span id="clock">刷新</span>
+          </button>
+        </div>
+        <button id="quickState" hidden aria-controls="panel">
+          <span data-icon="bell"></span><span id="effective"></span><span data-icon="next"></span>
+        </button>
+        <nav aria-label="消息筛选">
+          <button id="all" aria-pressed="true">全部消息</button
+          ><button id="pending" aria-pressed="false">待回复 <span id="count">0</span></button>
+        </nav>
+        <p id="offline" role="status" hidden>同步失败。请检查连接后刷新。</p>
+        <div id="cards"></div>
+        <section id="empty" class="sheet" hidden>
+          <span data-icon="inbox"></span>
+          <p></p>
+        </section>
+      </section>
+
+      <section id="panel" hidden aria-labelledby="panelTitle">
+        <div class="bar">
+          <button id="back"><span data-icon="prev"></span>收件箱</button>
+          <h1 id="panelTitle" tabindex="-1">通知设置</h1>
+          <button id="save" class="solid" disabled>保存</button>
+        </div>
+        <div id="prefError" role="alert" hidden>
+          <span id="prefHint"></span><button id="retry">重新加载</button>
+        </div>
+        <p id="loading" role="status">正在读取服务器设置…</p>
+        <fieldset id="prefs" hidden>
+          <legend class="sr">所有订阅设备的通知偏好</legend>
+          <section class="sheet control">
+            <div class="pair">
+              <span class="badge" data-icon="bell"></span>
+              <div>
+                <h2 id="masterLabel">全局推送</h2>
+                <p id="masterHint">控制所有已订阅设备的提醒</p>
+              </div>
+              <button
+                id="master"
+                role="switch"
+                aria-labelledby="masterLabel"
+                aria-describedby="masterHint"
+                aria-checked="true"
+              ></button>
+            </div>
+            <div id="muted" class="notice" hidden></div>
+          </section>
+          <div class="subhead">
+            <h2>快捷模式</h2>
+            <span id="chosen"></span>
+          </div>
+          <div class="presets" id="presets" role="group" aria-label="一键应用分类设置"></div>
+          <div class="subhead"><h2>消息分类</h2></div>
+          <div class="sheet list" id="categories"></div>
+          <p class="note">
+            推送会保留消息并提醒你。静默只存入收件箱。关闭后不再接收该类新消息，历史消息不受影响。
+          </p>
+          <p id="askWarning" class="notice" role="status" hidden>
+            关闭主动提问后，新问题不会进入收件箱，你也无法在手机上回复。
+          </p>
+
+          <div class="subhead">
+            <h2>免打扰</h2>
+            <span>北京时间 · UTC+8</span>
+          </div>
+          <div class="sheet quiet">
+            <div class="row">
+              <h3>暂停推送</h3>
+              <button id="resume" class="plain" hidden>取消暂停</button>
+            </div>
+            <div class="pills" role="group" aria-label="暂停时长">
+              <button data-pause="30">30 分钟</button><button data-pause="60">1 小时</button
+              ><button data-pause="morning">至明早 8 点</button>
+            </div>
+            <p id="paused" class="note" role="status"></p>
+            <div class="pair divided">
+              <div>
+                <h3 id="quietLabel">每日定时免打扰</h3>
+                <p>可跨午夜，时段内不推送</p>
+              </div>
+              <button
+                id="quiet"
+                role="switch"
+                aria-labelledby="quietLabel"
+                aria-checked="false"
+              ></button>
+            </div>
+            <div id="times" hidden>
+              <label>开始<input type="time" id="start" required /></label>
+              <span data-icon="next"></span>
+              <label>结束<input type="time" id="end" required /></label>
+            </div>
+          </div>
+
+          <div class="sheet pair">
+            <div>
+              <h3 id="dedupLabel">合并重复通知</h3>
+              <p id="dedupInfo"></p>
+            </div>
+            <button
+              id="dedup"
+              role="switch"
+              aria-checked="true"
+              aria-labelledby="dedupLabel"
+              aria-describedby="dedupInfo"
+            ></button>
+          </div>
+        </fieldset>
+
+        <div class="subhead"><h2>当前设备</h2></div>
+        <section id="device" class="sheet">
+          <h3>系统推送</h3>
+          <p id="pushInfo" class="lead">正在检查订阅状态…</p>
+          <div class="buttons">
+            <button id="enable" class="solid" hidden>订阅本机推送</button>
+            <button id="testPush" class="solid" hidden>测试推送</button>
+            <button id="disable" hidden>取消本机订阅</button>
+          </div>
+        </section>
+        <button id="logout">退出登录</button>
+        <footer>AgentNote · v0.2</footer>
+      </section>
+
+      <div role="status" id="message" hidden></div>
+      <noscript>请启用 JavaScript 后打开收件箱。</noscript>
+    </main>
+  </body>
+</html>

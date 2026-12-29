@@ -1,0 +1,56 @@
+{
+	admin off
+	__SNI__
+	grace_period 8s
+	servers {
+		protocols h1 h2
+		max_header_size 16KB
+		timeouts {
+			read_header 10s
+			read_body 20s
+			write 45s
+			idle 45s
+		}
+	}
+}
+
+https://__HOST__:__PORT__ {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			__PROFILE__
+			disable_tlsalpn_challenge
+		}
+	}
+	@assets {
+		method GET HEAD
+		path / /index.html /app.js /style.css /sw.js /manifest.webmanifest /icon.svg /icon-192.png /icon-512.png
+	}
+	@api {
+		method GET POST
+		path /api/* /healthz
+	}
+	route {
+		header -Server
+		request_body {
+			max_size 32768
+		}
+		# The backend enforces sender CIDRs, token roles and throttling.
+		# Always replace this field with the peer seen by this listener.
+		reverse_proxy @api 127.0.0.1:8765 {
+			header_up X-AgentNote-Peer {http.request.remote.host}
+		}
+		handle @assets {
+			root * /opt/agentnote/web
+			header {
+				Cache-Control "no-store"
+				X-Content-Type-Options "nosniff"
+				Referrer-Policy "no-referrer"
+				X-Frame-Options "DENY"
+				Content-Security-Policy "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data:; worker-src 'self'"
+			}
+			file_server
+		}
+		respond 403
+	}
+}

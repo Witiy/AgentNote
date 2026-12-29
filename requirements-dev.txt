@@ -1,0 +1,3 @@
+-r server/requirements.txt
+-r client/requirements.txt
+ruff==0.17.8

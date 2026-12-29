@@ -1,0 +1,29 @@
+[Unit]
+Description=AgentNote inbox
+After=network.target
+
+[Service]
+Type=simple
+User=agentnote
+Group=agentnote
+WorkingDirectory=/opt/agentnote
+StateDirectory=agentnote
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/agentnote
+Environment=AGENTNOTE_HOME=/var/lib/agentnote
+Environment=AGENTNOTE_PROXY=1
+EnvironmentFile=/etc/agentnote/server.env
+ExecStart=/opt/agentnote/.venv/bin/python -IB -m uvicorn app:app --app-dir /opt/agentnote/server --host 127.0.0.1 --port 8765 --workers 1 --no-proxy-headers --no-access-log --no-server-header
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

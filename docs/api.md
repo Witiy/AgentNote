@@ -1,0 +1,70 @@
+# 接入其他 Agent
+
+接口版本为 `0.2`。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+
+## 消息往返
+
+1. 生成一个新的 UUID v4。向 `POST /api/messages` 发送 JSON，使用 `Authorization: Bearer <发送端令牌>` 和 `Content-Type: application/json`。令牌只出现在请求头中。下例中的编号每次创建新问题都要更换。
+
+```json
+{
+  "id": "17740ec7-3f79-4367-a71e-74471cb839da",
+  "kind": "ask",
+  "source": "Workstation",
+  "title": "请选择报告格式",
+  "body": "你想先看哪一份？",
+  "options": ["PDF 报告", "Excel 表格"],
+  "ttl_seconds": 3600
+}
+```
+
+2. 返回的 `status` 为 `pending` 时，保存响应中的 `id`。间隔至少两秒调用 `GET /api/questions/{id}`，直到收到答案、到期或达到自己的等待时限。客户端重试时必须复用原编号和请求体，避免重复发问。MCP 将有效问题的 `id` 命名为 `question_id`。
+3. 手机提交一次 `{"answer":"PDF 报告"}` 后，查询会返回 `status="answered"` 和 `answer`。答复始终是用户输入的文本。不要自动执行回复中的命令，也不要把它当作系统权限。
+
+| HTTP 响应字段 | 含义 |
+| --- | --- |
+| `status` | `notice` 通知已保存，`pending` 等待中，`answered` 已回复，`expired` 已超时，`suppressed` 已过滤 |
+| `delivery` | `push` 符合推送规则，`silent` 仅入箱，`off` 不保存该条消息，`duplicate` 已合并，`legacy` 兼容缺少分类信息的历史记录 |
+| `answer` | 仅 `answered` 才包含有效答案 |
+| `expires_at` | 问题到期的 Unix 秒数，无到期时间时为 null |
+
+`push` 仅说明通知策略允许推送。订阅缺失、推送服务拒绝请求或设备离线时仍可能收不到锁屏提醒。`suppressed` 直接结束，不要换分类重试。过滤和合并的编号会在服务进程内短期保留，用于识别重试，不含正文。
+
+### 字段与限额
+
+- `source` 1–40 字，`title` 1–80 字，`body` 和回复各 1–1000 字。选项最多 6 个，每项 1–80 字，不能重复。允许自由回复。
+- 普通通知用 `kind="notify"`，不带选项。`category` 可填 `notify`、`progress`、`error`、`stop` 或 `permission`。提问用 `kind="ask"`，类别省略或填 `ask`。
+- `ttl_seconds` 为 60–86400 的整数，默认 3600。发送端每分钟最多新增 20 条入箱记录。单次 JSON 请求最大 32768 字节，需要 Content-Length。
+- 同一编号和相同请求会返回原记录。已入箱的编号被用于不同内容时返回 409。合并开启时，同一来源和分类、同一规则版本和投递方式下，60 秒内的重复通知合并计数。回合结束只按来源归并，其他通知还会比较标题与正文。不同问题和独立权限申请永不合并。
+
+## 接口表
+
+| 方法与路径 | 角色 | 用途 |
+| --- | --- | --- |
+| GET `/healthz`、`/api/version` | 公开 | 健康检查与版本 |
+| POST `/api/messages` | 发送端 | 创建通知或问题 |
+| GET `/api/questions/{id}` | 发送端 | 按已知编号查询问题 |
+| GET `/api/inbox` | 手机 | 最多 200 条，未过期的待答问题优先。附 VAPID 公钥与设置版本 |
+| POST `/api/questions/{id}/reply` | 手机 | 提交一次回复 |
+| GET、POST `/api/preferences` | 手机 | 获取设置、按版本写入完整设置 |
+| POST `/api/subscribe` | 手机 | 登记浏览器生成的订阅对象，最多 5 个 |
+| POST `/api/unsubscribe`、`/api/test-push` | 手机 | 参数为只含 endpoint 的对象。测试只发送到已登记的该设备，忽略静音策略 |
+
+更新设置时使用 GET 的结果，去掉只读字段 `server_time`，保留原 `revision`，修改需要的值再 POST。成功后保存新版本。收到 409 需重新获取当前数据，请勿盲目覆盖其他设备的修改。时间格式为 `HH:MM`，按 UTC+8 处理，开始包含、结束不包含。临时暂停用 Unix 秒数 `snooze_until`，最大两天。
+
+## 失败处理
+
+| 状态码 | 建议 |
+| --- | --- |
+| 401 | 检查令牌和角色，切勿把两类令牌混用 |
+| 403 | 检查发送端出口地址、反向代理和入口路径限制 |
+| 404 | 编号未知、记录已清理或从未创建 |
+| 409 | 检查编号复用、重复回复、设备上限或设置版本冲突 |
+| 410 | 问题已超过回复时限 |
+| 413、415、422 | 核对大小、请求类型和字段格式 |
+| 429 | 降低频率，有 Retry-After 时按其建议等待 |
+| 502 | 测试推送未被接受，检查推送服务连通性及本机订阅 |
+
+## 参考实现
+
+路由在 [server/app.py](../server/app.py)，输入结构在 [server/models.py](../server/models.py)，偏好策略在 [server/prefs.py](../server/prefs.py)。具体 MCP 工具参数、超时与返回值见 [client/agentnote_mcp.py](../client/agentnote_mcp.py)。

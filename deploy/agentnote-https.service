@@ -1,0 +1,28 @@
+[Unit]
+Description=AgentNote HTTPS gateway
+After=network-online.target agentnote.service
+Wants=network-online.target agentnote.service
+
+[Service]
+Type=simple
+User=agentnote-https
+Group=agentnote-https
+WorkingDirectory=/var/lib/agentnote-https
+StateDirectory=agentnote-https
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/agentnote-https
+ExecStart=/opt/agentnote/caddy run --config /etc/agentnote/Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=15s
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
