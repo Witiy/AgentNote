@@ -8,8 +8,8 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/style.css" />
-    <script src="/app.js" defer></script>
+    <link rel="stylesheet" href="/style.css?v=0.5" />
+    <script src="/app.js?v=0.5" defer></script>
   </head>
   <body>
     <main>
@@ -105,6 +105,9 @@
             </p>
             <label class="check"><input id="syncFull" type="checkbox" />同步本轮全文</label>
             <label class="check"><input id="allowReply" type="checkbox" />允许手机继续原会话</label>
+            <p class="note" id="permissionHelp">
+              手机续聊默认只读。要沿用电脑上 Codex 的权限，请在电脑上为项目开启「继承电脑权限」。首次回复时在本机输入项目验证码。保持登录可记住验证，退出登录后清除。
+            </p>
             <label class="check"><input id="expandDefault" type="checkbox" />默认展开全文</label>
             <label class="field"
               >锁屏通知<select id="preview">
@@ -123,7 +126,7 @@
             >
             <p class="note">归档消息同样会到期。缩短时间可能清除较早的消息。</p>
             <h3 class="divided">项目例外</h3>
-            <p class="note">全局关闭全文或续聊后，项目内的对应开关不生效。通知分类可以单独设置。</p>
+            <p class="note">要停用某个项目的续聊，添加项目规则并取消「允许手机续聊」。全局关闭全文或续聊后，项目内的对应开关不生效。</p>
             <div id="rules"></div>
             <button type="button" id="addRule" class="plain">＋ 添加项目规则</button>
             <datalist id="projects"></datalist>

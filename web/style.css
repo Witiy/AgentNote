@@ -862,10 +862,60 @@ nav button {
   vertical-align: 2px;
 }
 .project-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 9px;
   font-weight: 500;
   color: var(--muted);
   font-size: 13px;
   margin-bottom: 6px;
+}
+.permission-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  background: #edf1ef;
+  color: var(--muted);
+  border-radius: 6px;
+  font-weight: 600;
+  font-size: 12px;
+}
+.permission-mode svg {
+  height: 14px;
+  width: 14px;
+}
+.permission-mode.inherit,
+.permission-mode.unknown,
+.permission-note {
+  color: #844504;
+  background: #fff2dc;
+}
+.permission-note {
+  font-size: 13px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+}
+.project-verify {
+  margin: 12px 0;
+}
+.project-verify input[type='password'] {
+  margin-top: 6px;
+}
+.project-verify input[aria-invalid='true'] {
+  border-color: #a03929;
+}
+.project-verify .note {
+  margin: 6px 0;
+}
+.continue .actions button {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+#permissionHelp {
+  margin: 0 0 6px 31px;
 }
 .thread-actions {
   border-top: 1px solid #e9eee9;

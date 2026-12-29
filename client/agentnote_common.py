@@ -209,9 +209,26 @@ def mobile_db(create=False):
                         id TEXT PRIMARY KEY, session TEXT NOT NULL, turn TEXT, started INTEGER NOT NULL);
                     CREATE INDEX IF NOT EXISTS by_turn ON runs(session,turn);
                 """)
+            # Keep the v0.4 six-column INSERT valid across rollback. An absent grant
+            # never enables inheritance. The key is bound to a single grant generation.
+            db.execute("""CREATE TABLE IF NOT EXISTS inherited_grants (
+                scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
+                project_key TEXT NOT NULL)""")
             yield db
     finally:
         db.close()
+
+
+def project_row(db, profile, cwd):
+    return db.execute(
+        """SELECT p.*, i.project_key FROM projects p
+           LEFT JOIN inherited_grants i USING(scope) WHERE profile=? AND cwd=?""",
+        (profile, cwd),
+    ).fetchone()
+
+
+def permission_mode(project):
+    return "inherit" if project["project_key"] is not None else "readonly"
 
 
 def grant(cfg, cwd):
@@ -220,10 +237,7 @@ def grant(cfg, cwd):
     with mobile_db() as db:
         if db is None:
             return None
-        return db.execute(
-            "SELECT * FROM projects WHERE profile=? AND cwd=?",
-            (profile_id(cfg), str(Path(cwd).resolve(strict=True))),
-        ).fetchone()
+        return project_row(db, profile_id(cfg), str(Path(cwd).resolve(strict=True)))
 
 
 def canonical_id(value):
@@ -261,6 +275,7 @@ def bindings(cfg):
             return {}
         rows = db.execute(
             """SELECT * FROM bindings JOIN projects USING(scope)
+                    LEFT JOIN inherited_grants USING(scope)
                     WHERE profile=? AND reply=1 AND updated>=?
                     ORDER BY updated DESC LIMIT 100""",
             (profile_id(cfg), int(time.time()) - 30 * 86400),

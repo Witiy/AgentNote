@@ -1,6 +1,8 @@
 """Exercise the mobile workflow including retries, stale clients and untrusted identifiers."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -9,6 +11,8 @@ from test_server import message, subscription
 
 SESSION = "a" * 32
 INBOX = "/api/inbox"
+KEY_ID = "a1" * 12
+PROOF = "b2" * 32
 
 
 def uid():
@@ -52,6 +56,10 @@ class Conversations(AccountFixture):
             AGENT, token or self.agent, dict(action="claim", sessions=[SESSION], **kw)
         )["job"]
 
+    def valid(self, jid, project="Study"):
+        query = dict(action="policy", project=project, job_id=jid)
+        return self.post(AGENT, self.agent, query)["job_valid"]
+
     def test_atomic_claim_and_result_scope(self):
         orig = answer()
         mid = self.post(AGENT, self.agent, orig)["id"]
@@ -70,6 +78,7 @@ class Conversations(AccountFixture):
         item = next(r for r in results if r)
         self.assertEqual(item["id"], job["id"])
         self.assertEqual(item["parent_id"], mid)
+        self.assertEqual(item["permission_mode"], "readonly")
         receipt = dict(action="receipt", status="running", id=job["id"], steerable=True)
         self.post(AGENT, self.other, receipt, 404)
         self.post(AGENT, self.agent, receipt)
@@ -96,6 +105,177 @@ class Conversations(AccountFixture):
         self.post(AGENT, self.agent, receipt, 409)
         self.ask(msg["id"])
         self.assertEqual(self.claim()["parent_id"], msg["id"])
+
+    def test_readonly_is_default_and_cannot_be_elevated_from_phone(self):
+        item = answer()
+        mid = self.post(AGENT, self.agent, item)["id"]
+        self.assertEqual(self.note(mid)["permission_mode"], "readonly")
+        self.assertIsNone(self.note(mid)["key_id"])
+        self.assertEqual(self.inbox(self.phone)[0]["permission_mode"], "readonly")
+        self.post(AGENT, self.agent, dict(item, permission_mode="readonly"))
+        self.post(AGENT, self.agent, dict(item, key_id=KEY_ID), 422)
+        self.post(AGENT, self.agent, dict(item, permission_mode="inherit", key_id=KEY_ID), 409)
+        fake = dict(action="continue", id=uid(), text="Write.", proof=PROOF)
+        self.post(respond(mid), self.phone, fake, 422)
+        self.post(respond(mid), self.phone, dict(fake, permission_mode="inherit"), 409)
+        self.assertIsNone(self.claim())
+        job = self.ask(mid)
+        self.post(respond(mid), self.phone, dict(job, permission_mode="inherit", proof=PROOF), 409)
+        claimed = self.claim()
+        self.assertEqual(claimed["permission_mode"], "readonly")
+        self.assertIsNone(claimed["proof"])
+        self.assertFalse(self.valid(claimed["id"]))
+
+    def test_inherit_requires_explicit_mode_on_continue_and_steer(self):
+        policy = self.post(AGENT, self.agent, dict(action="policy", project="Study"))
+        self.assertIs(policy["supports_inherit"], True)
+        self.assertNotIn("job_valid", policy)
+        item = answer(permission_mode="inherit", key_id=KEY_ID)
+        mid = self.post(AGENT, self.agent, item)["id"]
+        self.post(AGENT, self.agent, item)
+        self.post(AGENT, self.agent, dict(item, key_id="e" * 24), 409)
+        self.post(AGENT, self.agent, answer(id=mid), 409)
+        self.assertEqual(self.inbox(self.phone)[0]["permission_mode"], "inherit")
+        self.assertEqual(self.inbox(self.phone)[0]["key_id"], KEY_ID)
+        self.assertEqual(self.note(mid)["permission_mode"], "inherit")
+        self.assertEqual(self.note(mid)["key_id"], KEY_ID)
+        # Even the same message id in another account is independent.
+        self.post(AGENT, self.original, answer(id=mid))
+        self.assertEqual(self.inbox(self.owner)[0]["permission_mode"], "readonly")
+        old = dict(action="continue", id=uid(), text="Please summarize.")
+        self.post(respond(mid), self.phone, old, 409)
+        self.post(respond(mid), self.phone, dict(old, permission_mode="readonly"), 409)
+        for mode in (None, True, "custom"):
+            self.post(respond(mid), self.phone, dict(old, permission_mode=mode), 422)
+        inherit = dict(old, permission_mode="inherit")
+        self.post(respond(mid), self.phone, inherit, 422)
+        for proof in (None, 3, "a" * 65, "b" * 63, "G" * 64, PROOF.upper()):
+            self.post(respond(mid), self.phone, dict(inherit, proof=proof), 422)
+        self.assertIsNone(self.claim())
+        confirmed = dict(inherit, proof=PROOF)
+        self.post(respond(mid), self.agent, confirmed, 401)
+        self.post(respond(mid), self.phone, confirmed)
+        self.post(AGENT, self.phone, dict(action="claim", sessions=[SESSION]), 401)
+        self.post(respond(mid), self.phone, confirmed)
+        self.post(respond(mid), self.phone, dict(confirmed, proof="a" * 64), 409)
+        self.post(respond(mid), self.phone, old, 409)
+        self.assertIsNone(self.claim(self.other))
+        self.assertFalse(self.valid(old["id"]))
+        claimed = self.claim()
+        self.assertEqual((claimed["id"], claimed["permission_mode"]), (old["id"], "inherit"))
+        self.assertEqual(claimed["proof"], PROOF)
+        self.assertIsNone(claimed["running_id"])
+        self.assertTrue(self.valid(old["id"]))
+        self.assertFalse(self.valid(old["id"], "Other project"))
+        check = dict(action="policy", project="Study", job_id=old["id"])
+        self.post(AGENT, self.other, check, 404)
+        self.post(AGENT, self.agent, dict(check, job_id="invalid"), 422)
+        running = dict(action="receipt", status="running", id=old["id"], steerable=True)
+        self.post(AGENT, self.agent, running)
+        self.assertFalse(self.valid(old["id"]))
+        steer = dict(action="steer", running_id=old["id"], id=uid(), text="Only one sentence.")
+        self.post(respond(mid), self.phone, steer, 409)
+        self.post(respond(mid), self.phone, dict(steer, permission_mode="inherit"), 422)
+        self.post(respond(mid), self.phone, dict(steer, permission_mode="inherit", proof="c" * 64))
+        self.post(respond(mid), self.phone, steer, 409)
+        extra = self.claim(running_id=old["id"])
+        self.assertEqual(extra["permission_mode"], "inherit")
+        self.assertEqual(extra["proof"], "c" * 64)
+        self.assertEqual(extra["running_id"], old["id"])
+        self.assertTrue(self.valid(extra["id"]))
+        for visible in (self.note(mid), self.inbox(self.phone)[0]):
+            self.assertNotIn("proof", visible)
+            self.assertNotIn("proof", visible["followup"])
+            self.assertNotIn("proof", visible["followup"]["steers"][0])
+        result = answer(job_id=old["id"], permission_mode="inherit", key_id=KEY_ID)
+        self.post(AGENT, self.agent, answer(job_id=old["id"]), 409)
+        self.post(AGENT, self.agent, dict(result, key_id="a" * 24), 409)
+        self.post(AGENT, self.agent, result)
+        self.assertEqual(self.note(result["id"])["permission_mode"], "inherit")
+        self.assertFalse(self.valid(extra["id"]))
+
+    def test_final_check_rejects_revocation_supersession_expiry_and_disabled_replies(self):
+        def receive(phone):
+            item = answer(permission_mode="inherit", key_id=KEY_ID)
+            mid = self.post(AGENT, self.agent, item)["id"]
+            job = dict(
+                action="continue", id=uid(), text="Hi", permission_mode="inherit", proof=PROOF
+            )
+            self.post(respond(mid), phone, job)
+            self.assertEqual(self.claim()["id"], job["id"])
+            self.assertTrue(self.valid(job["id"]))
+            return job["id"]
+
+        extra = self.pair(self.phone, role="phone")
+        phone_id = self.info(extra)["current_device"]
+        first = receive(extra)
+        self.post(PHONE, self.phone, dict(action="revoke", id=phone_id))
+        self.assertFalse(self.valid(first))
+        second = receive(self.phone)
+        third = receive(self.phone)
+        self.assertFalse(self.valid(second))
+        with patch.object(self.package, "now", return_value=self.package.now() + 301):
+            self.assertFalse(self.valid(third))
+        fourth = receive(self.phone)
+        self.post(PHONE, self.phone, dict(self.prefs(), action="mobile", reply=False))
+        self.assertFalse(self.valid(fourth))
+
+    def test_inherit_requires_a_bound_replyable_stop(self):
+        self.post(AGENT, self.agent, answer(permission_mode="inherit"), 422)
+        item = answer(permission_mode="inherit", key_id=KEY_ID)
+        for change in (
+            dict(category="notify"),
+            dict(session=None),
+            dict(project=None),
+            dict(full_text=None),
+            dict(can_reply=False),
+            dict(can_reply=None),
+            dict(permission_mode=None),
+            dict(permission_mode="write"),
+            dict(key_id=None),
+            dict(key_id="1" * 23),
+            dict(key_id="0" * 25),
+            dict(key_id=KEY_ID.upper()),
+            dict(key_id="x" * 24),
+            dict(proof=PROOF),
+        ):
+            with self.subTest(change=change):
+                self.post(AGENT, self.agent, dict(item, **change), 422)
+        self.assertEqual(self.inbox(self.phone), [])
+
+    def test_legacy_job_cannot_activate_inheritance_after_downgrade(self):
+        item = answer(permission_mode="inherit", key_id=KEY_ID)
+        mid = self.post(AGENT, self.agent, item)["id"]
+        prior = dict(action="continue", id=uid(), text="Original.")
+        # A downgraded v0.4 server did not record a phone permission acknowledgement.
+        with self.package.connect(True) as db:
+            t = self.package.now()
+            db.execute(
+                """INSERT INTO an_jobs(uid,id,device,mid,session,project,mode,text,
+                created_at,status,updated,phone)
+                SELECT uid,?,device,mid,session,project,'reply',?,?,'queued',?,'owner'
+                FROM an_notes WHERE mid=?""",
+                (prior["id"], prior["text"], t, t, mid),
+            )
+        self.post(
+            respond(mid), self.phone, dict(prior, permission_mode="inherit", proof=PROOF), 409
+        )
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.note(mid)["followup"]["status"], "failed")
+
+    def test_upgrade_existing_conversation_tables_twice(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE an_notes(uid,mid,device,session,seq);
+                CREATE TABLE an_jobs(uid,mid,device,status,mode,created_at);
+                INSERT INTO an_notes VALUES('owner','note','agent','thread',1);
+                INSERT INTO an_jobs VALUES('owner','note','agent','queued','reply',1);
+            """)
+            self.package.setup(db)
+            self.package.setup(db)
+            for table in ("an_notes", "an_jobs"):
+                row = db.execute(f"SELECT mid,permission_mode FROM {table}").fetchone()
+                self.assertEqual(row, ("note", "readonly"))
 
     def test_same_name_and_late_notification(self):
         a, b = answer(), answer(session="b" * 32)
@@ -153,7 +333,7 @@ class Conversations(AccountFixture):
         self.assertIsNone(self.claim())
         self.assertEqual(
             self.post(AGENT, self.agent, dict(action="policy", project="Study")),
-            dict(sync=False, reply=False),
+            dict(sync=False, reply=False, supports_inherit=True),
         )
         hidden = answer()
         self.post(AGENT, self.agent, hidden)

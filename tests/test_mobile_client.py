@@ -3,6 +3,9 @@
 import argparse
 import asyncio
 import contextlib
+import hashlib
+import hmac
+import io
 import json
 import os
 import re
@@ -39,6 +42,20 @@ def fake_daemon(conn):
         handle_connection(conn)
 
 
+def sign(row, payload):
+    fields = [
+        "agentnote.inherit.v1",
+        payload["action"],
+        payload["id"],
+        row["mid"],
+        row["session"],
+        payload.get("running_id") or "",
+        payload["text"],
+    ]
+    body = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
+    return hmac.digest(row["project_key"].encode(), body, "sha256").hex()
+
+
 def handle_connection(conn):
     # WebSocket + JSON-RPC, never a real user session. Only the socket address is patched.
     thread = os.environ["TEST_THREAD"]
@@ -72,8 +89,7 @@ def handle_connection(conn):
             print(line, file=stream)
         method = message.get("method")
         if method is None:
-            assert "error" in message
-            continue
+            raise AssertionError("Bridge must never answer requests for the original CLI")
         params = message.get("params", {})
         result = {}
         if method == "initialized":
@@ -88,13 +104,23 @@ def handle_connection(conn):
                 cwd=str(Path.home()) if fixture == "moved" else os.environ["TEST_DIR"],
             )
             result["sandbox"] = dict(
-                type="workspaceWrite" if fixture == "write" else "readOnly", networkAccess=False
+                type="workspaceWrite" if fixture in ("write", "desktop") else "readOnly",
+                networkAccess=fixture in ("network", "desktop"),
             )
-            result["approvalsReviewer"] = "user"
+            result["approvalsReviewer"] = (
+                "auto_review" if fixture in ("reviewer", "desktop") else "user"
+            )
+            if method == "thread/resume":
+                assert set(params) == {"threadId", "excludeTurns"}
         if method == "thread/turns/list":
             result["data"] = [dict(id=target if fixture == "stale" else turn, status="completed")]
         if method == "turn/start":
-            assert params["sandboxPolicy"] == dict(type="readOnly", networkAccess=False)
+            if os.environ.get("TEST_INHERIT"):
+                assert set(params) == {"threadId", "input", "clientUserMessageId"}
+            else:
+                assert params["sandboxPolicy"] == dict(type="readOnly", networkAccess=False)
+            # A server request may use the same numeric id as the bridge's pending call.
+            send(method="item/fileChange/requestApproval", id=message["id"], params={})
             result["turn"] = dict(id=target)
         if method == "turn/steer":
             assert params["expectedTurnId"] == target
@@ -177,10 +203,16 @@ class MobileTests(unittest.TestCase):
         )
         self.cfg = common.configuration()
 
-    def enable(self, reply=True, steer=False):
-        with patch("builtins.input", return_value="ENABLE"):
+    def enable(self, reply=True, steer=False, inherit=False, project="Study"):
+        with (
+            patch.object(manage, "require_private_terminal"),
+            patch("builtins.input", return_value="INHERIT" if inherit else "ENABLE"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             manage.mobile_project(
-                argparse.Namespace(operation="enable", project="Study", reply=reply, steer=steer)
+                argparse.Namespace(
+                    operation="enable", project=project, reply=reply, steer=steer, inherit=inherit
+                )
             )
 
     def api(self, url, path, token, payload):
@@ -226,6 +258,193 @@ class MobileTests(unittest.TestCase):
             self.assertEqual(common.bindings(self.cfg), {})
             hook.deliver(self.hook, "Stop")
             self.assertNotIn("full_text", self.messages[-1])
+
+    def mobile(self, *args, confirm=""):
+        result = io.StringIO()
+        with (
+            patch.object(manage, "require_private_terminal"),
+            contextlib.redirect_stdout(result),
+            patch.object(sys, "argv", ["manage.py", "mobile", *args]),
+            patch("builtins.input", return_value=confirm),
+        ):
+            manage.main()
+        return result.getvalue()
+
+    def test_secret_not_printed_into_pipes(self):
+        with (
+            patch.object(hook, "api", self.api),
+            patch("builtins.input", return_value="INHERIT"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.policy["supports_inherit"] = True
+            with self.assertRaisesRegex(common.AgentNoteError, "交互终端"):
+                manage.mobile_project(
+                    argparse.Namespace(
+                        operation="enable", project="Exam", reply=True, steer=False, inherit=True
+                    )
+                )
+            self.assertIsNone(common.grant(self.cfg, str(self.cwd)))
+            self.enable(inherit=True)
+            with self.assertRaisesRegex(common.AgentNoteError, "交互终端"):
+                manage.mobile_project(argparse.Namespace(operation="key"))
+
+    def test_v04_migration_confirmation_and_project_isolation(self):
+        self.enable(steer=True)
+        with common.mobile_db() as db:
+            db.execute("DROP TABLE inherited_grants")
+        with patch.object(hook, "api", self.api):
+            hook.deliver(self.hook, "Stop")
+            original = next(iter(common.bindings(self.cfg).values()))
+            self.assertEqual(common.permission_mode(original), "readonly")
+            with self.assertRaisesRegex(common.AgentNoteError, "v0.5"):
+                self.mobile("permissions", "inherit", confirm="INHERIT")
+            self.policy["supports_inherit"] = True
+            self.mobile("permissions", "inherit", confirm="ENABLE")
+            self.assertEqual(common.bindings(self.cfg)[original["session"]], original)
+            child = self.cwd / "child"
+            child.mkdir()
+            with contextlib.chdir(child):
+                self.enable(project="Second")
+                hook.deliver(dict(self.hook, cwd=str(child), turn_id=str(uuid4())), "Stop")
+                other = self.messages[-1]["session"]
+            self.assertEqual(len(common.bindings(self.cfg)), 2)
+            result = self.mobile("permissions", "inherit", confirm="INHERIT")
+            upgraded = common.grant(self.cfg, str(self.cwd))
+            secret = upgraded["project_key"]
+            self.assertRegex(secret, r"^anp_[A-Za-z0-9_-]{24}$")
+            self.assertIn(secret, result)
+            self.assertTrue(upgraded["steer"])
+            self.assertNotEqual(original["scope"], upgraded["scope"])
+            self.assertEqual(set(common.bindings(self.cfg)), {other})
+            self.assertEqual(common.permission_mode(common.grant(self.cfg, str(child))), "readonly")
+            self.assertNotIn(secret, self.mobile("list"))
+            self.assertNotIn(secret, self.mobile("key", confirm="NO"))
+            self.assertIn(secret, self.mobile("key", confirm="SHOW"))
+            hook.deliver(dict(self.hook, turn_id=str(uuid4())), "Stop")
+            self.assertEqual(self.messages[-1]["permission_mode"], "inherit")
+            self.assertNotIn(secret, str(self.messages))
+            self.mobile("permissions", "inherit")
+            self.assertEqual(common.grant(self.cfg, str(self.cwd)), upgraded)
+            self.mobile("permissions", "readonly")
+            self.assertIsNone(common.grant(self.cfg, str(self.cwd))["project_key"])
+            self.assertEqual(set(common.bindings(self.cfg)), {other})
+            with common.mobile_db() as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM inherited_grants").fetchone()[0], 0
+                )
+                self.assertEqual(len(db.execute("PRAGMA table_info(projects)").fetchall()), 6)
+
+    def test_inherited_jobs_need_exact_proof_and_live_grant(self):
+        self.policy["supports_inherit"] = True
+        with patch.object(hook, "api", self.api):
+            self.enable(steer=True, inherit=True)
+            hook.deliver(self.hook, "Stop")
+            row = next(iter(common.bindings(self.cfg).values()))
+            payload = dict(self.event, text='新一轮 "检查"\n下一行 🧪')
+            job = dict(
+                id=payload["id"],
+                text=payload["text"],
+                mode="reply",
+                project=row["project"],
+                parent_id=row["mid"],
+                session=row["session"],
+                permission_mode="inherit",
+                proof=sign(row, payload),
+            )
+            for changes in (
+                {"permission_mode": "readonly"},
+                {"permission_mode": None},
+                {"text": "other"},
+                {"proof": None},
+                {"proof": "0" * 64},
+                {"id": str(uuid4())},
+                {"mode": "steer"},
+                {"running_id": str(uuid4())},
+            ):
+                with self.subTest(changes=changes), self.assertRaises(common.AgentNoteError):
+                    manage.run_job(self.cfg, {**job, **changes}, row)
+            steering = dict(payload, action="steer", id=str(uuid4()), running_id=job["id"])
+            extra = dict(
+                job,
+                id=steering["id"],
+                mode="steer",
+                running_id=job["id"],
+                proof=sign(row, steering),
+            )
+            with self.assertRaises(common.AgentNoteError):
+                manage.validate_job(self.cfg, extra, "steer", row, str(uuid4()))
+            self.policy.pop("supports_inherit")
+            with self.assertRaises(common.AgentNoteError):
+                manage.run_job(self.cfg, job, row)
+            self.policy.update(supports_inherit=True, job_valid=True)
+            with (
+                patch.object(
+                    manage.LocalCodex,
+                    "attach",
+                    side_effect=lambda _: self.mobile("permissions", "readonly"),
+                ),
+                self.assertRaises(common.AgentNoteError),
+            ):
+                manage.run_job(self.cfg, job, row)
+            with self.assertRaises(common.AgentNoteError):
+                manage.validate_job(self.cfg, extra, "steer", row, job["id"])
+            self.assertFalse((self.home / "proxy.log").exists())
+
+    def test_revocation_during_attach_blocks_submit(self):
+        with (
+            patch.object(hook, "api", self.api),
+            patch.object(manage.LocalCodex, "submit") as submit,
+        ):
+            for inherit in (False, True):
+                self.policy.update(supports_inherit=True, reply=True, job_valid=True)
+                self.enable(inherit=inherit)
+                hook.deliver(self.hook, "Stop")
+                row = next(iter(common.bindings(self.cfg).values()))
+                job = dict(
+                    id=str(uuid4()),
+                    mode="reply",
+                    text="test",
+                    project=row["project"],
+                    parent_id=row["mid"],
+                    session=row["session"],
+                )
+                if inherit:
+                    job.update(
+                        permission_mode="inherit", proof=sign(row, dict(job, action="continue"))
+                    )
+                change = {"job_valid": False} if inherit else {"reply": False}
+                with (
+                    self.subTest(inherit=inherit),
+                    patch.object(
+                        manage.LocalCodex,
+                        "attach",
+                        side_effect=lambda _: self.policy.update(change),
+                    ),
+                    self.assertRaisesRegex(common.AgentNoteError, "追问已失效"),
+                ):
+                    manage.run_job(self.cfg, job, row)
+                self.assertEqual(self.messages[-1].get("job_id"), job["id"] if inherit else None)
+            submit.assert_not_called()
+
+    def test_no_inheritance_after_server_downgrade_or_reauthorization(self):
+        self.policy["supports_inherit"] = True
+        with patch.object(hook, "api", self.api):
+            self.mobile("enable", "--project", "One", "--inherit", confirm="INHERIT")
+            before = common.grant(self.cfg, str(self.cwd))
+            self.assertTrue(before["reply"])
+            hook.deliver(self.hook, "Stop")
+            self.assertTrue(self.messages[-1]["can_reply"])
+            self.policy.pop("supports_inherit")
+            hook.deliver(dict(self.hook, turn_id=str(uuid4())), "Stop")
+            self.assertFalse(self.messages[-1]["can_reply"])
+            self.assertNotIn("key_id", self.messages[-1])
+            self.assertFalse(common.bindings(self.cfg))
+            self.policy["supports_inherit"] = True
+            self.mobile("enable", "--project", "One", "--inherit", confirm="INHERIT")
+            after = common.grant(self.cfg, str(self.cwd))
+            self.assertNotEqual(before["project_key"], after["project_key"])
+            self.mobile("disable")
+            self.assertIsNone(common.grant(self.cfg, str(self.cwd)))
 
     def test_chunk_timeout_sends_complete_prefix(self):
         body = {"id": str(uuid4()), "project": "demo"}
@@ -280,7 +499,7 @@ class MobileTests(unittest.TestCase):
             for field in ("session", "project", "parent_id", "mode", "id"):
                 with self.subTest(field=field), self.assertRaises(common.AgentNoteError):
                     manage.run_job(self.cfg, {**job, field: "bad"}, row)
-            for kind in ("stale", "busy", "moved", "write"):
+            for kind in ("stale", "busy", "moved", "write", "network", "reviewer"):
                 with (
                     self.subTest(kind=kind),
                     patch.dict(os.environ, TEST_FAIL=kind),
@@ -361,6 +580,13 @@ class MobileTests(unittest.TestCase):
         self.assertEqual((result.stdout, result.stderr), (b"{}\n", b""))
 
     def test_roundtrip(self):
+        self.roundtrip(False)
+
+    def test_inherit_roundtrip(self):
+        with patch.dict(os.environ, TEST_INHERIT="1", TEST_FAIL="desktop"):
+            self.roundtrip(True)
+
+    def roundtrip(self, inherit):
         phone = self.server()
         pair = (
             phone.post("/api/preferences", json=dict(action="pair", role="agent", name="school"))
@@ -374,7 +600,7 @@ class MobileTests(unittest.TestCase):
             manage.configure(pair=True)
         self.cfg = common.configuration()
         self.assertNotEqual(self.cfg[1], self.token)
-        self.enable(steer=True)
+        self.enable(steer=True, inherit=inherit)
         self.trigger(last_assistant_message="全" * 15000)
         self.trigger(session_id=str(uuid4()), turn_id=str(uuid4()))
 
@@ -382,6 +608,18 @@ class MobileTests(unittest.TestCase):
             return phone.get("/api/inbox").raise_for_status().json()["items"]
 
         other, first = inbox()
+        self.assertEqual(first["permission_mode"], "inherit" if inherit else "readonly")
+
+        def verified(event, item):
+            if not inherit:
+                return event
+            row = common.bindings(self.cfg)[item["session"]]
+            self.assertNotIn(row["project_key"], str(item))
+            self.assertEqual(
+                item["key_id"], hashlib.sha256(row["project_key"].encode()).hexdigest()[:24]
+            )
+            return dict(event, permission_mode="inherit", proof=sign(row, event))
+
         self.assertNotEqual(other["session"], first["session"])
         self.assertTrue(first["can_reply"])
         self.assertEqual(
@@ -389,12 +627,13 @@ class MobileTests(unittest.TestCase):
         )
         path = "/api/questions/" + first["id"] + "/reply"
         self.assertEqual(
-            phone.post(path, json=self.event).raise_for_status().json()["status"], "queued"
+            phone.post(path, json=verified(self.event, first)).raise_for_status().json()["status"],
+            "queued",
         )
         manage.bridge(check=True)
         with patch.dict(os.environ, TEST_WAIT="1"), ThreadPoolExecutor(max_workers=1) as pool:
             bridge = pool.submit(manage.bridge, True)
-            for _ in range(60):
+            for _ in range(200):
                 item = phone.get("/api/inbox?id=" + first["id"]).json()["followup"]
                 if item["steerable"]:
                     break
@@ -404,14 +643,21 @@ class MobileTests(unittest.TestCase):
             self.trigger(turn_id=self.next)
             phone.post(
                 path,
-                json=dict(
-                    action="steer", id=str(uuid4()), text="extra", running_id=self.event["id"]
+                json=verified(
+                    dict(
+                        action="steer",
+                        id=str(uuid4()),
+                        text="追加说明 🔍",
+                        running_id=self.event["id"],
+                    ),
+                    first,
                 ),
             ).raise_for_status()
             bridge.result(timeout=12)
         result, other2, before = inbox()
         self.assertEqual(other2, other)
         self.assertEqual(result["session"], first["session"])
+        self.assertEqual(result["permission_mode"], first["permission_mode"])
         self.assertEqual(result["body"], "mobile result")
         self.assertEqual(before["followup"]["status"], "completed")
         self.assertEqual(before["followup"]["steers"][0]["status"], "completed")
@@ -420,7 +666,8 @@ class MobileTests(unittest.TestCase):
         # Second round-trip uses the newly received answer as its exact target.
         with patch.dict(os.environ, TEST_TURN=self.next, TEST_NEXT=str(uuid4())):
             phone.post(
-                "/api/questions/" + result["id"] + "/reply", json=dict(self.event, id=str(uuid4()))
+                "/api/questions/" + result["id"] + "/reply",
+                json=verified(dict(self.event, id=str(uuid4())), result),
             ).raise_for_status()
             manage.bridge(once=True)
         self.assertEqual(inbox()[0]["parent_id"], result["id"])
@@ -428,4 +675,11 @@ class MobileTests(unittest.TestCase):
         starts = [json.loads(line) for line in log if "turn/start" in line]
         self.assertEqual(len(starts), 2)
         self.assertEqual(starts[0]["params"]["input"][0]["text"], self.event["text"])
-        self.assertTrue(any(json.loads(line).get("error") for line in log))
+        self.assertTrue(all("method" in json.loads(line) for line in log))
+        if inherit:
+            self.assertTrue(
+                all(
+                    set(msg["params"]) == {"threadId", "input", "clientUserMessageId"}
+                    for msg in starts
+                )
+            )

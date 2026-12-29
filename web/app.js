@@ -255,6 +255,137 @@ function sessionLabel(item) {
     .filter(Boolean)
     .join(' · ');
 }
+function permissionMode(item) {
+  // Pre-v0.5 messages are read-only. Unknown modes must never enable sending.
+  const mode = item.permission_mode;
+  if (mode === undefined || mode === 'readonly') return 'readonly';
+  return mode === 'inherit' && /^[0-9a-f]{24}$/.test(item.key_id) ? 'inherit' : null;
+}
+function permissionBadge(item) {
+  const mode = permissionMode(item);
+  const badge = element('span', 'permission-mode ' + (mode || 'unknown'), '');
+  badge.append(
+    icon(mode === 'inherit' ? 'desktop' : 'lock'),
+    mode === 'inherit' ? '继承电脑权限' : mode === 'readonly' ? '只读' : '权限未知，暂停续聊',
+  );
+  return badge;
+}
+// Keep unsent text, retry IDs and expansion state with the exact original target.
+function conversationKey(item, steering = false) {
+  const target = [item.id, item.device, item.session, item.project, permissionMode(item), item.key_id];
+  if (steering) target.push(item.followup?.id);
+  return (steering ? 'steer:' : 'continue:') + JSON.stringify(target);
+}
+
+// Only a non-exportable signing key can outlive this page, and only for a remembered
+// login. Serialize storage operations so logout clears even a pending write.
+const projectKeys = new Map();
+let keyOperations = Promise.resolve();
+function keyTransaction(run) {
+  keyOperations = keyOperations.then(() => new Promise((resolve, reject) => {
+    const opening = indexedDB.open('agentnote.project-keys', 1);
+    opening.onupgradeneeded = () => opening.result.createObjectStore('keys');
+    opening.onerror = opening.onblocked = reject;
+    opening.onsuccess = () => {
+      const db = opening.result;
+      try {
+        const tx = db.transaction('keys', 'readwrite');
+        const request = run(tx.objectStore('keys'));
+        tx.oncomplete = () => resolve(request.result);
+        tx.onabort = tx.onerror = reject;
+      } catch (err) {
+        reject(err);
+      } finally {
+        db.close();
+      }
+    };
+  })).catch(() => null); // Private browsing may allow in-memory use only.
+  return keyOperations;
+}
+const utf8 = new TextEncoder();
+function hex(buffer) {
+  return Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+async function fingerprint(bytes) {
+  return hex(await crypto.subtle.digest('SHA-256', bytes));
+}
+function projectVerifier(item, form, update) {
+  const auth = token;
+  const cacheKey = JSON.stringify([auth, item.device, item.project, item.key_id]);
+  const box = element('div', 'project-verify', '');
+  box.hidden = true;
+  const label = element('label', '', '验证此项目');
+  const code = element('input', '', '');
+  code.type = 'password';
+  code.id = 'project-code-' + item.id;
+  code.autocomplete = 'off';
+  code.autocapitalize = 'off';
+  code.spellcheck = false;
+  code.placeholder = '粘贴 anp_ 开头的项目验证码';
+  label.htmlFor = code.id;
+  const hint = element('p', 'note', '请填写电脑上授权此项目时生成的验证码。仅在本机验证。');
+  hint.id = 'code-hint-' + item.id;
+  code.setAttribute('aria-describedby', hint.id);
+  box.append(label, code, hint);
+  form.append(box);
+  const current = () => token === auth && form.isConnected;
+  let loaded = false, persistentId;
+  code.oninput = () => {
+    code.removeAttribute('aria-invalid');
+    update();
+  };
+  async function open() {
+    if (!crypto.subtle) {
+      box.hidden = false;
+      code.disabled = true;
+      hint.textContent = '需要支持安全验证的浏览器，请用 HTTPS 重新打开。';
+      return;
+    }
+    if (!projectKeys.has(cacheKey) && localStorage.getItem(storageKey) === auth) {
+      persistentId = await fingerprint(utf8.encode(cacheKey));
+      if (!current()) return;
+      const cached = await keyTransaction((store) => store.get(persistentId));
+      if (!current()) return;
+      if (cached instanceof CryptoKey && !cached.extractable && cached.algorithm.name === 'HMAC')
+        projectKeys.set(cacheKey, cached);
+    }
+    box.hidden = projectKeys.has(cacheKey);
+    loaded = true;
+    update();
+  }
+  async function sign(request) {
+    let key = projectKeys.get(cacheKey);
+    if (!key) {
+      const value = code.value.trim();
+      const bytes = utf8.encode(value);
+      if (!/^anp_[A-Za-z0-9_-]{24}$/.test(value) ||
+          (await fingerprint(bytes)).slice(0, 24) !== item.key_id) {
+        code.setAttribute('aria-invalid', 'true');
+        code.focus();
+        show('验证码与此项目不匹配，未发送。请在电脑上核对。');
+        return false;
+      }
+      key = await crypto.subtle.importKey('raw', bytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      if (!current()) return false;
+      code.value = '';
+      box.hidden = true;
+      projectKeys.set(cacheKey, key);
+      if (persistentId) keyTransaction((store) => store.put(key, persistentId));
+    }
+    const payload = JSON.stringify([
+      'agentnote.inherit.v1', request.action, request.id, item.id,
+      item.session, request.running_id || '', request.text,
+    ]);
+    request.proof = hex(await crypto.subtle.sign('HMAC', key, utf8.encode(payload)));
+    return current();
+  }
+  return {
+    open,
+    close: () => { code.value = ''; },
+    ready: () => loaded && (projectKeys.has(cacheKey) || !!code.value.trim()),
+    sign,
+  };
+}
 async function mark(item, changes, btn) {
   const auth = token;
   if (btn) btn.disabled = true;
@@ -293,6 +424,7 @@ const inView = new IntersectionObserver((entries) => {
   }
 });
 function fullControl(root, item, summary, tools) {
+  const key = conversationKey(item);
   const full = element('section', 'full', '');
   full.id = 'full-' + item.id;
   full.hidden = true;
@@ -313,7 +445,7 @@ function fullControl(root, item, summary, tools) {
     try {
       const data = await api('inbox?id=' + encodeURIComponent(item.id));
       if (token !== auth || !root.isConnected) return;
-      if (data.id !== item.id || !data.full_text) throw new Error('无法读取');
+      if (conversationKey(data) !== key || !data.full_text) throw new Error('无法读取');
       full.replaceChildren(markdown(data.full_text));
       if (data.full_text.length > 1600) {
         const collapse = button('收起全文', 'plain', () => setExpanded(false, true));
@@ -342,7 +474,7 @@ function fullControl(root, item, summary, tools) {
     full.hidden = !open;
     summary.hidden = open && loaded;
     inView.unobserve(root);
-    if (user) expanded.set(item.id, open);
+    if (user) expanded.set(key, open);
     if (!open) {
       if (user && root.getBoundingClientRect().bottom < 100) {
         root.scrollIntoView({ block: 'start' });
@@ -355,11 +487,12 @@ function fullControl(root, item, summary, tools) {
     } else if (!loaded) inView.observe(root);
   }
   root.addEventListener('loadfull', loadFull);
-  setExpanded(expanded.get(item.id) ?? autoExpand, false);
+  setExpanded(expanded.get(key) ?? autoExpand, false);
 }
 function conversationInput(item, tools, root, steering) {
   const label = steering ? '补充说明' : '回复';
-  const key = (steering ? 'steer:' : 'continue:') + item.id;
+  const key = conversationKey(item, steering);
+  const inherit = permissionMode(item) === 'inherit';
   const form = element('form', 'reply continue', '');
   form.hidden = !drafts.has(key);
   form.id = 'continue-' + item.id;
@@ -380,7 +513,11 @@ function conversationInput(item, tools, root, steering) {
     form.hidden = !form.hidden;
     toggle.setAttribute('aria-expanded', String(!form.hidden));
     title.textContent = form.hidden ? label : '收起输入框';
-    if (!form.hidden) input.focus();
+    if (form.hidden) verifier?.close();
+    else {
+      input.focus();
+      verifier?.open();
+    }
   });
   toggle.setAttribute('aria-expanded', String(!form.hidden));
   toggle.setAttribute('aria-controls', form.id);
@@ -388,19 +525,30 @@ function conversationInput(item, tools, root, steering) {
   toggle.append(icon('reply'), title);
   tools.append(toggle);
   const row = element('div', 'actions', '');
-  const caution = element(
-    'span',
-    '',
-    steering ? '发送后将补充到正在处理的这一轮。' : '将发起新一轮，可能触发工具调用。',
-  );
-  const send = element('button', 'solid', '发送');
+  const caution = element('span', '', steering ? '补充到当前轮次' : '发起新一轮');
+  if (!inherit && !steering) caution.textContent = '将发起新一轮，可能触发工具调用。';
+  const sendLabel = inherit ? (steering ? '按电脑权限补充' : '按电脑权限发送') : '发送';
+  const send = element('button', 'solid', sendLabel);
   row.append(caution, send);
-  form.append(info, input, row);
+  form.append(info, input);
+  const verifier = inherit ? projectVerifier(item, form, update) : null;
+  if (inherit) {
+    const note = element(
+      'p',
+      'permission-note',
+      'Codex 可在电脑原会话允许的范围内改文件、执行命令或联网。审批沿用原会话设置。',
+    );
+    note.id = 'permission-' + item.id;
+    input.setAttribute('aria-describedby', note.id);
+    send.setAttribute('aria-describedby', note.id);
+    form.append(note);
+  }
+  form.append(row);
   root.append(form);
   function update() {
     input.disabled = sending.has(key);
-    send.disabled = input.disabled || !input.value.trim();
-    if (!input.disabled && input.value) send.textContent = '发送';
+    send.disabled = input.disabled || !input.value.trim() || (inherit && !verifier.ready());
+    if (!input.disabled && input.value) send.textContent = sendLabel;
   }
   input.oninput = () => {
     if (input.value) drafts.set(key, input.value);
@@ -408,10 +556,16 @@ function conversationInput(item, tools, root, steering) {
     update();
   };
   update();
+  if (!form.hidden) queueMicrotask(() => verifier?.open());
   form.onsubmit = async (e) => {
     e.preventDefault();
     const text = input.value.trim();
-    if (!text || send.disabled || sending.has(key)) return;
+    if (!form.isConnected || !text || send.disabled || sending.has(key)) return;
+    if (/anp_[A-Za-z0-9_-]{24}/.test(text)) {
+      show('回复中包含项目验证码，未发送。请只在「验证此项目」中填写。');
+      input.focus();
+      return;
+    }
     const auth = token;
     const previous = retryIds.get(key);
     const request =
@@ -421,12 +575,14 @@ function conversationInput(item, tools, root, steering) {
             action: steering ? 'steer' : 'continue',
             id: crypto.randomUUID(),
             text,
+            ...(inherit ? { permission_mode: 'inherit' } : {}),
             ...(steering ? { running_id: item.followup.id } : {}),
           };
-    retryIds.set(key, request);
     sending.add(key);
     update();
     try {
+      if (inherit && !(await verifier.sign(request))) return;
+      retryIds.set(key, request);
       await api('questions/' + encodeURIComponent(item.id) + '/reply', request);
       if (auth !== token) return;
       drafts.delete(key);
@@ -475,7 +631,7 @@ function threadCard(root, item, summary) {
   const step = item.followup;
   for (const entry of [step, ...(step?.steers || [])]) {
     if (!entry) continue;
-    const key = (entry === step ? 'continue:' : 'steer:') + item.id;
+    const key = conversationKey(item, entry !== step);
     const pending = retryIds.get(key);
     if (pending?.id === entry.id) {
       if (drafts.get(key)?.trim() === entry.text) drafts.delete(key);
@@ -490,12 +646,13 @@ function threadCard(root, item, summary) {
       root.append(button('查看下一轮回复', 'plain next-turn', () => openMessage(step.result_id)));
   }
   root.append(tools);
-  if (step?.status === 'running' && step.steerable) conversationInput(item, tools, root, true);
-  else if (!step && item.can_reply) conversationInput(item, tools, root, false);
+  if (permissionMode(item)) {
+    if (step?.status === 'running' && step.steerable) conversationInput(item, tools, root, true);
+    else if (!step && item.can_reply) conversationInput(item, tools, root, false);
+  }
   // A new desktop turn or disabled project can arrive while this phone is typing.
   // Keep the local draft accessible; never retarget it to a different turn.
-  const staleKey = ['continue:', 'steer:']
-    .map((part) => part + item.id)
+  const staleKey = [conversationKey(item), conversationKey(item, true)]
     .find(
       (key) =>
         drafts.has(key) &&
@@ -549,16 +706,13 @@ function card(item) {
       info.firstChild,
     );
   root.append(info);
-  if (item.project || item.session)
-    root.append(
-      element(
-        'div',
-        'project-name',
-        [item.project, item.session && '会话 ' + item.session.slice(-6)]
-          .filter(Boolean)
-          .join(' · '),
-      ),
-    );
+  if (item.project || item.session) {
+    const project = element('div', 'project-name', '');
+    const text = [item.project, item.session && '会话 ' + item.session.slice(-6)];
+    project.append(element('span', '', text.filter(Boolean).join(' · ')));
+    if (item.session && item.category === 'stop') project.append(permissionBadge(item));
+    root.append(project);
+  }
   const summary = element('p', 'body', item.body);
   root.append(element('h2', '', item.title), summary);
   if (item.status === 'pending') root.append(formFor(item));
@@ -638,6 +792,11 @@ function render() {
       item.can_reply,
       item.has_full,
       item.truncated,
+      item.category,
+      item.device,
+      item.session,
+      permissionMode(item),
+      item.key_id,
       item.project,
       item.source,
       item.body,
@@ -658,7 +817,7 @@ function render() {
       nodes.set(item.id, n);
       if (editing && $('panel').hidden) {
         const next = el.querySelector('textarea');
-        if (next && !next.disabled) {
+        if (next && !next.disabled && !next.closest('[hidden]')) {
           next.focus({ preventScroll: true });
           next.setSelectionRange(editing.selectionStart, editing.selectionEnd);
         }
@@ -681,6 +840,8 @@ function render() {
 }
 function clearLogin() {
   closeExtras();
+  projectKeys.clear();
+  keyTransaction((store) => store.clear());
   token = '';
   revision++;
   sessionStorage.removeItem(storageKey);
@@ -1025,6 +1186,8 @@ action('testPush', async () => {
 
 // Phone-only preferences. Server time anchors pauses even if this phone travels.
 const icons = {
+  desktop: 'M2 4h20v13H2zM12 17v4m-5 0h10',
+  lock: 'M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3m-4 4v3',
   devices: 'M3 16V4h13v3M3 16h6M1 19h8m3-9h9v11h-9zM16 18h1',
   project: 'M3 5h7l2 2h9v13H3zM3 10h18',
   chat: 'M20 15a4 4 0 0 1-4 4h-6l-6 3V7a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4zM8 9h8M8 13h5',

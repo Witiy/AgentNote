@@ -1,4 +1,4 @@
-"""AgentNote v0.4. All inbox and conversation operations use authenticated account scope.
+"""AgentNote v0.5. All inbox and conversation operations use authenticated account scope.
 
 The existing HTTPS gateway accepts a narrow list of paths. Actions share those paths
 and their original phone/agent role boundaries, including on migrated installations.
@@ -70,6 +70,19 @@ def setup(db):
     CREATE INDEX IF NOT EXISTS an_queue ON an_jobs(uid,device,status,mode,created_at);
     CREATE INDEX IF NOT EXISTS an_replies ON an_jobs(uid,mid);
     """)
+    # v0.4 inserts name their columns. This keeps both old rows and any rows written
+    # during a rollback read-only. Jobs record what the phone actually confirmed.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        for table, field in (("an_notes", "key_id"), ("an_jobs", "proof")):
+            columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+            if "permission_mode" not in columns:
+                db.execute(
+                    f"ALTER TABLE {table} ADD COLUMN permission_mode TEXT NOT NULL "
+                    "DEFAULT 'readonly' CHECK(permission_mode IN ('readonly','inherit'))"
+                )
+            if field not in columns:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT")
 
 
 def mobile_settings(db, uid):
@@ -222,7 +235,8 @@ def update_preferences(request: Request, data: dict):
 # the same projection. Fetch long text separately to keep inbox refreshes bounded.
 WITH_DELIVERY = """SELECT m.*,d.category,d.mode,d.times,n.device,n.session,n.project,
  n.parent_id,n.seen,n.archived,n.received_at,n.truncated,n.can_reply,
- n.full_text IS NOT NULL AS has_full,n.seq
+ n.full_text IS NOT NULL AS has_full,n.seq,n.key_id,
+ coalesce(n.permission_mode,'readonly') AS permission_mode
  FROM messages m LEFT JOIN an_delivery d ON m.id=d.mid
  LEFT JOIN an_notes n ON n.uid=? AND n.mid=m.id """
 
@@ -290,6 +304,8 @@ def card(db, row, cfg, uid, detail=False):
         archived=bool(row["archived"]),
         truncated=bool(row["truncated"]),
         has_full=bool(row["has_full"]),
+        permission_mode=row["permission_mode"],
+        key_id=row["key_id"],
         followup=job,
         can_reply=bool(
             row["can_reply"]
@@ -376,6 +392,44 @@ def job_for(db, actor, jid):
     return row
 
 
+def job_valid(db, actor, request, cfg):
+    """Recheck a received inherited request after connecting to the local daemon."""
+    t = now()
+    expire(db, actor.uid, t)
+    job = job_for(db, actor, request.job_id)
+    if (
+        job["status"] != "received"
+        or job["permission_mode"] != "inherit"
+        or not job["proof"]
+        or job["project"] != request.project
+        or not cfg.allowed(request.project)["reply"]
+        or not device_enabled(actor.uid, job["phone"], db)
+    ):
+        return False
+    if job["mode"] == "steer":
+        parent = job_for(db, actor, job["running_id"])
+        if (
+            parent["status"] != "running"
+            or not parent["steerable"]
+            or parent["mid"] != job["mid"]
+            or parent["permission_mode"] != "inherit"
+            or not device_enabled(actor.uid, parent["phone"], db)
+        ):
+            return False
+    note = lookup(db, job["mid"])
+    return bool(
+        note
+        and note["can_reply"]
+        and note["key_id"]
+        and note["permission_mode"] == "inherit"
+        and note["project"] == request.project
+        and note["session"] == job["session"]
+        and note["device"] == actor.device
+        and note["created_at"] > t - cfg.retention * 86400
+        and latest(db, actor.uid, note)
+    )
+
+
 def enqueue(db, row, data, actor, t):
     mid = row["id"]
     uid = actor.uid
@@ -384,13 +438,17 @@ def enqueue(db, row, data, actor, t):
     running = str(data.running_id) if data.running_id else None
     if (mode == "steer") != bool(running):
         raise HTTPException(422, "请核对要补充的轮次。")
+    if row["permission_mode"] != data.permission_mode:
+        raise HTTPException(409, "权限模式不匹配，请刷新收件箱并核对原消息。")
     existing = db.execute("SELECT * FROM an_jobs WHERE uid=? AND id=?", (uid, jid)).fetchone()
     if existing:
-        if (existing["mid"], existing["text"], existing["mode"], existing["running_id"]) != (
-            mid,
-            data.text,
-            mode,
-            running,
+        if (
+            existing["mid"] != mid
+            or existing["text"] != data.text
+            or existing["mode"] != mode
+            or existing["running_id"] != running
+            or existing["permission_mode"] != data.permission_mode
+            or existing["proof"] != data.proof
         ):
             raise HTTPException(409, "该追问编号已用于其他内容。")
         return {"ok": True, "status": existing["status"]}
@@ -413,6 +471,7 @@ def enqueue(db, row, data, actor, t):
         if not (
             previous
             and previous["id"] == running
+            and previous["permission_mode"] == row["permission_mode"]
             and previous["status"] == "running"
             and previous["steerable"]
         ):
@@ -425,8 +484,9 @@ def enqueue(db, row, data, actor, t):
         ):
             raise HTTPException(429, "每轮最多补充八次。")
     db.execute(
-        """INSERT INTO an_jobs(uid,id,device,mid,session,project,mode,running_id,text,created_at,status,updated,phone)
-         VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?)""",
+        """INSERT INTO an_jobs(uid,id,device,mid,session,project,mode,running_id,text,
+         created_at,status,updated,phone,permission_mode,proof)
+         VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
         (
             uid,
             jid,
@@ -440,6 +500,8 @@ def enqueue(db, row, data, actor, t):
             t,
             t,
             actor.device,
+            row["permission_mode"],
+            data.proof,
         ),
     )
     db.execute("UPDATE an_notes SET seen=1 WHERE uid=? AND mid=?", (uid, mid))
@@ -467,6 +529,8 @@ def claim(db, actor, data):
         note = lookup(db, row["mid"])
         if (
             not note
+            or row["permission_mode"] != note["permission_mode"]
+            or (row["permission_mode"] == "inherit" and not (row["proof"] and note["key_id"]))
             or note["created_at"] <= t - cfg.retention * 86400
             or not latest(db, uid, note)
             or not cfg.allowed(row["project"])["reply"]
@@ -485,6 +549,9 @@ def claim(db, actor, data):
                 "parent_id": row["mid"],
                 "text": row["text"],
                 "project": row["project"],
+                "permission_mode": row["permission_mode"],
+                "proof": row["proof"],
+                "running_id": row["running_id"],
             }
         }
     return {"job": None}
@@ -591,7 +658,9 @@ def publish(db, actor, msg, tasks):
     mid = str(msg.id)
     t = now()
     category = msg.category or msg.kind
-    fingerprint = digest(msg.model_dump_json(exclude_none=True))
+    # Preserve v0.4 idempotency hashes for both implicit and explicit read-only.
+    omit = {"permission_mode"} if msg.permission_mode == "readonly" else None
+    fingerprint = digest(msg.model_dump_json(exclude_none=True, exclude=omit))
     previous = lookup(db, mid)
     if previous:
         if (previous["device"] or "owner") != actor.device or previous[
@@ -612,6 +681,15 @@ def publish(db, actor, msg, tasks):
         ):
             raise HTTPException(409, "会话或轮次不匹配。")
         parent = job["mid"]
+        if msg.can_reply:
+            original = lookup(db, parent)
+            if (
+                not original
+                or msg.permission_mode != job["permission_mode"]
+                or msg.permission_mode != original["permission_mode"]
+                or msg.key_id != original["key_id"]
+            ):
+                raise HTTPException(409, "本轮项目授权已变化，请从电脑发起新一轮。")
     cfg = mobile_settings(db, uid)
     policy = cfg.override(prefs.read(db), msg.project)
     mode = policy.delivery(category, t)
@@ -664,7 +742,7 @@ def publish(db, actor, msg, tasks):
     )
     db.execute(
         """INSERT INTO an_notes(uid,mid,device,project,session,parent_id,full_text,
-                truncated,can_reply) VALUES(?,?,?,?,?,?,?,?,?)""",
+                truncated,can_reply,permission_mode,key_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
         (
             uid,
             mid,
@@ -675,6 +753,8 @@ def publish(db, actor, msg, tasks):
             text,
             bool(msg.truncated),
             bool(msg.can_reply and allowed["reply"]),
+            msg.permission_mode,
+            msg.key_id,
         ),
     )
     if msg.job_id:
@@ -691,8 +771,13 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
     actor = identity()
     action = data.get("action")
     if action == "policy":
-        with connect() as db:
-            return mobile_settings(db, actor.uid).allowed(parse(wire.Policy, data).project)
+        query = parse(wire.Policy, data)
+        with connect(write=query.job_id is not None) as db:
+            cfg = mobile_settings(db, actor.uid)
+            result = {**cfg.allowed(query.project), "supports_inherit": True}
+            if query.job_id is not None:
+                result["job_valid"] = job_valid(db, actor, query, cfg)
+            return result
     with connect(True) as db:
         if action == "chunk":
             return chunk(db, actor, parse(wire.Chunk, data))

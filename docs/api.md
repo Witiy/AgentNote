@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.4.0"}`。0.4.0 兼容 0.2 / 0.3 的消息接口，并新增以下会话和账户操作。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.5.0"}`。v0.5 兼容 v0.2 至 v0.4 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -81,12 +81,29 @@
 
 ### 会话往返
 
-1. 发送端向 `/api/messages` 提交 `action=policy` 和项目简称 `project`，取回 `sync`、`reply`。仅在本机也允许时同步。普通消息也可使用 `project` 关联通知规则。
+1. 发送端向 `/api/messages` 提交 `action=policy` 和项目简称 `project`，取回 `sync`、`reply`。v0.5 还返回 `supports_inherit=true`，仅表示服务器支持继承模式的消息格式。仅在本机也允许时同步。普通消息也可使用 `project` 关联通知规则。
 2. 已授权的最终回答使用 `kind=notify`、`category=stop`，包含本机生成的 `session` 代号、`project`、摘要 `body`、`full_text` 和 `can_reply`。超长正文先提交多次 `action=chunk`，含同一消息 `id`、`project`、从 0 开始的 `index` 和 `text`，最后用分段数 `chunks` 代替 `full_text`。单段最多 6,000 字符，总上限 120,000 字符，截断时明确传 `truncated=true`。片段组装有效期十分钟。
 3. 手机调用 `POST /api/questions/{消息编号}/reply`，发送 `{"action":"continue","id":"新 UUID v4","text":"追问"}`。追问最多 4,000 字符。相同内容重试复用相同编号。每个可回复的最终回答只接收一次追问，必须是该设备和会话的最新回答。
-4. 原发送设备提交 `action=claim` 和 `sessions` 代号列表（最多 100 个）。响应 `job` 为空或含 `id`、`parent_id`、`session`、`project`、`text`、`mode`。任务只领取一次。领取前的等待期限为 15 分钟。领取后五分钟仍未收到开始回执时标记超时，不自动重发。
+4. 原发送设备提交 `action=claim` 和 `sessions` 代号列表（最多 100 个）。响应 `job` 为空或含 `id`、`parent_id`、`session`、`project`、`text`、`mode`、`permission_mode`、`running_id` 和 `proof`。普通追问的 `running_id` 为 null，补充说明的 `running_id` 为本次追问编号。任务只领取一次。领取前的等待期限为 15 分钟。领取后五分钟仍未收到开始回执时标记超时，不自动重发。
 5. 启动成功后用 `action=receipt`、追问 `id` 和 `status=running` 更新状态，失败传 `failed` 和不含敏感信息的 `error`。新答案按步骤 2 发出，同时携带 `job_id`，完成上一轮。手机在 `followup` 中查看处理状态、`result_id` 和补充说明。
 6. 开启补充说明的客户端在运行回执中增加 `steerable=true`。手机只在该轮运行时用 `action=steer` 和 `running_id` 追加。客户端只在领取时指定同一 `running_id` 才能取回，提交补充后发送 `completed` 或 `failed` 回执。每轮最多八次补充。
+
+### v0.5 项目权限
+
+每张会话卡片的 `permission_mode` 由发送端根据[本机项目授权](mobile-client.md)确定。可选值为 `readonly`（默认只读）和 `inherit`（沿用原会话当前的权限和审批设置）。旧消息和缺少该字段的请求按只读处理，已有记录不能通过重试更换模式。
+
+- 发送端只在服务端明确返回 `supports_inherit=true` 且本机已授权时，才能声明 `inherit`。该模式仅用于可回复的 `stop` 通知，必须包含 `project`、`session`、`can_reply=true`、`key_id` 以及 `full_text` 或 `chunks`。分段时在最后一条通知中声明模式和标识。`key_id` 是对完整项目验证码的 UTF-8 字节计算 SHA-256 所得的小写十六进制字符串的前 24 个字符。验证码本身不上传。
+- 手机在收件箱、详情和会话历史中读取卡片的 `permission_mode` 和 `key_id`。发起 `continue` 或 `steer` 时回传原模式，继承模式还需发送 `proof`。只读消息不提交 `key_id`，只读追问和补充说明不提交 `proof`。服务端核对模式和签名格式，保留原始签名供发送端验证。相同编号的重试应保持内容、模式和签名不变。模式冲突返回 409，缺少必需的签名或格式错误返回 422。手机接口不返回签名。
+- 发送端领取任务后须再次核对本机授权和会话绑定。任务的 `mode` 区分 `reply` 与 `steer`，`permission_mode` 仅供校验。继承模式须由本机使用项目验证码重新计算签名并做常量时间比较，验证失败不得提交给 Codex。禁止把服务端传入的值当作修改本机权限的指令。
+- 在连接 Codex 之后、提交继承模式的追问或补充说明之前，再向 `/api/messages` 提交 `action=policy`、`project` 和刚领取的 `job_id`（UUID v4）。只有带任务编号的请求才返回 `job_valid`。服务端复查发送设备、项目、提交手机、回复开关、任务时效和最新消息。补充说明还要求原追问仍在运行且允许追加。仅在 `job_valid=true` 时继续，字段缺失或请求失败均停止提交。
+
+**签名采用标准 HMAC-SHA256**，密钥为完整的项目验证码（含 `anp_` 前缀）的 UTF-8 字节。签名输入为以下 JavaScript 表达式输出的 UTF-8 字节，不加换行。将结果编码为 64 个小写十六进制字符。
+
+```js
+JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || "", text])
+```
+
+`action` 为 `continue`（对应任务的 `mode=reply`）或 `steer`。`id` 是本条追问或补充说明的编号，`mid` 是原消息编号（任务的 `parent_id`），`session` 取自原卡片，UUID 使用小写带连字符的标准形式。`text` 为去掉首尾空白后实际提交的文本。签名只验证本条输入，不加密消息内容。
 
 ## 参考实现
 

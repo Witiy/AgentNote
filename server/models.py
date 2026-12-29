@@ -10,6 +10,9 @@ Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max
 Project = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
 Session = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{16,80}$")]
 Flag = Annotated[bool, Field(strict=True)]
+PermissionMode = Literal["readonly", "inherit"]
+KeyID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{24}$")]
+Proof = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 MAX_TEXT = 120_000
 
 
@@ -33,6 +36,8 @@ class Message(Strict):
     truncated: Flag | None = None
     chunks: int | None = Field(default=None, ge=1, le=64, strict=True)
     job_id: UUID4 | None = None
+    permission_mode: PermissionMode = "readonly"
+    key_id: KeyID | None = None
 
     @model_validator(mode="after")
     def validate_message(self):
@@ -44,6 +49,12 @@ class Message(Strict):
             raise ValueError("类型不一致")
         if self.chunks and self.full_text is not None:
             raise ValueError("不支持同时传送分片和全文")
+        if self.permission_mode == "inherit" and not (
+            self.can_reply and (self.full_text or self.chunks) and self.key_id
+        ):
+            raise ValueError("继承权限需要可回复的正文及项目验证码标识")
+        if self.permission_mode != "inherit" and "key_id" in self.model_fields_set:
+            raise ValueError("只读消息不接收验证码标识")
         if self.full_text or self.chunks or self.job_id or self.can_reply:
             if self.category != "stop" or not self.session or not self.project:
                 raise ValueError("仅有确切来源的最终答复可关联会话")
@@ -59,6 +70,16 @@ class Followup(Strict):
     id: UUID4
     running_id: UUID4 | None = None
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    permission_mode: PermissionMode = "readonly"
+    proof: Proof | None = None
+
+    @model_validator(mode="after")
+    def validate_permission(self):
+        if self.permission_mode == "inherit" and not self.proof:
+            raise ValueError("继承权限的消息需要验证签名")
+        if self.permission_mode != "inherit" and "proof" in self.model_fields_set:
+            raise ValueError("只读追问不接收签名")
+        return self
 
 
 class Chunk(Strict):
@@ -86,6 +107,7 @@ class Receipt(Strict):
 class Policy(Strict):
     action: Literal["policy"]
     project: Project
+    job_id: UUID4 | None = None
 
 
 class Rule(Strict):

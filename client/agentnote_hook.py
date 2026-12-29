@@ -1,5 +1,6 @@
 """Forward generic events or the final answer for a locally authorized project only."""
 
+import hashlib
 import hmac
 import json
 import signal
@@ -17,6 +18,7 @@ from agentnote_common import (
     grant,
     keep_alive,
     mobile_db,
+    permission_mode,
     remember_turn,
     session_key,
 )
@@ -54,10 +56,17 @@ def post(cfg, payload):
     return data
 
 
-def content_policy(cfg, project):
-    result = post(cfg, {"action": "policy", "project": project["project"]})
+def content_policy(cfg, project, *, job_id=None):
+    request = {"action": "policy", "project": project["project"]}
+    inherited = permission_mode(project) == "inherit"
+    if inherited and job_id:
+        request["job_id"] = job_id
+    result = post(cfg, request)
     sync = result.get("sync") is True
-    return sync, sync and bool(project["reply"]) and result.get("reply") is True
+    compatible = not inherited or (
+        result.get("supports_inherit") is True and (not job_id or result.get("job_valid") is True)
+    )
+    return sync, sync and bool(project["reply"]) and result.get("reply") is True and compatible
 
 
 def attach_text(cfg, data, text, deadline=None):
@@ -128,6 +137,9 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
         payload["job_id"] = job_id
     if sync and isinstance(text, str) and text.strip():
         payload["can_reply"] = reply
+        if reply and permission_mode(project) == "inherit":
+            payload["permission_mode"] = "inherit"
+            payload["key_id"] = hashlib.sha256(project["project_key"].encode()).hexdigest()[:24]
         attach_text(cfg, payload, text, cutoff)
     # Recheck both credentials and the exact grant before making this message replyable.
     active = grant(cfg, project["cwd"])

@@ -24,7 +24,7 @@ python3 -m venv .venv
 .venv/bin/python -IB tests/browser_smoke.py
 ```
 
-已有 Chromium 时可以用 `CHROMIUM_PATH` 指定可执行文件。测试模拟推送权限和订阅，不会给真实设备发消息。加 `--screenshots` 会使用演示数据重新生成文档截图。装齐开发依赖会额外启动临时服务测试手机追问、追加、归档和配对。可显式加 `--conversations` 强制运行。修改推送逻辑后，请另用 iPhone 主屏幕应用验证订阅、锁屏提醒、点击定位与回复。
+已有 Chromium 时可以用 `CHROMIUM_PATH` 指定可执行文件。测试模拟推送权限和订阅，不会给真实设备发消息。加 `--screenshots` 会使用演示数据重新生成文档截图。装齐开发依赖会额外启动临时服务测试只读追问、继承权限的项目验证与签名、刷新和退出登录、追加、归档和配对。可显式加 `--conversations` 强制运行。修改推送逻辑后，请另用 iPhone 主屏幕应用验证订阅、锁屏提醒、点击定位与回复。
 
 ### 可选的本机 HTTPS 检查
 

@@ -5,10 +5,12 @@ import base64
 import fcntl
 import getpass
 import hashlib
+import hmac
 import http.client
 import json
 import os
 import re
+import secrets
 import shlex
 import sqlite3
 import stat
@@ -32,7 +34,9 @@ from agentnote_common import (
     configuration,
     mobile_db,
     origin,
+    permission_mode,
     profile_id,
+    project_row,
     read_owned,
     session_key,
     validate,
@@ -107,13 +111,13 @@ def configure(pair=False):
     require(
         code == 200
         and isinstance(version, str)
-        and re.fullmatch(r"0\.(?:2|[34]\.(?:0|[1-9][0-9]{0,5}))", version),
-        f"需要兼容的 AgentNote 服务（0.2、0.3.x 或 0.4.x），HTTP {code}。",
+        and re.fullmatch(r"0\.(?:2|[345]\.(?:0|[1-9][0-9]{0,5}))", version),
+        f"需要兼容的 AgentNote 服务（0.2、0.3.x、0.4.x 或 0.5.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
-            require(version.startswith("0.4."), "配对需要 0.4.x 服务。")
+            require(version.startswith(("0.4.", "0.5.")), "配对需要 0.4.x 或 0.5.x 服务。")
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
             code, response = api(url, "/api/messages", secret, {"action": "exchange"})
@@ -261,41 +265,93 @@ def hooks(action):
         print("请重启 Codex CLI，在 /hooks 中核对并信任两条 agentnote_hook.py 命令。")
 
 
+def project_list(db, profile):
+    for row in db.execute(
+        """SELECT p.*, i.project_key FROM projects p LEFT JOIN inherited_grants i
+           USING(scope) WHERE profile=? ORDER BY project""",
+        (profile,),
+    ):
+        mode = "仅全文"
+        if row["reply"]:
+            mode = "继承电脑权限" if permission_mode(row) == "inherit" else "只读追问"
+        if row["steer"]:
+            mode += "，可追加"
+        print(row["project"], mode, row["cwd"])
+
+
+def require_private_terminal():
+    require(
+        sys.stdin.isatty() and sys.stdout.isatty(),
+        "请直接在交互终端中确认并查看项目验证码，不要重定向或记录输出。",
+    )
+
+
 def mobile_project(args):
     cfg = configuration()
     profile = profile_id(cfg)
     cwd = str(Path.cwd().resolve(strict=True))
+    with mobile_db(create=True) as db:
+        if args.operation == "list":
+            return project_list(db, profile)
+        old = project_row(db, profile, cwd)
+        if args.operation == "disable":
+            db.execute("DELETE FROM projects WHERE profile=? AND cwd=?", (profile, cwd))
+            print("已关闭此目录的授权。已开始的任务请在原 Codex 检查。")
+            return
     if args.operation == "enable":
         name = args.project.strip()
         require(
             1 <= len(name) <= 60 and name.isprintable() and "/" not in name and chr(92) not in name,
             "请输入 1 到 60 字的公开项目简称，勿填写路径。",
         )
-        require(not args.steer or args.reply, "--steer 须与 --reply 一起使用。")
-        print(f"将把 {cwd} 下启动的 Codex 最终回复同步至 {cfg[0]}。")
-        print(f"仅精确匹配当前目录。项目简称为 {name}。有权访问该收件箱的人可查看同步内容。")
-        if args.reply:
-            print("允许收件箱向绑定的本机只读会话提交输入。可能产生模型费用。")
-            print("请确保文件、外部工具权限、已安装的 Hook 和 MCP 均适合此用途。")
-        if args.steer:
-            print("允许向手机发起的进行中轮次追加输入。")
-        if input("确认授权并重置此目录的旧会话绑定？输入 ENABLE  ") != "ENABLE":
+        inherit = getattr(args, "inherit", False)
+        reply = args.reply or inherit
+        steer = args.steer
+        require(not steer or reply, "--steer 需要 --reply 或 --inherit。")
+    else:
+        require(old is not None and old["reply"], "请先在这个目录启用手机追问。")
+        if args.operation == "key":
+            require(permission_mode(old) == "inherit", "当前项目未开启继承。")
+            require_private_terminal()
+            if input(f"在本机显示「{old['project']}」验证码？输入 SHOW  ") == "SHOW":
+                print(old["project_key"])
             return
-    with mobile_db(create=True) as db:
-        if args.operation == "list":
-            for row in db.execute(
-                "SELECT * FROM projects WHERE profile=? ORDER BY project", (profile,)
-            ):
-                mode = "全文和追问" if row["reply"] else "仅全文"
-                if row["steer"]:
-                    mode += "，可追加"
-                print(row["project"], mode, row["cwd"])
+        inherit = args.mode == "inherit"
+        if permission_mode(old) == args.mode:
+            print("当前目录已使用该模式，原绑定和设置保留。")
             return
+        name, reply, steer = old["project"], old["reply"], old["steer"]
+
+    print(f"将把 {cwd} 下启动的 Codex 最终回复同步至 {cfg[0]}。")
+    print(f"仅精确匹配当前目录。项目简称为 {name}。有权访问该收件箱的人可查看同步内容。")
+    if inherit:
+        require_private_terminal()
+        require(
+            post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
+            "请先将云端升级到 v0.5，再开启继承电脑权限。",
+        )
+        print("继承电脑权限。此目录中可续聊的原会话将按执行时的权限处理手机请求。")
+        print("可包括写文件、运行命令、联网甚至完全访问。审批沿用原设置，部分操作无需确认。")
+        print("请核对项目、MCP、Hook 和服务器。首次使用需在手机输入项目验证码。")
+    elif reply:
+        print("只读追问仅允许已处于只读、沙箱无网络且人工审批的原会话。")
+    if reply:
+        print("手机追问可能产生模型费用。")
+    if steer:
+        print("允许向手机发起的进行中轮次追加输入。")
+    if old:
+        print("切换或重新授权会使旧绑定和验证码失效。请等当前任务结束后再操作。")
+    if not (args.operation == "permissions" and not inherit):
+        confirm = "INHERIT" if inherit else "ENABLE"
+        if input(f"确认授权请输入 {confirm}  ") != confirm:
+            print("已取消，未修改授权。")
+            return
+    require(configuration() == cfg, "发送端配置已变化，请重新核对。")
+    scope = uuid4().hex
+    with mobile_db() as db:
         db.execute("BEGIN IMMEDIATE")
+        require(project_row(db, profile, cwd) == old, "授权已变化，请核对后重试。")
         db.execute("DELETE FROM projects WHERE profile=? AND cwd=?", (profile, cwd))
-        if args.operation == "disable":
-            print("已关闭此目录的授权。已开始的任务请在原 Codex 检查。")
-            return
         require(
             not db.execute(
                 "SELECT 1 FROM projects WHERE profile=? AND project=?", (profile, name)
@@ -303,12 +359,21 @@ def mobile_project(args):
             "当前设备上已有同名项目。",
         )
         db.execute(
-            "INSERT INTO projects VALUES(?,?,?,?,?,?)",
-            (uuid4().hex, profile, cwd, name, args.reply, args.steer),
+            "INSERT INTO projects VALUES(?,?,?,?,?,?)", (scope, profile, cwd, name, reply, steer)
         )
-        print("已授权。请检查 /hooks 中的 Stop，从此目录开始新一轮对话。")
-        if args.reply:
-            print("在另一终端运行 manage.py bridge，原 Codex 请使用只读沙箱和本机 daemon。")
+        if inherit:
+            key = "anp_" + secrets.token_urlsafe(18)
+            db.execute("INSERT INTO inherited_grants(scope,project_key) VALUES(?,?)", (scope, key))
+    if inherit:
+        print(
+            "已开启继承电脑权限。以下验证码长期有效。仅在自己的手机验证项目，勿发给 Codex 或他人。"
+        )
+        print(key)
+    elif reply:
+        print("已设置只读追问。")
+    print("已授权。请检查 /hooks 中的 Stop，从此目录开始新一轮对话。仅使用新回复卡片。")
+    if reply:
+        print("保持本机 daemon 上的原会话打开，并在另一终端运行 manage.py bridge。")
 
 
 def valid_job_id(job):
@@ -316,7 +381,42 @@ def valid_job_id(job):
     return canonical_id(key) and UUID(key).version == 4
 
 
-def validate_job(cfg, job, mode, expected):
+def verify_permission(row, job, mode, running_id):
+    """A phone can acknowledge an existing grant, never create or widen one."""
+    local = permission_mode(row)
+    require(
+        job.get("permission_mode", "readonly") == local,
+        "项目权限已更改，请在电脑发起新一轮，再从最新回复继续。",
+    )
+    proof = job.get("proof")
+    if local == "readonly":
+        require(proof is None, "只读项目不接受继承请求。")
+        return
+    require(
+        job.get("running_id") == running_id
+        and (mode == "steer") == bool(running_id)
+        and isinstance(proof, str)
+        and re.fullmatch("[0-9a-f]{64}", proof)
+        and re.fullmatch(r"anp_[a-zA-Z0-9_-]{24}", row["project_key"]),
+        "手机验证信息不完整，请检查版本及权限设置。",
+    )
+    # Canonical JSON array shared with Web Crypto. Bind both message identifiers,
+    # session and exact text; a steer also identifies the parent phone request.
+    fields = [
+        "agentnote.inherit.v1",
+        "steer" if mode == "steer" else "continue",
+        job["id"],
+        row["mid"],
+        row["session"],
+        running_id or "",
+        job["text"],
+    ]
+    data = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
+    signature = hmac.new(row["project_key"].encode(), data, hashlib.sha256).hexdigest()
+    require(hmac.compare_digest(proof, signature), "手机验证失败，未向 Codex 提交本轮请求。")
+
+
+def validate_job(cfg, job, mode, expected, running_id=None):
     """The remote peer can send text only. Never use a thread ID or cwd from a request."""
     row = bindings(cfg).get(job.get("session"))
     require(
@@ -337,7 +437,8 @@ def validate_job(cfg, job, mode, expected):
         and configuration() == cfg,
         "会话绑定已变化，请从最新回复重试。",
     )
-    require(content_policy(cfg, row)[1], "项目当前未允许手机追问。")
+    verify_permission(row, job, mode, running_id)
+    require(content_policy(cfg, row)[1], "项目当前未允许手机追问，请检查设置和云端版本。")
     with mobile_db() as db:
         # Persist before calling Codex: a lost response must never start the same turn twice.
         result = db.execute(
@@ -351,6 +452,19 @@ def validate_job(cfg, job, mode, expected):
 def receipt(cfg, job, status, **kw):
     response = post(cfg, dict(action="receipt", id=job["id"], status=status, **kw))
     require(response.get("ok") is True, "未确认消息回执。")
+
+
+def check_before_submit(cfg, job, row):
+    # Attaching to the daemon can take several round trips. Recheck remote
+    # revocation first, then the local grant immediately before submission.
+    require(
+        content_policy(cfg, row, job_id=job["id"])[1],
+        "追问已失效，请检查项目设置和设备授权。",
+    )
+    require(
+        bindings(cfg).get(row["session"]) == row and configuration() == cfg,
+        "会话或设备已变化。",
+    )
 
 
 def report_failure(cfg, job, exc):
@@ -467,9 +581,10 @@ class LocalCodex:
             return None
         require(isinstance(frame, str), "Codex 返回了非文本消息。")
         obj = json.loads(frame)
-        # Never approve operations, answer elicitation requests or touch another thread.
+        # The first response from *any* subscribed client can settle a request.
+        # Even a JSON-RPC error could preempt the original terminal's approval.
         if "method" in obj and "id" in obj:
-            self.write({"id": obj["id"], "error": {"code": -32601, "message": "Not supported"}})
+            return obj
         elif obj.get("method") in ("item/completed", "turn/completed"):
             params = obj["params"]
             if params.get("threadId") == self.thread:
@@ -510,7 +625,7 @@ class LocalCodex:
 
     def initialize(self):
         self.call(
-            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.4.1")
+            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.5.0")
         )
         self.write({"method": "initialized"})
 
@@ -520,13 +635,14 @@ class LocalCodex:
         # Do not silently reload an unloaded conversation or downgrade the user's live settings.
         response = self.call("thread/resume", threadId=self.thread, excludeTurns=True)
         self.check_thread(response["thread"], row)
-        sandbox = response["sandbox"]
-        require(
-            sandbox["type"] == "readOnly"
-            and not sandbox.get("networkAccess")
-            and response.get("approvalsReviewer", "user") == "user",
-            "请先在本机为此会话启用只读沙箱、关闭网络访问并保留人工审批。",
-        )
+        if permission_mode(row) == "readonly":
+            sandbox = response["sandbox"]
+            require(
+                sandbox["type"] == "readOnly"
+                and sandbox.get("networkAccess", False) is False
+                and response.get("approvalsReviewer") == "user",
+                "项目为只读。请使用禁用沙箱网络、人工审批的只读会话，或在电脑为该目录授权继承。",
+            )
         latest = self.call(
             "thread/turns/list",
             threadId=self.thread,
@@ -539,7 +655,7 @@ class LocalCodex:
             "当前回合已变化，请只从最新的已完成回复继续。",
         )
 
-    def submit(self, job, turn=None):
+    def submit(self, row, job, turn=None):
         params = dict(
             threadId=self.thread,
             input=[dict(type="text", text=job["text"])],
@@ -549,9 +665,11 @@ class LocalCodex:
             result = self.call("turn/steer", expectedTurnId=turn, **params)
             require(result["turnId"] == turn, "未确认追加到当前回合。")
             return
-        result = self.call(
-            "turn/start", sandboxPolicy=dict(type="readOnly", networkAccess=False), **params
-        )
+        # Overrides can persist beyond one turn. In inherit mode send only the
+        # text and identifiers; Codex applies its live policy and reviewer.
+        if permission_mode(row) == "readonly":
+            params["sandboxPolicy"] = dict(type="readOnly", networkAccess=False)
+        result = self.call("turn/start", **params)
         tid = result["turn"]["id"]
         require(canonical_id(tid), "Codex 返回的回合编号无法验证。")
         return tid
@@ -588,8 +706,9 @@ class LocalCodex:
             if job is None:
                 return
             try:
-                validate_job(cfg, job, "steer", row)
-                self.submit(job, turn)
+                validate_job(cfg, job, "steer", row, parent["id"])
+                check_before_submit(cfg, job, row)
+                self.submit(row, job, turn)
             except Exception as exc:
                 report_failure(cfg, job, exc)
             else:
@@ -603,11 +722,8 @@ def run_job(cfg, job, expected):
     with daemon() as conn:
         agent = LocalCodex(conn, row["thread"])
         agent.attach(row)
-        require(
-            bindings(cfg).get(row["session"]) == row and configuration() == cfg,
-            "会话或设备已变化。",
-        )
-        turn = agent.submit(job)
+        check_before_submit(cfg, job, row)
+        turn = agent.submit(row, job)
         with mobile_db() as db:
             db.execute("UPDATE runs SET turn=? WHERE id=?", (turn, job["id"]))
         receipt(cfg, job, "running", steerable=bool(row["steer"]))
@@ -640,7 +756,7 @@ def bridge(once=False, check=False):
     if check:
         code, data = api(cfg[0], "/api/version")
         require(
-            code == 200 and str(data.get("version", "")).startswith("0.4."),
+            code == 200 and str(data.get("version", "")).startswith(("0.4.", "0.5.")),
             "请检查云端版本与 HTTPS。",
         )
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
@@ -679,6 +795,12 @@ def main():
     enable.add_argument("--project", required=True, help="在手机上显示的项目简称")
     enable.add_argument("--reply", action="store_true", help="允许手机追问本目录已同步的会话")
     enable.add_argument("--steer", action="store_true", help="允许在手机发起的轮次中追加消息")
+    enable.add_argument(
+        "--inherit", action="store_true", help="开启追问并继承原会话权限，需在本机确认"
+    )
+    permissions = operation.add_parser("permissions", help="切换当前已授权项目的续聊权限")
+    permissions.add_argument("mode", choices=["readonly", "inherit"])
+    operation.add_parser("key", help="查看当前项目的手机验证码")
     operation.add_parser("disable")
     operation.add_parser("list")
     options = commands.add_parser(

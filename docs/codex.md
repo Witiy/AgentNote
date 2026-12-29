@@ -4,7 +4,7 @@
 
 已经注册旧客户端时，请先按[迁移指南](upgrade.md)确认原安装。下列步骤用于新安装。
 
-**v0.4 可选功能。** 如果你要在手机阅读 Codex 的完整回答，或在它答完以后继续追问同一会话，请在确认 Stop Hook 后阅读[手机续聊指南](mobile-client.md)。同学邀请或为新机器单独发放令牌时，按[设备配对](sharing.md)将 `configure` 换成 `pair`。
+**v0.5 手机续聊。** 在确认 Stop Hook 后，按[手机续聊指南](mobile-client.md)选择只同步全文、只读追问或继承当前 Codex 会话权限。同学邀请或为新机器单独发放令牌时，按[设备配对](sharing.md)将 `configure` 换成 `pair`。
 
 ## 1. 准备
 

@@ -11,6 +11,8 @@ this check mandatory. Tests use no external push, Codex account or production co
 """
 
 import argparse
+import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -33,6 +35,8 @@ WEB = ROOT / "web"
 ORIGIN = "https://agentnote.example.invalid"
 NOW = datetime.fromisoformat("2026-05-20T16:32:00+08:00")
 SECONDS = int(NOW.timestamp())
+CODE = "anp_0123456789ABCDEFGHIJKLMN"
+INHERIT = dict(permission_mode="inherit", key_id=hashlib.sha256(CODE.encode()).hexdigest()[:24])
 
 MOCK_BROWSER = """
 window.mockSubscribed=true;
@@ -259,7 +263,76 @@ def smoke(page, screenshots):
     assert not errors, errors
 
 
+def permission_smoke(page):
+    """A stale or older inbox must not reuse a draft for a different permission."""
+    fixture = Fixture()
+    item = fixture.items[-1]
+    item.update(session="s" * 24, project="Demo", can_reply=True)
+    fixture.items = [item]
+    page.set_default_timeout(8000)
+    errors = []
+    page.on("pageerror", lambda err: errors.append(err))
+    page.route("**/*", fixture.serve)
+    page.add_init_script(MOCK_BROWSER)
+    page.goto(ORIGIN)
+    page.fill("#token", "example")
+    page.click("#loginSubmit")
+    page.wait_for_selector(".permission-mode.readonly")
+    page.click(".respond")
+    page.fill(".continue textarea", "只读草稿")
+    item.update(INHERIT)
+    page.click("#refresh")
+    page.wait_for_selector(".permission-mode.inherit")
+    assert page.is_hidden(".continue")
+    page.click(".respond")
+    assert page.input_value(".continue textarea") == ""
+    page.fill(".continue textarea", "新草稿")
+    item["key_id"] = "b" * 24
+    page.click("#refresh")
+    page.wait_for_selector(".continue", state="hidden")
+    page.click(".respond")
+    assert page.input_value(".continue textarea") == ""
+    item["permission_mode"] = "unknown"
+    page.click("#refresh")
+    page.wait_for_selector(".permission-mode.unknown")
+    assert not page.locator(".respond").count()
+    del item["permission_mode"]
+    del item["key_id"]
+    page.click("#refresh")
+    page.wait_for_selector(".continue textarea")
+    assert page.input_value(".continue textarea") == "只读草稿"
+    assert not page.locator(".permission-note").count()
+    requests = []
+
+    def old_api(route):
+        requests.append(route.request.post_data_json)
+        route.fulfill(status=200, json={"ok": True})
+
+    page.route("**/api/questions/done/reply", old_api)
+    with page.expect_response("**/api/questions/done/reply"):
+        page.click(".continue .solid")
+    assert set(requests[0]) == {"id", "action", "text"}
+    assert requests[0]["text"] == "只读草稿"
+    assert not errors, errors
+
+
 def conversation_smoke(page, origin, tokens, http):
+    def check_proof(job, action, running_id=""):
+        payload = json.dumps(
+            [
+                "agentnote.inherit.v1",
+                action,
+                job["id"],
+                start["id"],
+                sid,
+                running_id,
+                job["text"],
+            ],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        assert job["proof"] == hmac.new(CODE.encode(), payload.encode(), "sha256").hexdigest()
+
     def send(**data):
         req = Request(
             origin + "/api/messages",
@@ -300,16 +373,21 @@ def conversation_smoke(page, origin, tokens, http):
 
     sid = "a" * 24
     post("Project A", "b" * 24)
-    start = post("Project B", sid)
+    start = post("Project B", sid, **INHERIT)
     errors = []
+    requests = []
+    page.on("request", lambda r: requests.append(r.post_data or ""))
     page.set_default_timeout(8000)
     page.on("pageerror", lambda err: errors.append(err))
     page.goto(origin)
     page.fill("#token", tokens["phone"])
+    page.check("#remember")
     page.click("#loginSubmit")
     page.wait_for_selector("#quickState")
+    assert page.inner_text(".permission-mode.readonly") == "只读"
     page.select_option("#project", "Project B")
     assert page.locator("article:visible").count() == 1
+    assert page.inner_text("article:visible .permission-mode") == "继承电脑权限"
     page.click("article:visible .expand")
     page.wait_for_selector(".markdown code")
     assert page.locator(".markdown img").count() == 0
@@ -317,32 +395,62 @@ def conversation_smoke(page, origin, tokens, http):
     assert len(page.inner_text(".markdown code")) > 1000
     check_widths()
     page.click("article:visible .respond")
-    page.fill("article:visible textarea", "我的问题")
+    text = '我的问题 "1"\n继续 👍'
+    page.fill("article:visible textarea", text)
+    assert "审批" in page.inner_text("article:visible .permission-note")
+    assert page.inner_text("article:visible .continue .solid") == "按电脑权限发送"
+    check_widths()
     with page.expect_response(lambda r: r.url == origin + "/api/inbox"):
         page.click("#refresh")
-    assert page.input_value("article:visible textarea") == "我的问题"
+    assert page.input_value("article:visible textarea") == text
+    code = page.locator("article:visible .project-verify input")
+    code.wait_for()
+    assert page.is_disabled("article:visible .continue .solid")
+    code.fill("anp_" + "Z" * 24)
+    page.click("article:visible .continue .solid")
+    page.wait_for_selector('.project-verify input[aria-invalid="true"]')
+    assert send(action="claim", sessions=[sid])["job"] is None
+    code.fill(CODE)
+    page.fill("article:visible textarea", "误粘贴 " + CODE)
+    page.click("article:visible .continue .solid")
+    page.wait_for_selector('#message:has-text("回复中包含项目验证码")')
+    page.fill("article:visible textarea", text)
     page.click("article:visible .continue .solid")
     page.wait_for_selector(".receipt.queued")
+    assert not any(CODE in body for body in requests)
+    assert page.evaluate("""async () => {
+        const keys = await keyTransaction(store => store.getAll());
+        return keys.length === 1 && keys[0] instanceof CryptoKey && !keys[0].extractable;
+    }""")
+    assert CODE not in page.evaluate("JSON.stringify([localStorage,sessionStorage])")
     assert send(action="claim", sessions=["b" * 24])["job"] is None
     job = send(action="claim", sessions=[sid])["job"]
-    assert job["parent_id"] == start["id"] and job["text"] == "我的问题"
+    assert job["parent_id"] == start["id"] and job["text"] == text
+    assert job["permission_mode"] == "inherit"
+    check_proof(job, "continue")
     send(action="receipt", id=job["id"], status="running", steerable=True)
-    page.click("#refresh")
+    page.reload()
     page.wait_for_selector(".receipt.running")
+    page.select_option("#project", "Project B")
     page.click("article:visible .respond")
     page.fill("article:visible textarea", "补充要求")
+    assert page.inner_text("article:visible .continue .solid") == "按电脑权限补充"
+    page.wait_for_selector("article:visible .continue .solid:enabled")
+    assert page.is_hidden("article:visible .project-verify")
     page.click("article:visible .continue .solid")
     page.wait_for_selector(".receipt.queued")
     steer = send(action="claim", sessions=[sid], running_id=job["id"])["job"]
-    assert steer["text"] == "补充要求"
+    assert steer["text"] == "补充要求" and steer["permission_mode"] == "inherit"
+    check_proof(steer, "steer", job["id"])
     send(action="receipt", id=steer["id"], status="completed")
-    post("Project B", sid, job_id=job["id"])
+    post("Project B", sid, job_id=job["id"], **INHERIT)
     page.click("#refresh")
     page.wait_for_selector(".next-turn")
     page.locator("article:visible .history").first.click()
     page.wait_for_selector("#exitThread")
     page.wait_for_selector("article .next-turn")
     assert page.locator("article:visible").count() == 2
+    assert page.locator("article:visible .permission-mode.inherit").count() == 2
     assert page.locator("article:visible .respond").count() == 1
     page.click("#exitThread")
     page.wait_for_selector("article.focused")
@@ -351,9 +459,11 @@ def conversation_smoke(page, origin, tokens, http):
     page.click("#archived")
     page.wait_for_selector("article:visible .archive")
     assert page.locator("article:visible").count() == 1
+    assert page.inner_text("article:visible .permission-mode") == "继承电脑权限"
     page.click("#settings")
     page.click("#mobile summary")
     page.wait_for_selector("#mobilePrefs")
+    assert "默认只读" in page.inner_text("#permissionHelp")
     page.select_option("#preview", "summary")
     page.click("#addRule")
     page.fill(".rule input[type=text]", "Project B")
@@ -370,6 +480,8 @@ def conversation_smoke(page, origin, tokens, http):
     assert code.startswith("an_invite_")
     check_widths()
     page.click("#logout")
+    page.wait_for_selector("#intro")
+    assert page.evaluate("keyTransaction(store => store.count())") == 0
     page.fill("#token", code)
     page.click("#loginSubmit")
     page.click("#continueLogin")
@@ -457,6 +569,7 @@ def main():
                 service_workers="block",
             )
             smoke(context.new_page(), args.screenshots)
+            permission_smoke(context.new_page())
             if args.conversations or all(
                 importlib.util.find_spec(name) for name in ("fastapi", "uvicorn", "pywebpush")
             ):
