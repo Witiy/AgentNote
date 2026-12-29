@@ -5,15 +5,26 @@
     python tests/browser_smoke.py
 
 To use an existing browser, set CHROMIUM_PATH to its executable. Add --screenshots
-to refresh the two example screenshots in docs/images. All API calls, notification
-permissions, push subscriptions and displayed data are simulated locally.
+to refresh the two example screenshots in docs/images. With the server dependencies
+installed, exercise a disposable loopback API as well. Use --conversations to make
+this check mandatory. Tests use no external push, Codex account or production configuration.
 """
 
 import argparse
+import importlib.util
+import json
 import os
+import re
+import socket
+import subprocess
+import sys
+import time
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
 
 from playwright.sync_api import sync_playwright
 
@@ -248,9 +259,191 @@ def smoke(page, screenshots):
     assert not errors, errors
 
 
+def conversation_smoke(page, origin, tokens, http):
+    def send(**data):
+        req = Request(
+            origin + "/api/messages",
+            data=json.dumps(data).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + tokens["agent"],
+            },
+        )
+        with http.open(req, timeout=5) as response:
+            return json.load(response)
+
+    def post(project, session, **kwargs):
+        text = (
+            "## 测试报告\n共通过 **10 项** 检查。\n"
+            "| 项目 | 结果 |\n| --- | --- |\n| 页面 | 通过 |\n"
+            "\x60\x60\x60text\n" + "unbroken" * 180 + "\n\x60\x60\x60\n"
+            "<img src=x onerror=alert(1)>"
+        )
+        return send(
+            id=str(uuid4()),
+            kind="notify",
+            source="Workstation",
+            category="stop",
+            title="Codex 已回复",
+            body="测试完成。",
+            project=project,
+            session=session,
+            full_text=text,
+            can_reply=True,
+            **kwargs,
+        )
+
+    def check_widths():
+        for width in (320, 390, 760, 390):
+            page.set_viewport_size(dict(width=width, height=844))
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    sid = "a" * 24
+    post("Project A", "b" * 24)
+    start = post("Project B", sid)
+    errors = []
+    page.set_default_timeout(8000)
+    page.on("pageerror", lambda err: errors.append(err))
+    page.goto(origin)
+    page.fill("#token", tokens["phone"])
+    page.click("#loginSubmit")
+    page.wait_for_selector("#quickState")
+    page.select_option("#project", "Project B")
+    assert page.locator("article:visible").count() == 1
+    page.click("article:visible .expand")
+    page.wait_for_selector(".markdown code")
+    assert page.locator(".markdown img").count() == 0
+    assert page.locator(".markdown table tbody tr").count() == 1
+    assert len(page.inner_text(".markdown code")) > 1000
+    check_widths()
+    page.click("article:visible .respond")
+    page.fill("article:visible textarea", "我的问题")
+    with page.expect_response(lambda r: r.url == origin + "/api/inbox"):
+        page.click("#refresh")
+    assert page.input_value("article:visible textarea") == "我的问题"
+    page.click("article:visible .continue .solid")
+    page.wait_for_selector(".receipt.queued")
+    assert send(action="claim", sessions=["b" * 24])["job"] is None
+    job = send(action="claim", sessions=[sid])["job"]
+    assert job["parent_id"] == start["id"] and job["text"] == "我的问题"
+    send(action="receipt", id=job["id"], status="running", steerable=True)
+    page.click("#refresh")
+    page.wait_for_selector(".receipt.running")
+    page.click("article:visible .respond")
+    page.fill("article:visible textarea", "补充要求")
+    page.click("article:visible .continue .solid")
+    page.wait_for_selector(".receipt.queued")
+    steer = send(action="claim", sessions=[sid], running_id=job["id"])["job"]
+    assert steer["text"] == "补充要求"
+    send(action="receipt", id=steer["id"], status="completed")
+    post("Project B", sid, job_id=job["id"])
+    page.click("#refresh")
+    page.wait_for_selector(".next-turn")
+    page.locator("article:visible .history").first.click()
+    page.wait_for_selector("#exitThread")
+    page.wait_for_selector("article .next-turn")
+    assert page.locator("article:visible").count() == 2
+    assert page.locator("article:visible .respond").count() == 1
+    page.click("#exitThread")
+    page.wait_for_selector("article.focused")
+    page.locator("article:visible .archive").first.click()
+    page.wait_for_selector('#message:has-text("已移至归档")')
+    page.click("#archived")
+    page.wait_for_selector("article:visible .archive")
+    assert page.locator("article:visible").count() == 1
+    page.click("#settings")
+    page.click("#mobile summary")
+    page.wait_for_selector("#mobilePrefs")
+    page.select_option("#preview", "summary")
+    page.click("#addRule")
+    page.fill(".rule input[type=text]", "Project B")
+    page.locator(".rule select").first.select_option("push")
+    page.click("#saveMobile")
+    page.wait_for_selector('#message:has-text("已保存会话设置")')
+    check_widths()
+    page.click("#account summary")
+    page.wait_for_selector("#accountData .account-name")
+    page.fill('input[placeholder="新用户名称"]', "Guest")
+    page.click('button:has-text("生成邀请码")')
+    page.wait_for_selector("#codeResult")
+    code = page.locator("#codeResult pre").text_content()
+    assert code.startswith("an_invite_")
+    check_widths()
+    page.click("#logout")
+    page.fill("#token", code)
+    page.click("#loginSubmit")
+    page.click("#continueLogin")
+    page.wait_for_selector("#empty")
+    assert not page.locator("article").count()
+    page.click("#settings")
+    page.click("#account summary")
+    page.wait_for_selector("#accountData .account-name")
+    assert not page.locator('input[placeholder="新用户名称"]').count()
+    page.fill('input[placeholder="设备名称"]', "Demo")
+    page.click('button:has-text("生成配对码")')
+    page.wait_for_selector("#codeResult")
+    assert page.locator("#codeResult pre").text_content().startswith("an_pair_")
+    assert not errors, errors
+
+
+def loopback(page):
+    http = build_opener(ProxyHandler({}))
+    with TemporaryDirectory() as tmp, socket.socket() as sock:
+        env = dict(
+            os.environ,
+            AGENTNOTE_HOME=str(Path(tmp) / "data"),
+            AGENTNOTE_PROXY="0",
+            AGENTNOTE_SENDERS="127.0.0.1",
+        )
+        out = subprocess.check_output(
+            [sys.executable, "-IB", "server/admin.py", "init"], text=True, cwd=ROOT, env=env
+        )
+        tokens = dict(re.findall(r"(agent|phone) = (\S+)", out))
+        sock.bind(("127.0.0.1", 0))
+        origin = "http://127.0.0.1:" + str(sock.getsockname()[1])
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-IB",
+                "-m",
+                "uvicorn",
+                "app:app",
+                "--app-dir",
+                "server",
+                "--fd",
+                str(sock.fileno()),
+                "--log-level",
+                "warning",
+                "--no-access-log",
+                "--no-proxy-headers",
+            ],
+            pass_fds=(sock.fileno(),),
+            cwd=ROOT,
+            env=env,
+        )
+        try:
+            for _ in range(120):
+                if proc.poll() is not None:
+                    raise RuntimeError("Loopback service exited")
+                try:
+                    with http.open(origin + "/healthz", timeout=0.5) as res:
+                        if res.status == 200:
+                            break
+                except OSError:
+                    pass
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("Loopback service unavailable")
+            conversation_smoke(page, origin, tokens, http)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screenshots", action="store_true")
+    parser.add_argument("--conversations", action="store_true")
     args = parser.parse_args()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
@@ -264,6 +457,13 @@ def main():
                 service_workers="block",
             )
             smoke(context.new_page(), args.screenshots)
+            if args.conversations or all(
+                importlib.util.find_spec(name) for name in ("fastapi", "uvicorn", "pywebpush")
+            ):
+                loopback(context.new_page())
+                print(
+                    "PASS loopback full text, conversation, steering, archive, invites and pairing"
+                )
         finally:
             browser.close()
     print("PASS mobile inbox, preferences, conflicts, reply, simulated push and logout")

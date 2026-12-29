@@ -1,8 +1,9 @@
-"""Single-user notification settings. Timestamps are UTC epoch seconds."""
+"""Account-scoped notification settings. Timestamps are UTC epoch seconds."""
 
 import json
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
+from threading import RLock
 from typing import Annotated, Literal
 
 from admin import digest
@@ -149,19 +150,32 @@ def combine(db, sig, t):
 # Transient receipts prevent transport retries from reviving a suppressed request
 # or counting it twice. No title, message, source, option or answer is retained.
 _receipts = OrderedDict()
+_receipt_lock = RLock()
+
+
+def _key(mid):
+    from access import identity
+
+    actor = identity()
+    return actor.uid, actor.device, mid
 
 
 def remember(mid, reason, t):
-    _receipts[mid] = (reason, t + 300)
-    while len(_receipts) > 4096:
-        _receipts.popitem(last=False)
-    return suppressed(mid, t)
+    with _receipt_lock:
+        _receipts[_key(mid)] = (reason, t + 300)
+        while len(_receipts) > 4096:
+            _receipts.popitem(last=False)
+        return suppressed(mid, t)
 
 
 def suppressed(mid, t):
-    if mid in _receipts:
-        reason, until = _receipts[mid]
-        if until > t:
-            return dict(id=mid, status="suppressed", delivery=reason, answer=None, expires_at=None)
-        _receipts.pop(mid, None)
+    key = _key(mid)
+    with _receipt_lock:
+        if key in _receipts:
+            reason, until = _receipts[key]
+            if until > t:
+                return dict(
+                    id=mid, status="suppressed", delivery=reason, answer=None, expires_at=None
+                )
+            _receipts.pop(key, None)
     return None

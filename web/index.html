@@ -16,9 +16,9 @@
       <section id="intro">
         <div class="brand"><img src="/icon.svg" alt="" width="36" height="36" />AgentNote</div>
         <h1>连接收件箱</h1>
-        <p class="lead">接收 Agent 通知，回复正在等待你的问题。</p>
+        <p class="lead">查看 Codex 回复，接着原来的会话提问。</p>
         <form id="login">
-          <label for="token">手机端令牌</label>
+          <label for="token">手机端令牌、邀请码或手机配对码</label>
           <input
             type="password"
             id="token"
@@ -26,13 +26,21 @@
             autocapitalize="off"
             spellcheck="false"
             required
-            placeholder="粘贴手机端令牌"
+            placeholder="粘贴完整内容"
           />
           <label class="check"
             ><input id="remember" type="checkbox" />在这台私人设备上保持登录</label
           >
           <button id="loginSubmit" class="solid" type="submit">连接</button>
         </form>
+        <section id="issued" hidden>
+          <h2>请先保存手机令牌</h2>
+          <p class="lead">
+            邀请码或配对码已使用。令牌只在这里显示一次，请存到密码管理器，勿转发或截图。
+          </p>
+          <div id="issuedKey"></div>
+          <button id="continueLogin" type="button" class="solid">已保存，进入收件箱</button>
+        </section>
         <p class="tip">
           在 iPhone 的 Safari 里轻点「分享」→「添加到主屏幕」。从主屏幕打开并登录即可设置推送。
         </p>
@@ -40,9 +48,7 @@
       <section id="inbox" hidden>
         <header>
           <div class="brand"><img src="/icon.svg" alt="" width="32" height="32" />AgentNote</div>
-          <button id="settings" aria-controls="panel">
-            <span data-icon="sliders"></span>通知设置
-          </button>
+          <button id="settings" aria-controls="panel"><span data-icon="sliders"></span>设置</button>
         </header>
         <div class="row">
           <h1>收件箱</h1>
@@ -54,10 +60,22 @@
         <button id="quickState" hidden aria-controls="panel">
           <span data-icon="bell"></span><span id="effective"></span><span data-icon="next"></span>
         </button>
-        <nav aria-label="消息筛选">
+        <nav id="tabs" aria-label="消息筛选">
           <button id="all" aria-pressed="true">全部消息</button
           ><button id="pending" aria-pressed="false">待回复 <span id="count">0</span></button>
+          <button id="archived" hidden aria-pressed="false">已归档</button>
         </nav>
+        <div id="projectBar" hidden>
+          <label for="project"><span data-icon="project"></span>项目</label>
+          <select id="project" aria-label="按项目筛选"></select>
+        </div>
+        <div id="threadBar" class="sheet" hidden>
+          <button id="exitThread" class="plain"><span data-icon="prev"></span>返回</button>
+          <div>
+            <h2 id="threadName">会话历史</h2>
+            <p id="threadInfo"></p>
+          </div>
+        </div>
         <p id="offline" role="status" hidden>同步失败。请检查连接后刷新。</p>
         <div id="cards"></div>
         <section id="empty" class="sheet" hidden>
@@ -69,9 +87,51 @@
       <section id="panel" hidden aria-labelledby="panelTitle">
         <div class="bar">
           <button id="back"><span data-icon="prev"></span>收件箱</button>
-          <h1 id="panelTitle" tabindex="-1">通知设置</h1>
+          <h1 id="panelTitle" tabindex="-1">设置</h1>
           <button id="save" class="solid" disabled>保存</button>
         </div>
+        <details class="sheet fold" id="account" hidden>
+          <summary><span data-icon="devices"></span>账户与设备</summary>
+          <div id="accountData"></div>
+          <div id="codeResult" hidden></div>
+        </details>
+        <details class="sheet fold" id="mobile" hidden>
+          <summary><span data-icon="chat"></span>会话与隐私</summary>
+          <p id="mobileStatus" role="status" class="note"></p>
+          <fieldset id="mobilePrefs" hidden>
+            <legend class="sr">会话、通知预览和项目例外</legend>
+            <p class="note">
+              发送端也需授权项目。同步后，完整回复将保存在你的 AgentNote 服务器上。关闭全文同步也会暂停续聊。
+            </p>
+            <label class="check"><input id="syncFull" type="checkbox" />同步本轮全文</label>
+            <label class="check"><input id="allowReply" type="checkbox" />允许手机继续原会话</label>
+            <label class="check"><input id="expandDefault" type="checkbox" />默认展开全文</label>
+            <label class="field"
+              >锁屏通知<select id="preview">
+                <option value="generic">仅提醒</option>
+                <option value="title">显示标题</option>
+                <option value="summary">显示摘要</option>
+              </select></label
+            >
+            <p id="previewHint" class="note" hidden>锁屏时，旁人也可能看到消息内容。</p>
+            <label class="field"
+              >消息保留时间<select id="retention">
+                <option value="1">1 天</option>
+                <option value="7">7 天</option>
+                <option value="30">30 天</option>
+              </select></label
+            >
+            <p class="note">归档消息同样会到期。缩短时间可能清除较早的消息。</p>
+            <h3 class="divided">项目例外</h3>
+            <p class="note">全局关闭全文或续聊后，项目内的对应开关不生效。通知分类可以单独设置。</p>
+            <div id="rules"></div>
+            <button type="button" id="addRule" class="plain">＋ 添加项目规则</button>
+            <datalist id="projects"></datalist>
+            <button type="button" class="solid" id="saveMobile" disabled>保存会话设置</button>
+          </fieldset>
+          <button type="button" class="plain" id="reloadMobile" hidden>重新加载会话设置</button>
+        </details>
+        <div id="notifyTitle" class="subhead" hidden><h2>通知设置</h2></div>
         <div id="prefError" role="alert" hidden>
           <span id="prefHint"></span><button id="retry">重新加载</button>
         </div>

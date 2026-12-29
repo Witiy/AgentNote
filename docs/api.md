@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.3.0"}`。0.3.0 沿用 0.2 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.4.0"}`。0.4.0 兼容 0.2 / 0.3 的消息接口，并新增以下会话和账户操作。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -35,7 +35,7 @@
 - `source` 1–40 字，`title` 1–80 字，`body` 和回复各 1–1000 字。选项最多 6 个，每项 1–80 字，不能重复。允许自由回复。
 - 普通通知用 `kind="notify"`，不带选项。`category` 可填 `notify`、`progress`、`error`、`stop` 或 `permission`。提问用 `kind="ask"`，类别省略或填 `ask`。
 - `ttl_seconds` 为 60–86400 的整数，默认 3600。发送端每分钟最多新增 20 条入箱记录。单次 JSON 请求最大 32768 字节，需要 Content-Length。
-- 同一编号和相同请求会返回原记录。已入箱的编号被用于不同内容时返回 409。合并开启时，同一来源和分类、同一规则版本和投递方式下，60 秒内的重复通知合并计数。回合结束只按来源归并，其他通知还会比较标题与正文。不同问题和独立权限申请永不合并。
+- 同一编号和相同请求会返回原记录。已入箱的编号被用于不同内容时返回 409。合并开启时，同一来源和分类、同一规则版本和投递方式下，60 秒内的重复通知合并计数。普通回合结束按设备、项目与来源归并，带会话代号的最终答复逐轮保留，其他通知还会比较标题与正文。不同问题和独立权限申请永不合并。
 
 ## 接口表
 
@@ -64,6 +64,29 @@
 | 413、415、422 | 核对大小、请求类型和字段格式 |
 | 429 | 降低频率，有 Retry-After 时按其建议等待 |
 | 502 | 测试推送未被接受，检查推送服务连通性及本机订阅 |
+
+## v0.4 账户、项目与消息
+
+沿用旧 HTTPS 入口的路径、方法、请求体限制和角色。发送端所有操作仍受出口地址限制。只有配对与邀请兑换使用短时码作为 Bearer，客户端不要记录请求头、响应令牌或问题正文。
+
+| 方法和路径 | 操作 |
+| --- | --- |
+| GET `/api/preferences?account=1` | 查看账户和设备，管理员还可查看用户 |
+| POST `/api/preferences` | 主手机传 `action=invite` 和 `name` 邀请用户，或传 `action=pair`、`name`、`role=agent/phone` 配对设备。返回 `code`、`expires_at` |
+| POST `/api/preferences` 或 `/api/messages` | 分别在手机或发送端带一次性 Bearer 码兑换，正文仅为 `{"action":"exchange"}`，返回 `token` 和 `name` |
+| POST `/api/preferences` | 主手机使用 `rename`、`revoke` 加设备 `id` 改名或解绑，改名还要传 `name`。管理员用 `user`、用户 `id`、`enabled` 管理用户 |
+| GET `/api/preferences?mobile=1` | 会话偏好。POST 到原偏好接口时增加 `action=mobile`，传回含 revision 的整份设置。与六类通知的保存版本独立 |
+| GET `/api/inbox` | 默认未归档，传 `archived=1` 查看已归档，或按 `device` 和 `session` 一同筛选历史。每次最多 200 条。传 `id` 仅取该项及 `full_text` |
+| POST `/api/preferences` | 传 `action=mark`、消息 `id`、`read` 和／或 `archived` 更新标记 |
+
+### 会话往返
+
+1. 发送端向 `/api/messages` 提交 `action=policy` 和项目简称 `project`，取回 `sync`、`reply`。仅在本机也允许时同步。普通消息也可使用 `project` 关联通知规则。
+2. 已授权的最终回答使用 `kind=notify`、`category=stop`，包含本机生成的 `session` 代号、`project`、摘要 `body`、`full_text` 和 `can_reply`。超长正文先提交多次 `action=chunk`，含同一消息 `id`、`project`、从 0 开始的 `index` 和 `text`，最后用分段数 `chunks` 代替 `full_text`。单段最多 6,000 字符，总上限 120,000 字符，截断时明确传 `truncated=true`。片段组装有效期十分钟。
+3. 手机调用 `POST /api/questions/{消息编号}/reply`，发送 `{"action":"continue","id":"新 UUID v4","text":"追问"}`。追问最多 4,000 字符。相同内容重试复用相同编号。每个可回复的最终回答只接收一次追问，必须是该设备和会话的最新回答。
+4. 原发送设备提交 `action=claim` 和 `sessions` 代号列表（最多 100 个）。响应 `job` 为空或含 `id`、`parent_id`、`session`、`project`、`text`、`mode`。任务只领取一次。领取前的等待期限为 15 分钟。领取后五分钟仍未收到开始回执时标记超时，不自动重发。
+5. 启动成功后用 `action=receipt`、追问 `id` 和 `status=running` 更新状态，失败传 `failed` 和不含敏感信息的 `error`。新答案按步骤 2 发出，同时携带 `job_id`，完成上一轮。手机在 `followup` 中查看处理状态、`result_id` 和补充说明。
+6. 开启补充说明的客户端在运行回执中增加 `steerable=true`。手机只在该轮运行时用 `action=steer` 和 `running_id` 追加。客户端只在领取时指定同一 `running_id` 才能取回，提交补充后发送 `completed` 或 `failed` 回执。每轮最多八次补充。
 
 ## 参考实现
 

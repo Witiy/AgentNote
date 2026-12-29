@@ -5,12 +5,30 @@ const labels = { notice: '通知', pending: '待回复', answered: '已回复', 
 let token = sessionStorage.getItem(storageKey) || localStorage.getItem(storageKey) || '';
 let items = [],
   pendingOnly = false,
+  archived = false,
+  thread = null,
+  mobileEnabled = false,
+  autoExpand = false,
+  exchangeBusy = false,
   vapid = null,
   focused = '',
   timer,
   sw,
   revision = 0;
 const nodes = new Map();
+const expanded = new Map();
+const drafts = new Map();
+const retryIds = new Map();
+const sending = new Set();
+const states = {
+  queued: '等待发送端接收',
+  received: '发送端已接收',
+  running: 'Codex 处理中',
+  completed: '已完成',
+  failed: '处理失败',
+  expired: '已过期',
+};
+const liveStates = new Set(['queued', 'received', 'running']);
 function show(message) {
   $('message').textContent = message;
   $('message').hidden = false;
@@ -24,6 +42,106 @@ function element(tag, css, text) {
   node.className = css;
   node.textContent = text;
   return node;
+}
+function button(text, css, run) {
+  const b = element('button', css, text);
+  b.type = 'button';
+  b.onclick = run;
+  return b;
+}
+function copyControl(text, title = '复制') {
+  return button(title, 'plain copy', async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      show('已复制');
+    } catch {
+      show('无法自动复制，请长按文字选择并复制。');
+    }
+  });
+}
+// Render the useful subset of Markdown without interpreting HTML, links or image URLs.
+// Enforce a DOM budget. A pathological response must still be readable as plain text.
+function markdown(raw) {
+  const out = element('div', 'markdown', '');
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  let budget = 2500;
+  function inline(node, text) {
+    let pos = 0;
+    for (const match of text.matchAll(/\x60([^\x60]+)\x60|\*\*([^*]+)\*\*/g)) {
+      if (--budget < 0) break;
+      node.append(text.slice(pos, match.index));
+      node.append(element(match[1] ? 'code' : 'strong', '', match[1] || match[2]));
+      pos = match.index + match[0].length;
+    }
+    node.append(text.slice(pos));
+    return node;
+  }
+  const cells = (line) =>
+    line
+      .trim()
+      .replace(/^\||\|$/g, '')
+      .split('|')
+      .map((x) => x.trim());
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (--budget < 0) {
+      out.append(element('p', 'raw', lines.slice(i).join('\n')));
+      break;
+    }
+    if (!line.trim()) continue;
+    const block = line.match(/^\s{0,3}(\x60{3,}|~{3,})(.*)$/);
+    if (block) {
+      const start = ++i;
+      while (i < lines.length && lines[i].trim() !== block[1]) i++;
+      const text = lines.slice(start, i).join('\n');
+      const container = element('div', 'code-block', '');
+      const bar = element('div', 'row', '');
+      bar.append(element('span', '', block[2].trim() || '代码'), copyControl(text, '复制代码'));
+      const pre = element('pre', '', '');
+      pre.append(element('code', '', text));
+      container.append(bar, pre);
+      out.append(container);
+      continue;
+    }
+    if (line.includes('|') && lines[i + 1]?.includes('|')) {
+      const header = cells(line);
+      const divider = cells(lines[i + 1]);
+      if (
+        header.length > 1 &&
+        header.length <= 24 &&
+        header.length === divider.length &&
+        divider.every((v) => /^:?-{1,}:?$/.test(v))
+      ) {
+        const wrap = element('div', 'table-wrap', '');
+        const table = element('table', '', '');
+        const head = table.createTHead().insertRow();
+        const body = table.createTBody();
+        for (const text of header) {
+          const th = inline(element('th', '', ''), text);
+          th.scope = 'col';
+          head.append(th);
+        }
+        i++;
+        while (budget > 0 && lines[i + 1]?.includes('|')) {
+          const values = cells(lines[i + 1]);
+          if (values.length !== header.length) break;
+          i++;
+          const tr = body.insertRow();
+          budget -= values.length + 1;
+          for (const value of values) inline(tr.insertCell(), value);
+        }
+        wrap.append(table);
+        out.append(wrap);
+        continue;
+      }
+    }
+    const heading = line.match(/^#{1,6}\s+(.+)$/);
+    if (heading) out.append(inline(element('h3', '', ''), heading[1]));
+    else if (line.startsWith('> '))
+      out.append(inline(element('blockquote', '', ''), line.slice(2)));
+    else out.append(inline(element('p', '', ''), line.replace(/^[*-] /, '• ')));
+  }
+  return out;
 }
 async function api(path, data) {
   const headers = { Authorization: 'Bearer ' + token };
@@ -40,7 +158,10 @@ async function api(path, data) {
   if (response.ok && result === null) throw new Error('服务响应异常');
   if (response.ok) return result;
   const instructions = {
-    401: '手机端令牌无效，请重新登录。',
+    401:
+      data?.action === 'exchange'
+        ? '邀请码或配对码无效、已使用或已过期。'
+        : '手机端令牌无效，请重新登录。',
     403: '服务拒绝了访问，请检查服务器与网络规则。',
     429: '请求过于频繁，请稍后重试。',
   };
@@ -71,9 +192,12 @@ function formFor(item) {
   input.rows = 2;
   input.maxLength = 1000;
   input.setAttribute('aria-label', '回复内容');
+  input.value = drafts.get(item.id) || '';
   const send = element('button', 'solid send', '确认回复');
   send.disabled = true;
   function update() {
+    if (input.value) drafts.set(item.id, input.value);
+    else drafts.delete(item.id);
     send.disabled = !input.value.trim();
     for (const button of choices.children)
       button.setAttribute('aria-pressed', String(input.value === button.textContent));
@@ -89,6 +213,7 @@ function formFor(item) {
     choices.append(b);
   }
   input.oninput = update;
+  update();
   const actions = element('div', 'actions', '');
   actions.append(
     element('span', '', item.expires_at ? stamp(item.expires_at) + ' 前可回复' : '仅可回复一次'),
@@ -106,6 +231,7 @@ function formFor(item) {
         answer: input.value.trim(),
       });
       if (token !== auth) return;
+      drafts.delete(item.id);
       send.textContent = '已提交';
       show('已提交回复');
     } catch (err) {
@@ -120,6 +246,292 @@ function formFor(item) {
     await sync();
   };
   return form;
+}
+function projectLabel(item) {
+  return [item.source, item.project].filter(Boolean).join(' · ');
+}
+function sessionLabel(item) {
+  return [projectLabel(item), item.session && '会话 ' + item.session.slice(-6)]
+    .filter(Boolean)
+    .join(' · ');
+}
+async function mark(item, changes, btn) {
+  const auth = token;
+  if (btn) btn.disabled = true;
+  try {
+    await api('preferences', { action: 'mark', id: item.id, ...changes });
+    if (token !== auth) return;
+    if ('archived' in changes) {
+      show(changes.archived ? '已移至归档' : '已移回收件箱');
+      await sync();
+    } else {
+      const current = items.find((x) => x.id === item.id);
+      if (current) {
+        current.read = changes.read;
+        updateRead(nodes.get(item.id)?.el, current);
+      }
+    }
+  } catch (err) {
+    if (token === auth) show(err.status ? err.message : '未确认更改，请刷新后重试。');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+function updateRead(root, item) {
+  const toggle = root?.querySelector('.mark-read');
+  if (!toggle) return;
+  root.classList.toggle('unread', !item.read);
+  toggle.textContent = item.read ? '标为未读' : '标为已读';
+  toggle.onclick = () => mark(item, { read: !item.read }, toggle);
+}
+const inView = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (entry.isIntersecting) {
+      inView.unobserve(entry.target);
+      entry.target.dispatchEvent(new Event('loadfull'));
+    }
+  }
+});
+function fullControl(root, item, summary, tools) {
+  const full = element('section', 'full', '');
+  full.id = 'full-' + item.id;
+  full.hidden = true;
+  const title = element('span', '', '展开全文');
+  const toggle = button('', 'expand', () => setExpanded(full.hidden, true));
+  toggle.append(title, icon('down'));
+  toggle.setAttribute('aria-controls', full.id);
+  toggle.setAttribute('aria-expanded', 'false');
+  tools.append(toggle);
+  root.append(full);
+  let busy = false,
+    loaded = false;
+  async function loadFull() {
+    if (busy || loaded || !root.isConnected || full.hidden) return;
+    busy = true;
+    full.replaceChildren(element('p', 'note', '正在读取全文…'));
+    const auth = token;
+    try {
+      const data = await api('inbox?id=' + encodeURIComponent(item.id));
+      if (token !== auth || !root.isConnected) return;
+      if (data.id !== item.id || !data.full_text) throw new Error('无法读取');
+      full.replaceChildren(markdown(data.full_text));
+      if (data.full_text.length > 1600) {
+        const collapse = button('收起全文', 'plain', () => setExpanded(false, true));
+        const top = element('div', 'row', '');
+        top.append(collapse, copyControl(data.full_text, '复制正文'));
+        full.prepend(top);
+      }
+      if (data.truncated)
+        full.append(element('p', 'warn', '回复较长，仅同步了部分内容，请在原会话查看其余内容。'));
+      full.append(copyControl(data.full_text, '复制正文'));
+      loaded = true;
+      summary.hidden = !full.hidden;
+    } catch (err) {
+      if (token !== auth || !root.isConnected) return;
+      full.replaceChildren(
+        element('p', 'warn', err.status ? err.message : '暂时无法获取全文。'),
+        button('重试', 'plain', loadFull),
+      );
+    } finally {
+      busy = false;
+    }
+  }
+  function setExpanded(open, user) {
+    title.textContent = open ? '收起全文' : item.truncated ? '查看已同步内容' : '展开全文';
+    toggle.setAttribute('aria-expanded', String(open));
+    full.hidden = !open;
+    summary.hidden = open && loaded;
+    inView.unobserve(root);
+    if (user) expanded.set(item.id, open);
+    if (!open) {
+      if (user && root.getBoundingClientRect().bottom < 100) {
+        root.scrollIntoView({ block: 'start' });
+      }
+      return;
+    }
+    if (user) {
+      if (!item.read) mark(item, { read: true });
+      loadFull();
+    } else if (!loaded) inView.observe(root);
+  }
+  root.addEventListener('loadfull', loadFull);
+  setExpanded(expanded.get(item.id) ?? autoExpand, false);
+}
+function conversationInput(item, tools, root, steering) {
+  const label = steering ? '补充说明' : '回复';
+  const key = (steering ? 'steer:' : 'continue:') + item.id;
+  const form = element('form', 'reply continue', '');
+  form.hidden = !drafts.has(key);
+  form.id = 'continue-' + item.id;
+  const input = element('textarea', '', '');
+  input.rows = 2;
+  input.maxLength = 4000;
+  input.required = true;
+  input.id = 'draft-' + item.id;
+  input.placeholder = steering ? '补充本轮要求…' : '继续这个会话…';
+  input.value = drafts.get(key) || '';
+  const info = element(
+    'label',
+    '',
+    (steering ? '补充到这一轮' : '回复原会话') + ' · ' + sessionLabel(item),
+  );
+  info.htmlFor = input.id;
+  const toggle = button('', 'solid respond', () => {
+    form.hidden = !form.hidden;
+    toggle.setAttribute('aria-expanded', String(!form.hidden));
+    title.textContent = form.hidden ? label : '收起输入框';
+    if (!form.hidden) input.focus();
+  });
+  toggle.setAttribute('aria-expanded', String(!form.hidden));
+  toggle.setAttribute('aria-controls', form.id);
+  const title = element('span', '', form.hidden ? label : '收起输入框');
+  toggle.append(icon('reply'), title);
+  tools.append(toggle);
+  const row = element('div', 'actions', '');
+  const caution = element(
+    'span',
+    '',
+    steering ? '发送后将补充到正在处理的这一轮。' : '将发起新一轮，可能触发工具调用。',
+  );
+  const send = element('button', 'solid', '发送');
+  row.append(caution, send);
+  form.append(info, input, row);
+  root.append(form);
+  function update() {
+    input.disabled = sending.has(key);
+    send.disabled = input.disabled || !input.value.trim();
+    if (!input.disabled && input.value) send.textContent = '发送';
+  }
+  input.oninput = () => {
+    if (input.value) drafts.set(key, input.value);
+    else drafts.delete(key);
+    update();
+  };
+  update();
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text || send.disabled || sending.has(key)) return;
+    const auth = token;
+    const previous = retryIds.get(key);
+    const request =
+      previous?.text === text
+        ? previous
+        : {
+            action: steering ? 'steer' : 'continue',
+            id: crypto.randomUUID(),
+            text,
+            ...(steering ? { running_id: item.followup.id } : {}),
+          };
+    retryIds.set(key, request);
+    sending.add(key);
+    update();
+    try {
+      await api('questions/' + encodeURIComponent(item.id) + '/reply', request);
+      if (auth !== token) return;
+      drafts.delete(key);
+      retryIds.delete(key);
+      send.textContent = '已提交';
+      input.value = '';
+      form.hidden = true;
+      title.textContent = label;
+      toggle.setAttribute('aria-expanded', 'false');
+      if (!steering) toggle.disabled = true;
+      show('已提交，等待发送端接收。');
+    } catch (err) {
+      if (auth !== token) return;
+      const hint = err.status
+        ? err.message
+        : '未确认发送结果。请先刷新，重试相同内容会沿用原编号。';
+      caution.textContent = hint;
+      show(hint);
+    } finally {
+      sending.delete(key);
+      update();
+    }
+    await sync();
+  };
+}
+function receipt(entry, steering) {
+  const container = element('div', 'answer response', '');
+  container.append(
+    element('b', '', steering ? '你的补充' : '你的追问'),
+    document.createTextNode(entry.text),
+  );
+  const status = element('div', 'receipt ' + entry.status, states[entry.status] || entry.status);
+  status.setAttribute('role', 'status');
+  if (entry.error) status.append(document.createTextNode(' · ' + entry.error));
+  container.append(status);
+  return container;
+}
+function openMessage(id) {
+  focused = '';
+  history.replaceState(null, '', '/#' + encodeURIComponent(id));
+  if (nodes.has(id)) render();
+  else switchFolder(false);
+}
+function threadCard(root, item, summary) {
+  const tools = element('div', 'thread-actions', '');
+  const step = item.followup;
+  for (const entry of [step, ...(step?.steers || [])]) {
+    if (!entry) continue;
+    const key = (entry === step ? 'continue:' : 'steer:') + item.id;
+    const pending = retryIds.get(key);
+    if (pending?.id === entry.id) {
+      if (drafts.get(key)?.trim() === entry.text) drafts.delete(key);
+      retryIds.delete(key);
+    }
+  }
+  if (item.has_full) fullControl(root, item, summary, tools);
+  if (step) {
+    root.append(receipt(step, false));
+    for (const s of step.steers || []) root.append(receipt(s, true));
+    if (step.result_id)
+      root.append(button('查看下一轮回复', 'plain next-turn', () => openMessage(step.result_id)));
+  }
+  root.append(tools);
+  if (step?.status === 'running' && step.steerable) conversationInput(item, tools, root, true);
+  else if (!step && item.can_reply) conversationInput(item, tools, root, false);
+  // A new desktop turn or disabled project can arrive while this phone is typing.
+  // Keep the local draft accessible; never retarget it to a different turn.
+  const staleKey = ['continue:', 'steer:']
+    .map((part) => part + item.id)
+    .find(
+      (key) =>
+        drafts.has(key) &&
+        !sending.has(key) &&
+        (key.startsWith('steer:') ? !step?.steerable : !item.can_reply),
+    );
+  if (staleKey) {
+    const note = element('div', 'answer', drafts.get(staleKey));
+    note.prepend(element('b', '', '本轮已无法提交，请核对后再发送'));
+    const controls = element('div', 'row', '');
+    controls.append(
+      copyControl(drafts.get(staleKey), '复制草稿'),
+      button('清除', 'plain', () => {
+        drafts.delete(staleKey);
+        note.remove();
+      }),
+    );
+    note.append(controls);
+    root.append(note);
+  }
+  if (!tools.children.length) tools.remove();
+  const buttons = element('div', 'card-tools', '');
+  if (item.session && !thread) {
+    const historyButton = button('', 'plain history', () => openThread(item));
+    historyButton.append(icon('history'), document.createTextNode('会话历史'));
+    buttons.append(historyButton);
+  }
+  buttons.append(button('', 'plain mark-read'));
+  if (item.status !== 'pending' && !liveStates.has(step?.status)) {
+    const archive = button(item.archived ? '移回收件箱' : '归档', 'plain archive', () => {
+      mark(item, { archived: !item.archived }, archive);
+    });
+    buttons.append(archive);
+  }
+  root.append(buttons);
+  updateRead(root, item);
 }
 function card(item) {
   const root = element('article', 'sheet ' + item.status, '');
@@ -136,60 +548,158 @@ function card(item) {
       element('span', 'cat', cat[0] + (item.count > 1 ? ' ×' + item.count : '')),
       info.firstChild,
     );
-  root.append(info, element('h2', '', item.title), element('p', 'body', item.body));
+  root.append(info);
+  if (item.project || item.session)
+    root.append(
+      element(
+        'div',
+        'project-name',
+        [item.project, item.session && '会话 ' + item.session.slice(-6)]
+          .filter(Boolean)
+          .join(' · '),
+      ),
+    );
+  const summary = element('p', 'body', item.body);
+  root.append(element('h2', '', item.title), summary);
   if (item.status === 'pending') root.append(formFor(item));
   if (item.status === 'answered') {
     const answer = element('div', 'answer', item.answer);
     answer.prepend(element('b', '', '你的回复'));
+    if (mobileEnabled)
+      answer.append(
+        element(
+          'div',
+          'receipt',
+          item.received_at ? '发送端已接收 · ' + stamp(item.received_at) : '已提交，等待发送端读取',
+        ),
+      );
     root.append(answer);
   }
+  if (mobileEnabled) threadCard(root, item, summary);
   return root;
 }
+function filterProjects() {
+  const data = [...new Set(items.map((i) => i.project).filter(Boolean))];
+  const select = $('project');
+  $('projectBar').hidden = !!thread || !data.length;
+  if (thread) return;
+  const before = select.value;
+  if (JSON.stringify(data) !== select.dataset.items || !select.options.length) {
+    select.dataset.items = JSON.stringify(data);
+    select.replaceChildren(new Option('全部项目', ''));
+    $('projects').replaceChildren();
+    for (const key of data) {
+      select.add(new Option(key, key));
+      $('projects').append(new Option(key, key));
+    }
+  }
+  select.value = data.includes(before) ? before : '';
+}
+function unmount(n) {
+  inView.unobserve(n.el);
+  n.el.remove();
+}
 function render() {
-  const count = items.filter((i) => i.status === 'pending').length;
+  filterProjects();
+  $('tabs').hidden = !!thread;
+  $('threadBar').hidden = !thread;
+  $('count').hidden = archived;
+  const project = thread ? '' : $('project').value;
+  const matches = (item) => !project || project === item.project;
+  const filtered = items.filter(matches);
+  const count = filtered.filter((i) => i.status === 'pending').length;
   $('count').textContent = count;
-  $('all').setAttribute('aria-pressed', String(!pendingOnly));
+  $('all').setAttribute('aria-pressed', String(!pendingOnly && !archived));
   $('pending').setAttribute('aria-pressed', String(pendingOnly));
-  $('empty').hidden = !!(pendingOnly ? count : items.length);
+  $('archived').setAttribute('aria-pressed', String(archived));
+  $('empty').hidden = !!(pendingOnly ? count : filtered.length);
   $('empty').querySelector('p').textContent = pendingOnly
     ? '所有问题都已处理'
-    : '暂无消息，等待 Agent 发来第一条通知。';
+    : archived
+      ? '还没有归档消息。'
+      : thread
+        ? '暂时没有这段会话的记录。'
+        : '暂无消息，等待 Agent 发来第一条通知。';
   const alive = new Set(items.map((i) => i.id));
   for (const [id, n] of nodes)
     if (!alive.has(id)) {
-      n.el.remove();
+      unmount(n);
       nodes.delete(id);
     }
   const container = $('cards');
   items.forEach((item, index) => {
     let n = nodes.get(item.id);
-    if (!n || n.status !== item.status || n.count !== item.count) {
+    const signature = JSON.stringify([
+      item.status,
+      item.count,
+      item.archived,
+      item.received_at,
+      item.followup,
+      item.can_reply,
+      item.has_full,
+      item.truncated,
+      item.project,
+      item.source,
+      item.body,
+      autoExpand,
+      mobileEnabled,
+    ]);
+    if (!n || n.signature !== signature) {
+      const editing =
+        n && n.el.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA'
+          ? document.activeElement
+          : null;
       const el = card(item);
-      if (n) n.el.replaceWith(el);
-      n = { el, status: item.status, count: item.count };
+      if (n) {
+        inView.unobserve(n.el);
+        n.el.replaceWith(el);
+      }
+      n = { el, signature };
       nodes.set(item.id, n);
+      if (editing && $('panel').hidden) {
+        const next = el.querySelector('textarea');
+        if (next && !next.disabled) {
+          next.focus({ preventScroll: true });
+          next.setSelectionRange(editing.selectionStart, editing.selectionEnd);
+        }
+      }
     }
+    if (mobileEnabled) updateRead(n.el, item);
     const before = container.children[index];
     if (before !== n.el) container.insertBefore(n.el, before || null);
-    n.el.hidden = pendingOnly && item.status !== 'pending';
+    n.el.hidden = !matches(item) || (pendingOnly && item.status !== 'pending');
     n.el.classList.toggle('focused', item.id === focused);
   });
   const id = location.hash.slice(1);
   if (id && focused !== id && nodes.has(id)) {
     focused = id;
     pendingOnly = false;
+    $('project').value = '';
     render();
     if ($('panel').hidden) nodes.get(id).el.scrollIntoView({ block: 'start' });
   }
 }
 function clearLogin() {
+  closeExtras();
   token = '';
   revision++;
   sessionStorage.removeItem(storageKey);
   localStorage.removeItem(storageKey);
   items = [];
   nodes.clear();
+  expanded.clear();
+  drafts.clear();
+  retryIds.clear();
+  sending.clear();
+  inView.disconnect();
   $('cards').replaceChildren();
+  $('project').replaceChildren();
+  delete $('project').dataset.items;
+  $('projects').replaceChildren();
+  $('threadName').textContent = $('threadInfo').textContent = '';
+  $('issuedKey').replaceChildren();
+  $('issued').hidden = true;
+  $('login').hidden = false;
   $('login').reset();
   $('panel').hidden = $('inbox').hidden = true;
   base = draft = null;
@@ -198,17 +708,30 @@ function clearLogin() {
   $('quickState').hidden = true;
   $('intro').hidden = false;
   pendingOnly = false;
+  mobileEnabled = autoExpand = archived = false;
+  thread = null;
   focused = '';
+  history.replaceState(null, '', '/');
 }
 async function sync() {
-  if (!token) return;
+  if (!token || exchangeBusy || !$('issued').hidden) return;
   const key = ++revision;
   try {
-    const result = await api('inbox');
+    const query = thread
+      ? '?' + new URLSearchParams({ session: thread.session, device: thread.device })
+      : archived
+        ? '?archived=1'
+        : '';
+    const result = await api('inbox' + query);
     if (key !== revision) return;
     items = result.items;
+    mobileEnabled = !!result.mobile || /^0\.([4-9]|\d{2,})\./.test(result.version || '');
+    autoExpand = !!result.mobile?.expanded;
+    for (const id of ['account', 'mobile', 'archived', 'notifyTitle'])
+      $(id).hidden = !mobileEnabled;
     vapid = result.vapid_key;
-    if (result.version) document.querySelector('footer').textContent = 'AgentNote · v' + result.version;
+    document.querySelector('footer').textContent =
+      'AgentNote' + (result.version ? ' · v' + result.version : '');
     $('intro').hidden = true;
     $('inbox').hidden = !$('panel').hidden;
     if (
@@ -245,10 +768,20 @@ async function sync() {
     } else $('offline').hidden = false;
   }
 }
-$('login').onsubmit = async (e) => {
-  e.preventDefault();
-  token = $('token').value.trim();
-  if (!token) return;
+function displaySecret(parent, value, copyLabel) {
+  const raw = element('pre', 'secret', value);
+  const reveal = button('显示', 'plain', () => {
+    raw.hidden = !raw.hidden;
+    reveal.textContent = raw.hidden ? '显示' : '隐藏';
+    reveal.setAttribute('aria-expanded', String(!raw.hidden));
+  });
+  raw.hidden = true;
+  reveal.setAttribute('aria-expanded', 'false');
+  const row = element('div', 'secret-row', '');
+  row.append(reveal, copyControl(value, copyLabel));
+  parent.append(row, raw);
+}
+async function login() {
   $('loginSubmit').disabled = true;
   if (await sync()) {
     localStorage.removeItem(storageKey);
@@ -257,13 +790,90 @@ $('login').onsubmit = async (e) => {
     $('token').value = '';
   }
   $('loginSubmit').disabled = false;
+}
+$('login').onsubmit = async (e) => {
+  e.preventDefault();
+  const input = $('token').value.trim();
+  if (!input || exchangeBusy) return;
+  token = input;
+  if (!/^an_(invite|pair)_/.test(input)) return login();
+  exchangeBusy = $('loginSubmit').disabled = true;
+  try {
+    const result = await api('preferences', { action: 'exchange' });
+    if (!/^an_phone_[\w-]{43}$/.test(result.token)) throw new Error('无效令牌');
+    token = result.token;
+    $('token').value = '';
+    $('login').hidden = true;
+    $('issued').hidden = false;
+    displaySecret($('issuedKey'), token, '复制令牌');
+  } catch (err) {
+    token = '';
+    show(err.status ? err.message : '无法确认兑换结果，请联系邀请人核对。');
+  } finally {
+    exchangeBusy = $('loginSubmit').disabled = false;
+  }
 };
-$('all').onclick = () => {
-  pendingOnly = false;
+$('continueLogin').onclick = () => {
+  $('issued').hidden = true;
+  $('issuedKey').replaceChildren();
+  $('login').hidden = false;
+  login();
+};
+function changeScope() {
+  for (const n of nodes.values()) unmount(n);
+  nodes.clear();
+  items = [];
+  $('empty').hidden = true;
+  $('projectBar').hidden = true;
+  $('threadBar').hidden = !thread;
+  $('tabs').hidden = !!thread;
+  $('clock').textContent = '同步中…';
+  $('project').value = '';
+  return sync();
+}
+function forgetFocus() {
+  focused = '';
+  history.replaceState(null, '', '/');
+}
+function switchFolder(next, waiting = false) {
+  const reload = !!thread || archived !== next;
+  thread = null;
+  pendingOnly = waiting;
+  archived = next;
+  if (reload) return changeScope();
+  if (!items.length) sync();
   render();
+}
+function openThread(item) {
+  forgetFocus();
+  thread = {
+    session: item.session,
+    device: item.device,
+    archived,
+    waiting: pendingOnly,
+    source: item.id,
+  };
+  $('threadName').textContent = item.project || '会话历史';
+  $('threadInfo').textContent = item.source + ' · 会话 ' + item.session.slice(-6) + ' · 含已归档';
+  archived = pendingOnly = false;
+  window.scrollTo(0, 0);
+  changeScope();
+}
+$('exitThread').onclick = () => {
+  if (!thread) return;
+  const { archived, waiting, source } = thread;
+  openFolder(archived, waiting);
+  history.replaceState(null, '', '/#' + encodeURIComponent(source));
 };
-$('pending').onclick = () => {
-  pendingOnly = true;
+function openFolder(next, waiting = false) {
+  forgetFocus();
+  switchFolder(next, waiting);
+}
+$('all').onclick = () => openFolder(false);
+$('pending').onclick = () => openFolder(false, true);
+$('archived').onclick = () => openFolder(true);
+$('project').onchange = () => {
+  forgetFocus();
   render();
 };
 $('refresh').onclick = async () => {
@@ -272,15 +882,22 @@ $('refresh').onclick = async () => {
 window.addEventListener('hashchange', () => {
   focused = '';
   if (!token) return;
-  if (!$('panel').hidden && !dirty() && !saving) closeSettings();
-  render();
+  if (!$('panel').hidden && !dirty() && !saving && !mobileDirty() && !accountBusy && !mobileBusy)
+    closeSettings();
+  if (thread || archived) switchFolder(false);
+  else render();
 });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) sync();
 });
+let ticks = 0;
 setInterval(() => {
-  if (!document.hidden && !$('inbox').hidden) sync();
-}, 18000);
+  const active = items.some((i) => liveStates.has(i.followup?.status));
+  if (!document.hidden && !$('inbox').hidden && (active || ++ticks >= 4)) {
+    ticks = 0;
+    sync();
+  }
+}, 4500);
 
 let workerStatus = 'unsupported';
 if (window.isSecureContext && 'serviceWorker' in navigator) {
@@ -308,7 +925,8 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
     focused = '';
     if (typeof e.data.id === 'string')
       history.replaceState(null, '', '/' + (e.data.id ? '#' + encodeURIComponent(e.data.id) : ''));
-    sync();
+    if (thread || archived) switchFolder(false);
+    else sync();
   });
 }
 async function subscription() {
@@ -324,7 +942,7 @@ async function pushState() {
     $('enable').hidden = !!active;
     $('disable').hidden = $('testPush').hidden = !active;
     info = active
-      ? '本机已订阅，锁屏仅显示简短提示。测试推送会忽略静音设置。'
+      ? '本机已订阅。测试推送会忽略静音设置。'
       : '开启推送后，即使收件箱未打开也可收到提醒。';
     if (Notification.permission === 'denied') {
       $('enable').hidden = $('testPush').hidden = true;
@@ -407,6 +1025,13 @@ action('testPush', async () => {
 
 // Phone-only preferences. Server time anchors pauses even if this phone travels.
 const icons = {
+  devices: 'M3 16V4h13v3M3 16h6M1 19h8m3-9h9v11h-9zM16 18h1',
+  project: 'M3 5h7l2 2h9v13H3zM3 10h18',
+  chat: 'M20 15a4 4 0 0 1-4 4h-6l-6 3V7a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4zM8 9h8M8 13h5',
+  reply: 'M10 5 3 12l7 7M4 12h10q7 0 7 7',
+  down: 'm6 9 6 6 6-6',
+  archive: 'M3 4h18v5H3zM5 9v11h14V9M10 13h4',
+  history: 'M4 11a8 8 0 1 1 2 7M2 7v5h5m5-5v6l3 2',
   sliders:
     'M3 7h5m4 0h9M3 17h10m4 0h4M8 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0m5 10a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
   refresh: 'M21 4v6h-6M21 10a9 9 0 1 0-2 8',
@@ -450,6 +1075,337 @@ const defaults = [
   ],
   ['免打扰', '全部静默入箱', 'moon', ['silent', 'silent', 'silent', 'silent', 'silent', 'silent']],
 ];
+// Phone-only device controls. Never put a code in a URL or persist it as a token.
+let accountSeq = 0,
+  mobileSeq = 0,
+  accountBusy = false,
+  mobileBusy = false,
+  mobileDraft = null,
+  mobileBase = null;
+function clearCode() {
+  $('codeResult').hidden = true;
+  $('codeResult').replaceChildren();
+}
+function closeExtras() {
+  accountSeq++;
+  mobileSeq++;
+  mobileBase = mobileDraft = null;
+  $('mobile').open = $('account').open = false;
+  $('accountData').replaceChildren();
+  $('rules').replaceChildren();
+  $('mobilePrefs').hidden = true;
+  clearCode();
+}
+function deviceRow(title, description) {
+  const row = element('div', 'device-row', '');
+  const text = element('div', '', '');
+  text.append(element('h3', '', title), element('p', 'note', description));
+  row.append(text);
+  return row;
+}
+function accountForm(invite) {
+  const form = element('form', 'account-form', '');
+  form.append(element('h3', '', invite ? '邀请新用户' : '配对我的设备'));
+  const name = element('input', '', '');
+  name.type = 'text';
+  name.required = true;
+  name.maxLength = 40;
+  name.autocomplete = 'off';
+  name.placeholder = invite ? '新用户名称' : '设备名称';
+  name.setAttribute('aria-label', name.placeholder);
+  const role = element('select', '', '');
+  if (!invite) {
+    role.add(new Option('发送端（Codex）', 'agent'));
+    role.add(new Option('另一部手机', 'phone'));
+    role.setAttribute('aria-label', '新设备类型');
+    form.append(role);
+  }
+  const row = element('div', 'row', '');
+  row.append(name, element('button', 'solid', invite ? '生成邀请码' : '生成配对码'));
+  form.append(
+    row,
+    element(
+      'p',
+      'note',
+      invite ? '新用户有独立的收件箱与设置。' : '绑定到当前账户，共用收件箱。配对码只供本人使用。',
+    ),
+  );
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    if (!name.value.trim()) return name.focus();
+    changeAccount(
+      invite
+        ? { action: 'invite', name: name.value.trim() }
+        : { action: 'pair', name: name.value.trim(), role: role.value },
+    );
+  };
+  return form;
+}
+function renderAccount(data) {
+  const parent = $('accountData');
+  parent.replaceChildren(
+    element('div', 'account-name', data.name + (data.admin ? ' · 管理员' : '')),
+  );
+  for (const device of data.devices) {
+    const here = data.current_device === device.id;
+    const row = deviceRow(
+      device.name,
+      (device.role === 'phone' ? '手机' : '发送端') + (here ? ' · 当前设备' : ''),
+    );
+    if (data.can_manage && !device.id.startsWith('owner-')) {
+      const rename = button('改名', 'plain', () => {
+        const name = prompt('设备名称（最多 40 字）', device.name)?.trim();
+        if (name && name !== device.name) changeAccount({ action: 'rename', id: device.id, name });
+      });
+      row.append(rename);
+      if (device.revocable && !here) {
+        row.append(
+          button('解绑', 'plain danger', () => {
+            if (confirm('解绑「' + device.name + '」后，该设备令牌将立即失效。确认解绑？'))
+              changeAccount({ action: 'revoke', id: device.id });
+          }),
+        );
+      }
+    }
+    parent.append(row);
+  }
+  if (data.can_manage) parent.append(accountForm(false));
+  else parent.append(element('p', 'note', '请在主手机上配对或管理设备。'));
+  if (data.admin) {
+    parent.append(accountForm(true));
+    for (const u of data.users || []) {
+      const row = deviceRow(u.name, (u.enabled ? '已启用' : '已停用') + ' · ' + u.id.slice(-6));
+      const action = u.enabled ? '停用' : '启用';
+      row.append(
+        button(action, u.enabled ? 'plain danger' : 'plain', () => {
+          if (confirm('确定' + action + '用户「' + u.name + '」的所有设备？'))
+            changeAccount({ action: 'user', id: u.id, enabled: !u.enabled });
+        }),
+      );
+      parent.append(row);
+    }
+  }
+}
+async function loadAccount() {
+  const seq = ++accountSeq;
+  const parent = $('accountData');
+  parent.replaceChildren(element('p', 'note', '正在读取设备…'));
+  try {
+    const data = await api('preferences?account=1');
+    if (seq === accountSeq && token) renderAccount(data);
+  } catch (err) {
+    if (seq !== accountSeq || !token) return;
+    if (err.status === 401) return clearLogin();
+    parent.replaceChildren(
+      element('p', 'warn', err.status ? err.message : '无法读取设备。'),
+      button('重试', 'plain', loadAccount),
+    );
+  }
+}
+async function changeAccount(payload) {
+  if (accountBusy) return;
+  accountBusy = true;
+  clearCode();
+  const seq = accountSeq;
+  $('accountData').inert = true;
+  try {
+    const result = await api('preferences', payload);
+    if (seq !== accountSeq || !token) return;
+    if (result.code) {
+      const box = $('codeResult');
+      box.hidden = false;
+      const kind = payload.action === 'invite' ? '邀请码' : '配对码';
+      box.append(
+        element('h3', '', payload.name + ' · ' + kind),
+        element(
+          'p',
+          'note',
+          '仅可使用一次，' +
+            stamp(result.expires_at) +
+            ' 前有效。' +
+            (payload.role === 'agent' ? '请在对应的发送端配对。' : '请在目标手机的登录框粘贴。'),
+        ),
+      );
+      displaySecret(box, result.code, '复制' + kind);
+      box.append(button('已保存，关闭', 'plain', clearCode));
+      box.scrollIntoView({ block: 'nearest' });
+    } else {
+      show('已更新');
+      await loadAccount();
+    }
+  } catch (err) {
+    if (seq !== accountSeq || !token) return;
+    if (err.status === 401) return clearLogin();
+    show(err.status ? err.message : '操作结果未知，请重新打开设备列表核对。');
+  } finally {
+    accountBusy = false;
+    $('accountData').inert = false;
+  }
+}
+$('account').ontoggle = () => {
+  if ($('account').open && token) loadAccount();
+  else if (!accountBusy) {
+    accountSeq++;
+    clearCode();
+    $('accountData').replaceChildren();
+  }
+};
+
+function mobileDirty() {
+  return !!mobileBase && JSON.stringify(mobileDraft) !== JSON.stringify(mobileBase);
+}
+function paintMobile() {
+  $('saveMobile').disabled = mobileBusy || !mobileDirty();
+  $('saveMobile').textContent = mobileBusy
+    ? '保存中…'
+    : mobileDirty()
+      ? '保存会话设置'
+      : '会话设置已保存';
+  $('previewHint').hidden = mobileDraft.preview === 'generic';
+  setDirty();
+}
+function checkbox(title, rule, field) {
+  const label = element('label', 'check', '');
+  const input = element('input', '', '');
+  input.type = 'checkbox';
+  input.checked = rule[field];
+  input.onchange = () => {
+    rule[field] = input.checked;
+    paintMobile();
+  };
+  label.append(input, title);
+  return label;
+}
+function ruleCard(rule) {
+  const box = element('div', 'rule', '');
+  const row = element('div', 'row', '');
+  const project = element('input', '', '');
+  project.setAttribute('list', 'projects');
+  project.type = 'text';
+  project.maxLength = 60;
+  project.placeholder = '输入项目名称';
+  project.setAttribute('aria-label', '项目名称');
+  project.value = rule.project;
+  project.oninput = () => {
+    rule.project = project.value.trim();
+    paintMobile();
+  };
+  row.append(
+    project,
+    button('移除', 'plain danger', () => {
+      mobileDraft.rules = mobileDraft.rules.filter((v) => v !== rule);
+      box.remove();
+      paintMobile();
+    }),
+  );
+  box.append(row, checkbox('同步本轮全文', rule, 'sync'), checkbox('允许手机续聊', rule, 'reply'));
+  for (const category of names) {
+    const label = element('label', 'field', types[category][0]);
+    const select = element('select', '', '');
+    select.add(new Option('沿用全局', ''));
+    for (const [value, text] of Object.entries(modes)) select.add(new Option(text, value));
+    select.value = rule.levels[category] || '';
+    select.onchange = () => {
+      if (select.value) rule.levels[category] = select.value;
+      else delete rule.levels[category];
+      paintMobile();
+    };
+    label.append(select);
+    box.append(label);
+  }
+  return box;
+}
+const mobileFields = {
+  syncFull: 'sync',
+  allowReply: 'reply',
+  expandDefault: 'expanded',
+  retention: 'retention',
+  preview: 'preview',
+};
+for (const [id, name] of Object.entries(mobileFields)) {
+  const field = $(id);
+  field.onchange = () => {
+    mobileDraft[name] =
+      field.type === 'checkbox'
+        ? field.checked
+        : name === 'retention'
+          ? Number(field.value)
+          : field.value;
+    paintMobile();
+  };
+}
+function adoptMobile(data) {
+  mobileBase = data;
+  mobileDraft = structuredClone(data);
+  for (const [id, name] of Object.entries(mobileFields)) {
+    const field = $(id);
+    if (field.type === 'checkbox') field.checked = data[name];
+    else field.value = data[name];
+  }
+  $('rules').replaceChildren(...mobileDraft.rules.map(ruleCard));
+  $('mobilePrefs').hidden = $('reloadMobile').hidden = false;
+  $('mobileStatus').textContent = '';
+  paintMobile();
+}
+$('addRule').onclick = () => {
+  const rule = { project: '', sync: mobileDraft.sync, reply: mobileDraft.reply, levels: {} };
+  mobileDraft.rules.push(rule);
+  const el = ruleCard(rule);
+  $('rules').append(el);
+  el.querySelector('input').focus();
+  paintMobile();
+};
+async function mobileSettings(save) {
+  if (mobileBusy) return;
+  if (save) {
+    const keys = new Set(mobileDraft.rules.map((v) => v.project));
+    if (keys.has('') || keys.size !== mobileDraft.rules.length)
+      return show('请填写项目名称，且不要重复。');
+    if (
+      mobileDraft.retention < mobileBase.retention &&
+      !confirm('缩短保留时间后，较早的消息将被清除。确定保存？')
+    )
+      return;
+  } else if (mobileDirty() && !confirm('重新加载会放弃未保存的会话设置，继续吗？')) return;
+  const seq = ++mobileSeq;
+  mobileBusy = $('mobilePrefs').disabled = true;
+  setDirty();
+  $('mobileStatus').textContent = save ? '正在保存…' : '正在读取…';
+  $('reloadMobile').hidden = true;
+  try {
+    const data = save
+      ? await api('preferences', { action: 'mobile', ...mobileDraft })
+      : await api('preferences?mobile=1');
+    if (seq !== mobileSeq || !token) return;
+    if (save && data.expanded !== mobileBase.expanded) expanded.clear();
+    adoptMobile(data);
+    if (save) {
+      show('已保存会话设置');
+      sync();
+    }
+  } catch (err) {
+    if (seq !== mobileSeq || !token) return;
+    if (err.status === 401) return clearLogin();
+    const message =
+      err.status === 409
+        ? '其他设备已修改设置，请重新加载。'
+        : err.status
+          ? err.message
+          : '连接失败，请重新加载核对。';
+    $('mobileStatus').textContent = message;
+    $('reloadMobile').hidden = false;
+    if (save) show(message);
+  } finally {
+    mobileBusy = $('mobilePrefs').disabled = false;
+    if (mobileDraft) paintMobile();
+    else setDirty();
+  }
+}
+$('reloadMobile').onclick = () => mobileSettings(false);
+$('saveMobile').onclick = () => mobileSettings(true);
+$('mobile').ontoggle = () => {
+  if ($('mobile').open && !mobileBase && token) mobileSettings(false);
+};
 const $prefs = $('prefs');
 let base = null,
   draft = null,
@@ -493,16 +1449,18 @@ function prefError(text) {
   $('prefError').hidden = !text;
 }
 function canLeave() {
-  if (saving) {
+  if (saving || accountBusy || (mobileBusy && mobileDraft)) {
     show('正在保存，请稍候。');
     return false;
   }
-  return !dirty() || window.confirm('更改还未保存，确定放弃吗？');
+  return (!dirty() && !mobileDirty()) || window.confirm('更改还未保存，确定放弃吗？');
 }
 function setDirty() {
-  $('save').disabled = !dirty() || saving;
-  $('save').textContent = saving ? '保存中' : dirty() ? '保存' : '已保存';
-  $('panel').classList.toggle('changed', !!dirty());
+  const changed = dirty() || mobileDirty();
+  const busy = saving || (mobileBusy && mobileDirty());
+  $('save').disabled = !changed || busy;
+  $('save').textContent = busy ? '保存中' : changed ? '保存' : '已保存';
+  $('panel').classList.toggle('changed', changed);
 }
 function updateTimers() {
   $('quickState').hidden = !base;
@@ -548,7 +1506,7 @@ for (const id of ['start', 'end'])
     setDirty();
   };
 $('dedupInfo').textContent =
-  '同一来源在 60 秒内的回合结束提醒会合并。普通通知、进度和异常仅合并相同内容。提问与审批请求不合并。';
+  '同一来源 60 秒内的重复通知可合并。不同会话的完整回复、提问和审批请求分别显示。';
 for (const [label, description, glyph, levels] of defaults) {
   const b = element('button', 'preset', '');
   const words = element('span', 'words', '');
@@ -662,6 +1620,7 @@ $('settings').onclick = $('quickState').onclick = () => {
   pushState().catch(() => show('正在获取本机订阅状态，请稍后再试。'));
 };
 function closeSettings() {
+  closeExtras();
   prefSeq++;
   loadingPrefs = false;
   draft = null;
@@ -675,6 +1634,10 @@ $('back').onclick = () => {
   if (canLeave()) closeSettings();
 };
 $('save').onclick = async () => {
+  if (mobileDirty()) {
+    await mobileSettings(true);
+    if (mobileDirty() || !token) return;
+  }
   if (!dirty() || saving) return;
   if (
     draft.quiet_enabled &&

@@ -10,25 +10,34 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import warnings
+from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agentnote_common import (
     AgentNoteError,
     api,
+    bindings,
+    canonical_id,
     config_file,
     configuration,
+    mobile_db,
     origin,
+    profile_id,
     read_owned,
+    session_key,
     validate,
 )
-from agentnote_hook import deliver
+from agentnote_hook import content_policy, deliver, post, send_turn
 
 HERE = Path(__file__).resolve().parent
 CODEX = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
@@ -78,7 +87,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-def configure():
+def configure(pair=False):
     dest = config_file()
     directory(dest.parent, private=True)
     old = read(dest)
@@ -90,18 +99,31 @@ def configure():
         raise AgentNoteError(
             "请使用 HTTPS 根地址。本机开发可使用 http://127.0.0.1:8765。"
         ) from None
-    source = input("设备简称（1 至 40 字）  ").strip()
+    source = None if pair else input("设备简称（1 至 40 字）  ").strip()
     code, data = api(url, "/api/version")
     version = data.get("version")
     require(
         code == 200
         and isinstance(version, str)
-        and re.fullmatch(r"0\.(?:2|3\.(?:0|[1-9][0-9]{0,5}))", version),
-        f"需要兼容的 AgentNote 服务（0.2 或 0.3.x），HTTP {code}。",
+        and re.fullmatch(r"0\.(?:2|[34]\.(?:0|[1-9][0-9]{0,5}))", version),
+        f"需要兼容的 AgentNote 服务（0.2、0.3.x 或 0.4.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
-        token = getpass.getpass(f"将验证 {url}，输入发送端令牌（隐藏）  ").strip()
+        if pair:
+            require(version.startswith("0.4."), "配对需要 0.4.x 服务。")
+            secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
+            require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
+            code, response = api(url, "/api/messages", secret, {"action": "exchange"})
+            require(
+                code == 200
+                and isinstance(response.get("token"), str)
+                and isinstance(response.get("name"), str),
+                f"配对失败，HTTP {code}。请检查出口 IP 和配对码有效期。",
+            )
+            token, source = response["token"], response["name"]
+        else:
+            token = getpass.getpass(f"将验证 {url}，输入发送端令牌（隐藏）  ").strip()
     cfg = dict(url=url, source=source, token=token)
     try:
         validate(cfg)
@@ -237,17 +259,388 @@ def hooks(action):
         print("请重启 Codex CLI，在 /hooks 中核对并信任两条 agentnote_hook.py 命令。")
 
 
+def mobile_project(args):
+    cfg = configuration()
+    profile = profile_id(cfg)
+    cwd = str(Path.cwd().resolve(strict=True))
+    if args.operation == "enable":
+        name = args.project.strip()
+        require(
+            1 <= len(name) <= 60 and name.isprintable() and "/" not in name and chr(92) not in name,
+            "请输入 1 到 60 字的公开项目简称，勿填写路径。",
+        )
+        require(not args.steer or args.reply, "--steer 须与 --reply 一起使用。")
+        print(f"将把 {cwd} 下启动的 Codex 最终回复同步至 {cfg[0]}。")
+        print(f"仅精确匹配当前目录。项目简称为 {name}。有权访问该收件箱的人可查看同步内容。")
+        if args.reply:
+            print("允许收件箱向绑定的本机只读会话提交输入。可能产生模型费用。")
+            print("请确保文件、外部工具权限、已安装的 Hook 和 MCP 均适合此用途。")
+        if args.steer:
+            print("允许向手机发起的进行中轮次追加输入。")
+        if input("确认授权并重置此目录的旧会话绑定？输入 ENABLE  ") != "ENABLE":
+            return
+    with mobile_db(create=True) as db:
+        if args.operation == "list":
+            for row in db.execute(
+                "SELECT * FROM projects WHERE profile=? ORDER BY project", (profile,)
+            ):
+                mode = "全文和追问" if row["reply"] else "仅全文"
+                if row["steer"]:
+                    mode += "，可追加"
+                print(row["project"], mode, row["cwd"])
+            return
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM projects WHERE profile=? AND cwd=?", (profile, cwd))
+        if args.operation == "disable":
+            print("已关闭此目录的授权。已开始的任务请在原 Codex 检查。")
+            return
+        require(
+            not db.execute(
+                "SELECT 1 FROM projects WHERE profile=? AND project=?", (profile, name)
+            ).fetchone(),
+            "当前设备上已有同名项目。",
+        )
+        db.execute(
+            "INSERT INTO projects VALUES(?,?,?,?,?,?)",
+            (uuid4().hex, profile, cwd, name, args.reply, args.steer),
+        )
+        print("已授权。请检查 /hooks 中的 Stop，从此目录开始新一轮对话。")
+        if args.reply:
+            print("在另一终端运行 manage.py bridge，原 Codex 请使用只读沙箱和本机 daemon。")
+
+
+def valid_job_id(job):
+    key = job.get("id")
+    return canonical_id(key) and UUID(key).version == 4
+
+
+def validate_job(cfg, job, mode, expected):
+    """The remote peer can send text only. Never use a thread ID or cwd from a request."""
+    row = bindings(cfg).get(job.get("session"))
+    require(
+        valid_job_id(job)
+        and row is not None
+        and expected is not None
+        and row["scope"] == expected["scope"]
+        and row["session"] == expected["session"]
+        and row["mid"] == expected["mid"] == job.get("parent_id")
+        and row["project"] == job.get("project")
+        and row["session"] == session_key(row["scope"], row["thread"])
+        and canonical_id(row["thread"])
+        and canonical_id(row["turn"])
+        and job.get("mode") == mode
+        and (mode != "steer" or row["steer"])
+        and isinstance(job.get("text"), str)
+        and 1 <= len(job["text"].strip()) <= 4000
+        and configuration() == cfg,
+        "会话绑定已变化，请从最新回复重试。",
+    )
+    require(content_policy(cfg, row)[1], "项目当前未允许手机追问。")
+    with mobile_db() as db:
+        # Persist before calling Codex: a lost response must never start the same turn twice.
+        result = db.execute(
+            "INSERT OR IGNORE INTO runs VALUES(?,?,NULL,?)",
+            (job["id"], row["session"], int(time.time())),
+        )
+        require(result.rowcount == 1, "已处理相同消息，请在原 Codex 核对。")
+    return row
+
+
+def receipt(cfg, job, status, **kw):
+    response = post(cfg, dict(action="receipt", id=job["id"], status=status, **kw))
+    require(response.get("ok") is True, "未确认消息回执。")
+
+
+def report_failure(cfg, job, exc):
+    reason = (
+        str(exc)
+        if isinstance(exc, AgentNoteError) and "/" not in str(exc)
+        else "未确认结果，请先在原 Codex 核对，不要重复提交。"
+    )
+    print(reason, file=sys.stderr)
+    if isinstance(job, dict) and valid_job_id(job):
+        receipt(cfg, job, "failed", error=reason[:160])
+
+
+@contextmanager
+def daemon():
+    # No user-supplied endpoint. Codex's Unix socket speaks WebSocket (not stdio JSONL).
+    try:
+        from websockets.exceptions import WebSocketException
+        from websockets.sync.client import unix_connect
+    except ImportError:
+        raise AgentNoteError("请在当前 Python 环境安装可选依赖 websockets==16.0。") from None
+    folder = CODEX / "app-server-control"
+    sock = folder / "app-server-control.sock"
+    try:
+        for path, check in ((folder, stat.S_ISDIR), (sock, stat.S_ISSOCK)):
+            info = path.lstat()
+            require(
+                check(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022,
+                "请核对 Codex 控制目录与套接字的归属和权限。",
+            )
+        conn = unix_connect(
+            path=str(sock),
+            proxy=None,
+            compression=None,
+            open_timeout=6,
+            close_timeout=3,
+            max_size=8 * 1024 * 1024,
+        )
+    except (OSError, WebSocketException, TimeoutError):
+        raise AgentNoteError("无法连接本机 Codex daemon，请核对版本和登录账户。") from None
+    try:
+        with conn:
+            yield conn
+    except WebSocketException:
+        raise AgentNoteError("本机 Codex 连接中断，请先回到原会话核对状态。") from None
+
+
+class LocalCodex:
+    """One WebSocket JSON-RPC peer on the existing Unix control socket."""
+
+    def __init__(self, conn, thread):
+        self.conn = conn
+        self.thread = thread
+        self.index = 0
+        self.events = deque(maxlen=64)
+
+    def write(self, message):
+        self.conn.send(json.dumps(message, ensure_ascii=False))
+
+    def read(self, deadline):
+        try:
+            frame = self.conn.recv(timeout=max(0, deadline - time.monotonic()))
+        except TimeoutError:
+            return None
+        require(isinstance(frame, str), "Codex 返回了非文本消息。")
+        obj = json.loads(frame)
+        # Never approve operations, answer elicitation requests or touch another thread.
+        if "method" in obj and "id" in obj:
+            self.write({"id": obj["id"], "error": {"code": -32601, "message": "Not supported"}})
+        elif obj.get("method") in ("item/completed", "turn/completed"):
+            params = obj["params"]
+            if params.get("threadId") == self.thread:
+                if obj["method"] == "turn/completed":
+                    self.events.append(("turn", params["turn"]["id"], params["turn"]["status"]))
+                else:
+                    item = params["item"]
+                    if item.get("type") == "agentMessage" and item.get("phase") in (
+                        "final_answer",
+                        None,
+                    ):
+                        self.events.append(("message", params["turnId"], item["text"]))
+        return obj
+
+    def call(self, method, **params):
+        self.index += 1
+        self.write(dict(id=self.index, method=method, params=params))
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            response = self.read(deadline)
+            if response is None:
+                break
+            if response.get("id") == self.index and "method" not in response:
+                require("result" in response, "Codex 未接受请求，请在原终端核对会话与版本。")
+                return response["result"]
+        raise AgentNoteError("未确认 Codex 响应，请在原终端核对。")
+
+    def check_thread(self, thread, row):
+        require(
+            thread["id"] == self.thread
+            and thread["status"]["type"] == "idle"
+            and not thread.get("ephemeral")
+            and not thread.get("parentThreadId")
+            and not thread.get("forkedFromId")
+            and str(Path(thread["cwd"]).resolve(strict=True)) == row["cwd"],
+            "只支持本机 daemon 中空闲的原会话。请核对目录、会话和当前任务。",
+        )
+
+    def initialize(self):
+        self.call(
+            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.4.0")
+        )
+        self.write({"method": "initialized"})
+
+    def attach(self, row):
+        self.initialize()
+        self.check_thread(self.call("thread/read", threadId=self.thread)["thread"], row)
+        # Do not silently reload an unloaded conversation or downgrade the user's live settings.
+        response = self.call("thread/resume", threadId=self.thread, excludeTurns=True)
+        self.check_thread(response["thread"], row)
+        sandbox = response["sandbox"]
+        require(
+            sandbox["type"] == "readOnly"
+            and not sandbox.get("networkAccess")
+            and response.get("approvalsReviewer", "user") == "user",
+            "请先在本机为此会话启用只读沙箱、关闭网络访问并保留人工审批。",
+        )
+        latest = self.call(
+            "thread/turns/list",
+            threadId=self.thread,
+            itemsView="notLoaded",
+            limit=1,
+            sortDirection="desc",
+        )["data"]
+        require(
+            latest and latest[0]["id"] == row["turn"] and latest[0]["status"] == "completed",
+            "当前回合已变化，请只从最新的已完成回复继续。",
+        )
+
+    def submit(self, job, turn=None):
+        params = dict(
+            threadId=self.thread,
+            input=[dict(type="text", text=job["text"])],
+            clientUserMessageId=job["id"],
+        )
+        if turn:
+            result = self.call("turn/steer", expectedTurnId=turn, **params)
+            require(result["turnId"] == turn, "未确认追加到当前回合。")
+            return
+        result = self.call(
+            "turn/start", sandboxPolicy=dict(type="readOnly", networkAccess=False), **params
+        )
+        tid = result["turn"]["id"]
+        require(canonical_id(tid), "Codex 返回的回合编号无法验证。")
+        return tid
+
+    def wait(self, cfg, row, job, turn):
+        deadline = time.monotonic() + 600
+        check = time.monotonic() + 4
+        answer = None
+        while time.monotonic() < deadline:
+            while self.events:
+                kind, tid, data = self.events.popleft()
+                if tid != turn:
+                    continue
+                if kind == "message":
+                    answer = data
+                else:
+                    require(
+                        data == "completed" and isinstance(answer, str) and answer.strip(),
+                        "Codex 未正常结束或没有返回可同步的正文。",
+                    )
+                    return answer
+            if time.monotonic() >= check:
+                if row["steer"]:
+                    self.try_steer(cfg, row, job, turn)
+                check = time.monotonic() + 4
+            self.read(min(deadline, check))
+        raise AgentNoteError("等待超过 10 分钟，请在原终端查看，任务可能仍在执行。")
+
+    def try_steer(self, cfg, row, parent, turn):
+        try:
+            job = post(
+                cfg, dict(action="claim", sessions=[row["session"]], running_id=parent["id"])
+            )["job"]
+            if job is None:
+                return
+            try:
+                validate_job(cfg, job, "steer", row)
+                self.submit(job, turn)
+            except Exception as exc:
+                report_failure(cfg, job, exc)
+            else:
+                receipt(cfg, job, "completed")
+        except (AgentNoteError, OSError, http.client.HTTPException, ValueError, KeyError):
+            print("未能确认追加状态。请在原终端核对。", file=sys.stderr)
+
+
+def run_job(cfg, job, expected):
+    row = validate_job(cfg, job, "reply", expected)
+    with daemon() as conn:
+        agent = LocalCodex(conn, row["thread"])
+        agent.attach(row)
+        require(
+            bindings(cfg).get(row["session"]) == row and configuration() == cfg,
+            "会话或设备已变化。",
+        )
+        turn = agent.submit(job)
+        with mobile_db() as db:
+            db.execute("UPDATE runs SET turn=? WHERE id=?", (turn, job["id"]))
+        receipt(cfg, job, "running", steerable=bool(row["steer"]))
+        text = agent.wait(cfg, row, job, turn)
+    require(
+        bindings(cfg).get(row["session"]) == row and configuration() == cfg,
+        "会话已变化，未上传本轮回答。",
+    )
+    send_turn(cfg, row, row["thread"], turn, str(uuid4()), text, job["id"])
+
+
+def bridge_once(cfg):
+    current = bindings(cfg)
+    if not current:
+        return
+    job = post(cfg, dict(action="claim", sessions=list(current)))["job"]
+    if job is None:
+        return
+    try:
+        run_job(cfg, job, current.get(job.get("session")))
+    except Exception as exc:
+        report_failure(cfg, job, exc)
+
+
+def bridge(once=False, check=False):
+    cfg = configuration()
+    # Never take pending work before checking that this account can reach the daemon.
+    with daemon() as conn:
+        LocalCodex(conn, None).initialize()
+    if check:
+        code, data = api(cfg[0], "/api/version")
+        require(
+            code == 200 and str(data.get("version", "")).startswith("0.4."),
+            "请检查云端版本与 HTTPS。",
+        )
+        code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
+        require(code == 404, f"发送端权限检查失败，HTTP {code}。")
+        print("已连接 Codex daemon 和 AgentNote 服务，发送端鉴权通过。")
+        print(f"本机已绑定会话数 {len(bindings(cfg))}。未领取消息或启动模型。")
+        return
+    lock = config_file().with_name("bridge.lock")
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600), "r+b") as fp:
+        fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print("手机会话桥接已启动。等待已授权目录的回合结束事件，按 Ctrl+C 停止。", flush=True)
+        while True:
+            require(cfg == configuration(), "配置已变化，请核对后重启桥接。")
+            try:
+                bridge_once(cfg)
+            except (AgentNoteError, OSError, http.client.HTTPException, ValueError, KeyError):
+                if once:
+                    raise
+                print("领取或回报失败，请检查服务与设备授权。未自动重放操作。", file=sys.stderr)
+            if once:
+                return
+            time.sleep(4)
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="AgentNote 发送端")
     commands = parser.add_subparsers(dest="command", required=True)
-    for cmd in ("configure", "register", "status"):
+    for cmd in ("configure", "pair", "register", "status"):
         commands.add_parser(cmd)
     commands.add_parser("hooks").add_argument("action", choices=["install", "rollback"])
     commands.add_parser("test").add_argument("kind", choices=list(EVENTS))
+    mobile = commands.add_parser("mobile", help="当前目录的手机同步授权")
+    operation = mobile.add_subparsers(dest="operation", required=True)
+    enable = operation.add_parser("enable")
+    enable.add_argument("--project", required=True, help="在手机上显示的项目简称")
+    enable.add_argument("--reply", action="store_true", help="允许手机追问本目录已同步的会话")
+    enable.add_argument("--steer", action="store_true", help="允许在手机发起的轮次中追加消息")
+    operation.add_parser("disable")
+    operation.add_parser("list")
+    options = commands.add_parser(
+        "bridge", help="运行手机会话桥接进程"
+    ).add_mutually_exclusive_group()
+    options.add_argument("--once", action="store_true", help="最多处理一次领取请求后退出")
+    options.add_argument("--check", action="store_true", help="检查 daemon、服务与配置，不领取消息")
     args = parser.parse_args()
-    if args.command == "configure":
-        configure()
+    if args.command in ("configure", "pair"):
+        configure(args.command == "pair")
+    elif args.command == "mobile":
+        mobile_project(args)
+    elif args.command == "bridge":
+        bridge(args.once, args.check)
     elif args.command == "register":
         register()
     elif args.command == "hooks":
@@ -268,12 +661,15 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        sys.exit("已停止。若有正在进行的会话，请先在原 Codex 核对状态。")
     except AgentNoteError as exc:
         sys.exit(str(exc))
     except getpass.GetPassWarning:
         sys.exit("未获得隐藏输入终端，请在交互式终端运行。")
     except (
         ValueError,
+        sqlite3.Error,
         TypeError,
         KeyError,
         OSError,

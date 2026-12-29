@@ -1,4 +1,4 @@
-"""Web Push with generic, non-research payloads. Never forward to arbitrary destinations."""
+"""Web Push with generic defaults and opt-in short previews. Never forward to arbitrary destinations."""
 
 import base64
 import json
@@ -41,7 +41,7 @@ class DirectSession(requests.Session):
         return super().request(method, url, **kwargs)
 
 
-def deliver(sub, email, kind, mid, ttl=300):
+def deliver(sub, email, kind, mid, ttl=300, preview=None):
     if not email or not valid(sub):
         return 400
     msg = {
@@ -53,7 +53,7 @@ def deliver(sub, email, kind, mid, ttl=300):
         "progress": "有新的进度更新",
         "error": "有一项异常需要关注",
     }[kind]
-    data = json.dumps({"title": "AgentNote", "body": msg, "id": mid})
+    data = json.dumps({"title": "AgentNote", "body": preview or msg, "id": mid})
     try:
         with DirectSession() as session:
             session.trust_env = False

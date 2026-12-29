@@ -1,4 +1,37 @@
-# 从 v0.2 迁移与日常更新
+# 升级与回退
+
+## 已在使用 v0.3 的用户
+
+两端分别执行。先停在空闲时段，保留当前备份和令牌，退出正在使用的 Codex。新版继续使用原 HTTPS 地址、请求路径和 32 KiB 请求上限。线上更新读取 stable。以下预检不会安装，只有执行 update 并按提示确认后才更新。
+
+**第一步，在云服务器执行。** 已是 root 时可以去掉 sudo。
+
+```bash
+sudo /usr/local/bin/agentnote status
+sudo /usr/local/bin/agentnote update --dry-run
+sudo /usr/local/bin/agentnote update
+sudo /usr/local/bin/agentnote status --offline
+```
+
+检查目标版本并输入 `UPDATE`。重新打开原 iPhone 主屏幕图标，在「设置」底部确认 v0.4.0、原有消息和订阅。新版本首次启动会在原 SQLite 库内增加表，原手机成为管理员。多人共享前，先确认原手机令牌只在你手里。
+
+**第二步，在实际运行 Codex 的普通账号下执行。**
+
+```bash
+"$HOME/.local/bin/agentnote-client" status
+"$HOME/.local/bin/agentnote-client" update --dry-run
+"$HOME/.local/bin/agentnote-client" update
+"$HOME/.local/bin/agentnote-client" status --offline
+codex mcp list
+```
+
+重启 Codex，检查 `/hooks` 里的原两条规则。保留原注册即可。仅需普通提问、通知、收件箱时，升级至此完成。若线上更新无法访问 GitHub，可从独立的可信 v0.4.0 源码目录使用下面的 `update --source` 方法。
+
+**第三步，按需启用全文与续聊。** 参见[本机授权和测试](mobile-client.md)。先拿无敏感内容的项目测试。原学校客户端使用原虚拟环境；桥接程序需额外安装 `websockets==16.0`。客户端更新器不会代装，也不会自动启动后台程序。
+
+**回退。** 先停止桥接、等待正在执行的轮次结束并备份，先回退客户端，再回退云端。旧服务只支持原账户，访客、新设备、全文和队列在回退期间不可用。新增的表仍在原数据库中。旧服务会沿用七天清理规则，回退前另存需要保留的消息。不要用旧库覆盖新库。再次升级后，先核对账户、订阅和设备再启用桥接。
+
+## 首次从 v0.2 迁移
 
 这份指南适用于**已有实例**。新用户请按 [服务器](deploy.md)、[iPhone](iphone.md)、[Codex](codex.md) 的顺序安装。请先读完本节，再选对应的操作。示例地址与账号都要换成自己的值。任何步骤报错都先停在该步，保留原环境及备份。
 
@@ -11,7 +44,7 @@
 | 学校或工作电脑，旧客户端 | v0.2，Codex 已注册 `~/.local/share/agentnote-school/agentnote_mcp.py` | 运行 Codex 的普通账号 |
 | 运行 Codex 的机器，公开版 | 在固定目录通过 `.venv` 注册 `client/agentnote_mcp.py` | 同一普通账号 |
 
-- 先升级云端并通过验收，再更新客户端。v0.2 已能和 v0.3.0 收发消息，可以分开安排。请避开正在等待回复的任务，服务端会短暂停机。先确认有近期可恢复的备份以及足够空间容纳数据库快照。
+- 先升级云端并通过验收，再更新客户端。v0.2 已能和 v0.4.0 收发原格式消息，可以分开安排。请避开正在等待回复的任务，服务端会短暂停机。先确认有近期可恢复的备份以及足够空间容纳数据库快照。
 - 不要重复执行 `install.sh`、`admin.py init`、`register` 或 `hooks install`。保留旧安装、凭据、证书和升级记录。旧版只使用本机已有 Python 和依赖，系统 Python 2 无需改动。
 - 以下命令从自己审核过的独立源码目录执行。检查 [稳定分支](https://github.com/Witiy/AgentNote/tree/stable) 的提交和 [CI 结果](https://github.com/Witiy/AgentNote/actions)。两台机器应使用相同的提交。下载失败时可从可信电脑传送同一份源码。不在他人可写目录中以管理员权限执行代码。
 - 旧离线部署可继续使用原运行时。迁移工具只处理应用本身，系统维护请另行安排。CentOS Linux 7 已[停止维护](https://www.redhat.com/en/topics/linux/centos-linux-eol)，建议另选维护窗口迁移到仍有安全更新的系统。

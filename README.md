@@ -1,27 +1,33 @@
 # AgentNote
 
-让运行中的 Codex 在需要你时给 iPhone 发消息。手机上可以选择选项或直接输入回复，Codex 通过同一个问题编号取回答案。你可以在自己的 Linux 服务器上托管整个收件箱。
+从 iPhone 阅读 Codex 这一轮的完整答复，继续原会话，或只接收简短提醒。AgentNote 由你自己托管。几个人可以共用一台服务器，每人都有独立的收件箱、设备和推送设置。
 
 <p align="center">
   <img src="docs/images/inbox.png" width="265" alt="收件箱中选择报告格式，准备回复 Codex">
   &nbsp;&nbsp;
-  <img src="docs/images/settings.png" width="265" alt="手机通知设置，按六类消息控制提醒">
+  <img src="docs/images/conversation.png" width="265" alt="在手机上展开 Codex 的完整回答，查看表格和回复入口">
 </p>
 
-<p align="center"><em>收件箱和通知设置 · 移动浏览器演示数据</em></p>
+<p align="center"><em>回复待确认的问题和查看 Codex 全文 · 移动浏览器演示数据</em></p>
 
 ## 适合怎样的使用场景
 
 - 在办公室或实验室的机器上运行 Codex CLI，离开电脑后仍能收到通知。运行 Codex 的机器只需能向外发起 HTTPS 连接。
 - 需要选择下一步时，让 Codex 发出带选项的问题。手机上线后回复，仍在等待的 Codex 可继续工作。
 - 在手机上决定哪些消息推送、静默入箱或关闭。支持定时免打扰、临时暂停和合并重复提醒。
-- 一套实例对应一个人、一个收件箱。支持最多五个订阅设备。消息保留约七天。默认中文界面，免打扰按北京时间计算。
+- 在手机上按项目筛选、归档、查看同一会话的多轮回复。每个账户最多五个推送订阅，消息默认保留七天，可选一天或三十天。
 
-**权限申请只提醒。** 在原 Codex 客户端完成审批。AgentNote 不提供远程终端，不执行手机回复，也不会唤醒已经退出的 Codex 会话。
+## v0.4 手机续聊
+
+1. 在运行 Codex 的机器上[授权一个项目目录](docs/mobile-client.md)，选择只同步全文，或同时允许手机追问。默认沿用原先的简短通知，升级不会自动上传回答。
+2. 在 iPhone 的「设置 → 会话与隐私」确认偏好。将「回合结束」设为推送即可收到锁屏提醒，保留静默也能在收件箱阅读。点「展开全文」可查看表格、复制代码和正文。
+3. 如需追问，保持本机桥接程序和原只读会话可用。点最新回复下的「回复」，手机会显示是否已领取、开始处理及收到下一轮回答。可选的「补充说明」仅针对本机桥接程序发起的当前轮次。
+
+**权限申请只提醒。** 仍需回到原客户端审批。手机追问会作为新提示提交给已授权的 Codex 会话，可能产生模型费用。只读沙箱不能限制所有外部工具，请先核对所在目录、MCP 和 Hook。只在接受服务器管理员能读取已同步内容时使用。
 
 ## 已经安装过 AgentNote？
 
-**v0.3.0** 提供[旧版迁移、更新与回退](docs/upgrade.md)。原离线服务器和学校客户端可以保留现有运行时及密钥。先在云端预检，再迁移客户端。已经迁移的用户可用 `sudo /usr/local/bin/agentnote status` 和 `~/.local/bin/agentnote-client status` 分别检查稳定版。更新需要手动确认。
+**从 v0.3 升级到 v0.4.0** 请按[双端更新与回退](docs/upgrade.md)操作。原离线服务器和学校客户端可以保留现有运行时及密钥。先在云端预检，再迁移客户端。已经迁移的用户可用 `sudo /usr/local/bin/agentnote status` 和 `~/.local/bin/agentnote-client status` 分别检查稳定版。更新需要手动确认。
 
 一台公网服务器可以承载独立的收件箱。需要和同学分别收发消息时，请先看[共享服务器与隐私隔离](docs/sharing.md)。
 
@@ -70,9 +76,9 @@ python3 -m venv .venv
 | 中间进度 | 关闭 | MCP `notify` 指定 `category="progress"` |
 | 异常与错误 | 推送 | MCP `notify` 指定 `category="error"` |
 
-分类规则保存在服务器上，所有订阅设备共用。「静默」只入箱。「关闭」丢弃新消息，已发出的问题仍可回复。关掉全局推送不会重新启用已经关闭的类别。Hook 仍会发送简短事件到服务器，若想停止它联网，请在 Codex 的 `/hooks` 中停用。
+分类规则保存在服务器上，同一账户的订阅设备共用。「静默」只入箱。「关闭」丢弃新消息，已发出的问题仍可回复。关掉全局推送不会重新启用已经关闭的类别。未授权项目的 Hook 仍会发送简短事件到服务器，若想停止它联网，请在 Codex 的 `/hooks` 中停用。
 
-## 工作原理
+## 主动提问的工作原理
 
 ```mermaid
 sequenceDiagram
@@ -100,7 +106,7 @@ sequenceDiagram
 | --- | --- |
 | [server/](server/) | FastAPI 路由、角色鉴权、SQLite、通知规则和 Web Push |
 | [web/](web/) | 无构建步骤的 PWA、Service Worker、手机通知设置 |
-| [client/](client/) | MCP stdio 服务、Hook、配置和注册命令 |
+| [client/](client/) | MCP、Hook、项目授权和手机续聊桥接程序 |
 | [deploy/](deploy/) | 首次安装、版本管理、备份与回退、Caddy 和 systemd 模板 |
 | [tests/](tests/) | 自动化测试、浏览器交互和本地 HTTPS 测试 |
 

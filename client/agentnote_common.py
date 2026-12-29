@@ -1,12 +1,18 @@
 """Configuration and authenticated HTTP helpers shared by the local clients."""
 
+import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
 import os
 import re
+import sqlite3
 import ssl
 import stat
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -98,7 +104,10 @@ def configuration():
         raise AgentNoteError("请先运行 client/manage.py configure 配置发送端。") from None
 
 
-def api(url, path, token=None, payload=None):
+_connection = ContextVar("agentnote_http", default=None)
+
+
+def new_connection(url):
     # HTTP(S)Connection ignores proxy environment variables and does not redirect.
     parts = urlsplit(origin(url))
     if parts.scheme == "https":
@@ -107,6 +116,25 @@ def api(url, path, token=None, payload=None):
         )
     else:
         conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=4)
+    return conn
+
+
+@contextmanager
+def keep_alive(url):
+    """Reuse one origin-bound HTTPS connection across the policy, chunks and final receipt."""
+    conn = new_connection(url)
+    scope = _connection.set((url, conn))
+    try:
+        yield
+    finally:
+        _connection.reset(scope)
+        conn.close()
+
+
+def api(url, path, token=None, payload=None):
+    active = _connection.get()
+    reuse = active and active[0] == url
+    conn = active[1] if reuse else new_connection(url)
     try:
         headers = {"Accept": "application/json"}
         if token:
@@ -117,12 +145,124 @@ def api(url, path, token=None, payload=None):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         conn.request("POST" if body else "GET", path, body, headers)
         res = conn.getresponse()
-        data = res.read(16385)
-        if len(data) > 16384 or not 200 <= res.status < 300:
+        data = res.read(32769)
+        if len(data) > 32768 or not 200 <= res.status < 300:
             return res.status, {}
         parsed = json.loads(data)
         if not isinstance(parsed, dict):
             raise AgentNoteError("服务返回格式错误。")
         return res.status, parsed
     finally:
-        conn.close()
+        if not reuse:
+            conn.close()
+
+
+# These records live next to (not in) client.json. Rotating credentials must never transfer
+# a project grant or a local Codex thread binding to a different AgentNote account.
+def profile_id(cfg):
+    return hashlib.sha256(json.dumps(cfg).encode()).hexdigest()
+
+
+@contextmanager
+def mobile_db(create=False):
+    base = config_file().parent
+    path = base / "mobile.sqlite3"
+    info = base.lstat()
+    if not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077):
+        raise AgentNoteError("请检查发送端配置目录，须为本人独占的 700 目录。")
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        yield None
+        return
+    try:
+        info = os.fstat(fd)
+        if not (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == 0o600
+        ):
+            raise AgentNoteError("请核对手机会话记录的文件归属及 600 权限。")
+    finally:
+        os.close(fd)
+    db = sqlite3.connect(path, timeout=2)
+    db.row_factory = sqlite3.Row
+    try:
+        with db:
+            db.execute("PRAGMA foreign_keys = ON")
+            if create:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS projects (
+                        scope TEXT PRIMARY KEY, profile TEXT NOT NULL, cwd TEXT NOT NULL,
+                        project TEXT NOT NULL, reply INTEGER NOT NULL, steer INTEGER NOT NULL,
+                        UNIQUE(profile,cwd), UNIQUE(profile,project));
+                    CREATE TABLE IF NOT EXISTS bindings (
+                        session TEXT PRIMARY KEY,
+                        scope TEXT REFERENCES projects(scope) ON DELETE CASCADE,
+                        thread TEXT NOT NULL, turn TEXT NOT NULL, mid TEXT NOT NULL,
+                        updated INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS runs (
+                        id TEXT PRIMARY KEY, session TEXT NOT NULL, turn TEXT, started INTEGER NOT NULL);
+                    CREATE INDEX IF NOT EXISTS by_turn ON runs(session,turn);
+                """)
+            yield db
+    finally:
+        db.close()
+
+
+def grant(cfg, cwd):
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return None
+    with mobile_db() as db:
+        if db is None:
+            return None
+        return db.execute(
+            "SELECT * FROM projects WHERE profile=? AND cwd=?",
+            (profile_id(cfg), str(Path(cwd).resolve(strict=True))),
+        ).fetchone()
+
+
+def canonical_id(value):
+    # Codex uses UUIDv7. Do not accept names, paths, options or implicit latest sessions.
+    return isinstance(value, str) and bool(
+        re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", value)
+    )
+
+
+def session_key(scope, thread):
+    return hmac.digest(scope.encode("ascii"), thread.encode("ascii"), "sha256").hex()
+
+
+def remember_turn(project, mid, thread, turn, *, replyable):
+    key = session_key(project["scope"], thread)
+    now = int(time.time())
+    with mobile_db() as db:
+        if db is None:
+            return
+        db.execute("DELETE FROM bindings WHERE updated<?", (now - 30 * 86400,))
+        db.execute("DELETE FROM runs WHERE started<?", (now - 31 * 86400,))
+        if not replyable:
+            db.execute("DELETE FROM bindings WHERE session=?", (key,))
+            return
+        db.execute(
+            """INSERT OR REPLACE INTO bindings(session,scope,thread,turn,mid,updated)
+                   VALUES(?,?,?,?,?,?)""",
+            (key, project["scope"], thread, turn, mid, now),
+        )
+
+
+def bindings(cfg):
+    with mobile_db() as db:
+        if db is None:
+            return {}
+        rows = db.execute(
+            """SELECT * FROM bindings JOIN projects USING(scope)
+                    WHERE profile=? AND reply=1 AND updated>=?
+                    ORDER BY updated DESC LIMIT 100""",
+            (profile_id(cfg), int(time.time()) - 30 * 86400),
+        )
+        return {r["session"]: r for r in rows}

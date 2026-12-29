@@ -24,7 +24,7 @@ python3 -m venv .venv
 .venv/bin/python -IB tests/browser_smoke.py
 ```
 
-已有 Chromium 时可以用 `CHROMIUM_PATH` 指定可执行文件。测试模拟推送权限和订阅，不会给真实设备发消息。加 `--screenshots` 会使用演示数据重新生成文档截图。修改推送逻辑后，请另用 iPhone 主屏幕应用验证订阅、锁屏提醒、点击定位与回复。
+已有 Chromium 时可以用 `CHROMIUM_PATH` 指定可执行文件。测试模拟推送权限和订阅，不会给真实设备发消息。加 `--screenshots` 会使用演示数据重新生成文档截图。装齐开发依赖会额外启动临时服务测试手机追问、追加、归档和配对。可显式加 `--conversations` 强制运行。修改推送逻辑后，请另用 iPhone 主屏幕应用验证订阅、锁屏提醒、点击定位与回复。
 
 ### 可选的本机 HTTPS 检查
 
@@ -39,7 +39,7 @@ python3 -m venv .venv
 | 调整登录和来源校验 | `server/access.py`、`deploy/Caddyfile.in`、`deploy/render.py`，同步反向代理测试 |
 | 修改消息生命周期 | `server/database.py` 管理连接与清理，`server/app.py` 负责入箱与回复，`server/prefs.py` 维护通知状态 |
 | 修改手机交互 | `web/index.html`、`web/style.css`、`web/app.js`。推送点击和通知展示由 `web/sw.js` 处理 |
-| 添加 Codex 事件 | `client/agentnote_hook.py`、`client/manage.py`。只发送约定的摘要，不转发原始事件 |
+| 添加 Codex 事件 | `client/agentnote_hook.py`、`client/manage.py`。未授权目录仅发送固定文案，授权目录只同步本轮最终回答和项目代号，不转发原始事件 |
 | 新增部署文件 | 修改 `deploy/install.sh` 的安装文件清单，并更新模板和[部署指南](docs/deploy.md) |
 
 保持 Uvicorn 单进程运行。速率限制和被过滤请求的短期回执保存在进程内。并发保存依赖 SQLite 事务与版本号。涉及表结构时，请增加可重复运行的迁移、旧数据库测试和回退说明。开发与生产请使用不同的 AGENTNOTE_HOME。

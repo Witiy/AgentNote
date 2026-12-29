@@ -768,3 +768,399 @@ footer {
     font-size: 17px;
   }
 }
+
+/* Session inbox. Keep gestures and labels large enough for a narrow phone. */
+input[type='text'],
+select {
+  min-width: 0;
+  display: block;
+  min-height: 44px;
+  font: inherit;
+  font-size: 16px;
+  font-weight: 400;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  padding: 7px 8px;
+  border-radius: 10px;
+  background: #fafcfa;
+}
+input[type='text'] {
+  flex: 1;
+  width: 100%;
+}
+nav {
+  gap: clamp(12px, 5vw, 28px);
+}
+nav button {
+  font-size: 14px;
+}
+#projectBar,
+#projectBar label,
+#threadBar,
+#exitThread,
+.card-tools,
+.thread-actions,
+.thread-actions button,
+.history,
+.secret-row,
+.field,
+.fold summary,
+.device-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#projectBar {
+  margin: -6px 0 14px;
+  gap: 14px;
+  padding-left: 4px;
+}
+#projectBar label {
+  color: var(--muted);
+  font-size: 14px;
+  gap: 6px;
+  flex-shrink: 0;
+}
+#project {
+  flex: 1;
+  width: 0;
+  text-overflow: ellipsis;
+  background: var(--white);
+}
+#threadBar {
+  padding: 11px 14px;
+  gap: 15px;
+  background: var(--green);
+  color: var(--white);
+  border: 0;
+  border-radius: 16px;
+}
+#exitThread {
+  color: inherit;
+  gap: 0;
+  flex-shrink: 0;
+}
+#threadBar > div {
+  padding-left: 14px;
+  border-left: 1px solid #ffffff55;
+}
+#threadBar h2 {
+  font-size: 16px;
+}
+#threadInfo {
+  font-size: 12px;
+  color: #dcf4ec;
+}
+.unread .source::before {
+  display: inline-block;
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #0a8a70;
+  margin-right: 6px;
+  vertical-align: 2px;
+}
+.project-name {
+  font-weight: 500;
+  color: var(--muted);
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+.thread-actions {
+  border-top: 1px solid #e9eee9;
+  padding-top: 14px;
+  margin-top: 16px;
+  gap: 10px;
+}
+.thread-actions button {
+  justify-content: center;
+  color: var(--green);
+  padding: 8px 5px;
+  gap: 6px;
+  flex: 1;
+}
+.thread-actions .solid {
+  color: var(--white);
+}
+.thread-actions svg,
+.history svg,
+#projectBar svg {
+  width: 17px;
+  height: 17px;
+}
+.expand[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.card-tools {
+  margin: 9px -5px -11px;
+  color: var(--muted);
+  flex-wrap: wrap;
+  gap: 0 6px;
+}
+.card-tools button {
+  min-width: 44px;
+  padding: 2px 5px;
+  color: inherit;
+  font-weight: 500;
+  font-size: 13px;
+}
+.card-tools .mark-read {
+  margin-left: auto;
+}
+.card-tools .history {
+  gap: 4px;
+  color: var(--green);
+}
+.card-tools button:hover,
+.copy:hover {
+  text-decoration: underline;
+}
+.response {
+  background: #e9f5ee;
+}
+.receipt {
+  font-size: 12px;
+  font-weight: 500;
+  margin-top: 8px;
+  color: var(--muted);
+}
+.receipt.running,
+.receipt.completed {
+  color: var(--green);
+}
+.receipt.failed,
+.receipt.expired,
+.warn {
+  color: #923e17;
+}
+.warn {
+  margin-top: 9px;
+  font-size: 13px;
+}
+.continue {
+  border: none;
+  padding-top: 0;
+  margin-top: 14px;
+}
+.continue label {
+  font-size: 13px;
+  color: var(--green);
+}
+.continue textarea {
+  margin-top: 7px;
+}
+.full {
+  margin-top: 10px;
+}
+.markdown {
+  color: #253e37;
+  font-size: 15px;
+  line-height: 1.7;
+}
+.markdown > * + * {
+  margin-top: 10px;
+}
+.markdown p {
+  white-space: pre-wrap;
+}
+.markdown blockquote {
+  margin: 10px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid #a2cbbb;
+  color: var(--muted);
+}
+.markdown h3 {
+  font-size: 16px;
+  color: var(--ink);
+}
+.markdown code,
+.secret {
+  font:
+    13px/1.6 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace;
+}
+.markdown :not(pre) > code {
+  padding: 2px 4px;
+  border-radius: 5px;
+  background: #edf3ef;
+}
+.table-wrap,
+.code-block {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  overflow: hidden;
+}
+.table-wrap,
+.code-block pre {
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+}
+.markdown table {
+  text-align: left;
+  width: 100%;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  border-collapse: collapse;
+}
+.markdown th,
+.markdown td {
+  padding: 7px 10px;
+  min-width: 68px;
+  vertical-align: top;
+  overflow-wrap: break-word;
+}
+.markdown td {
+  border-top: 1px solid var(--line);
+}
+.markdown th,
+.code-block .row,
+.secret {
+  background: var(--back);
+}
+.code-block .row {
+  padding: 0 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.code-block pre {
+  margin: 0;
+  padding: 12px;
+}
+.copy {
+  font-size: 13px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+/* Account management and per-project preferences. */
+.fold summary {
+  min-height: 44px;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--green);
+  list-style: none;
+  margin: -8px 0;
+}
+.fold summary::-webkit-details-marker {
+  display: none;
+}
+.fold summary::after {
+  content: '';
+  display: block;
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid;
+  border-bottom: 2px solid;
+  transform: rotate(45deg);
+  margin: -3px 4px 0 auto;
+}
+.fold[open] summary::after {
+  transform: rotate(-135deg);
+  margin-top: 4px;
+}
+.fold[open] summary {
+  margin-bottom: 10px;
+}
+.fold .note,
+.device-row p {
+  margin-left: 0;
+  margin-right: 0;
+}
+.field {
+  justify-content: space-between;
+  margin: 12px 0;
+}
+.field select {
+  width: min(58%, 220px);
+}
+.fold .check {
+  margin: 0;
+  min-height: 44px;
+  gap: 10px;
+}
+.fold input[type='checkbox'] {
+  height: 21px;
+  width: 21px;
+  flex-shrink: 0;
+}
+.rule,
+.account-form,
+#codeResult {
+  margin: 15px 0 4px;
+  padding: 13px;
+  background: var(--back);
+  border-radius: 14px;
+}
+.rule select,
+.rule input[type='text'],
+.account-form select,
+.account-form input {
+  background: var(--white);
+}
+.rule button,
+.account-form button,
+.device-row button {
+  flex-shrink: 0;
+  padding: 6px 8px;
+}
+.account-form h3,
+.account-form select {
+  width: 100%;
+  margin: 0 0 10px;
+}
+.account-name {
+  padding: 9px 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+.device-row {
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.device-row > div {
+  flex: 1;
+  min-width: 0;
+}
+.device-row .note {
+  margin: 0;
+}
+.danger {
+  color: #9a3d2a;
+}
+.secret-row {
+  justify-content: space-between;
+  gap: 20px;
+}
+.secret {
+  user-select: all;
+  -webkit-user-select: all;
+  white-space: pre-wrap;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--white);
+  border: 1px solid var(--line);
+  margin: 4px 0 12px;
+}
+#saveMobile,
+#continueLogin {
+  width: 100%;
+  margin-top: 6px;
+}
+#addRule,
+#reloadMobile {
+  display: block;
+  margin: 4px auto 0;
+}
+#codeResult {
+  background: var(--mint);
+}
+#codeResult .note {
+  color: #33574c;
+}
+#codeResult > button {
+  display: block;
+  margin: 0 auto;
+}

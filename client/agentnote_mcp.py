@@ -1,6 +1,7 @@
 """AgentNote local stdio bridge. Outbound requests only."""
 
 import asyncio
+import os
 import ssl
 import sys
 from contextlib import chdir
@@ -14,7 +15,7 @@ from pydantic import Field
 
 # -I omits the working directory. Load only this repository's sibling module.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agentnote_common import AgentNoteError, configuration
+from agentnote_common import AgentNoteError, canonical_id, configuration, grant, session_key
 
 # FastMCP reads .env at construction. Never pick it up from a Codex project.
 with chdir(Path(__file__).resolve().parent):
@@ -32,6 +33,7 @@ Wait = Annotated[int, Field(ge=0, le=30)]
 Title = Annotated[str, Field(min_length=1, max_length=80)]
 Body = Annotated[str, Field(min_length=1, max_length=1000)]
 Choice = Annotated[str, Field(min_length=1, max_length=80)]
+Project = Annotated[str, Field(min_length=1, max_length=60)]
 
 
 def transport(url, token):
@@ -126,7 +128,7 @@ async def poll(client, result, wait_seconds):
     return result
 
 
-async def send(kind, title, body, options, ttl_seconds, wait_seconds, category=None):
+async def send(kind, title, body, options, ttl_seconds, wait_seconds, category=None, project=None):
     url, token, source = configuration()
     options = [opt.strip() for opt in options]
     if (
@@ -148,6 +150,23 @@ async def send(kind, title, body, options, ttl_seconds, wait_seconds, category=N
     )
     if category is not None:
         payload["category"] = category
+    # Project names label notifications only. A tool may never choose a local thread.
+    if project is not None:
+        project = project.strip()
+        if (
+            not 1 <= len(project) <= 60
+            or not project.isprintable()
+            or "/" in project
+            or chr(92) in project
+        ):
+            raise AgentNoteError("项目简称应为 1 到 60 个可显示字符，请勿上传路径。")
+        payload["project"] = project
+    local = grant((url, token, source), os.getcwd())
+    if local is not None and (project is None or project == local["project"]):
+        payload["project"] = local["project"]
+        thread = os.getenv("CODEX_THREAD_ID")
+        if canonical_id(thread):
+            payload["session"] = session_key(local["scope"], thread)
     async with transport(url, token) as client:
         result = await request(client, message_id, payload)
         return await poll(client, result, wait_seconds)
@@ -155,11 +174,14 @@ async def send(kind, title, body, options, ttl_seconds, wait_seconds, category=N
 
 @mcp.tool()
 async def notify(
-    title: Title, body: Body, category: Literal["notify", "progress", "error", "stop"] = "notify"
+    title: Title,
+    body: Body,
+    category: Literal["notify", "progress", "error", "stop"] = "notify",
+    project: Project | None = None,
 ) -> dict:
     """发送摘要，默认普通通知。progress 进度，error 异常，stop 回合结束。
-    notice 表示服务器已接收，silent 仅入箱，suppressed 已过滤，请勿重发。"""
-    return await send("notify", title, body, [], 3600, 0, category)
+    project 仅填用户允许的项目简称。notice 表示服务器已接收，silent 仅入箱，suppressed 已过滤，请勿重发。"""
+    return await send("notify", title, body, [], 3600, 0, category, project)
 
 
 @mcp.tool()
@@ -169,10 +191,11 @@ async def ask(
     options: Annotated[list[Choice], Field(max_length=6)] | None = None,
     ttl_seconds: Annotated[int, Field(ge=60, le=86400)] = 3600,
     wait_seconds: Wait = 15,
+    project: Project | None = None,
 ) -> dict:
     """向手机提问，支持自由回复和最多六个选项。pending 时保存 question_id，
-    调用 wait_for_reply 续查原问题，不要重复提问。suppressed 时停止等待。超时不代表同意。"""
-    return await send("ask", title, body, options or [], ttl_seconds, wait_seconds)
+    project 仅填用户允许的项目简称。调用 wait_for_reply 续查原问题，不要重复提问。suppressed 时停止等待。超时不代表同意。"""
+    return await send("ask", title, body, options or [], ttl_seconds, wait_seconds, project=project)
 
 
 @mcp.tool()
