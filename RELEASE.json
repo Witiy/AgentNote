@@ -1,10 +1,10 @@
 {
   "files": {
-    "VERSION": "40b8eb4000a913a7791090535f291d3d369874162a89ef3c9e3d4e887a1b9e79",
+    "VERSION": "f62184cee8787f2f6941c82041a5725d4edc9aa293ebe5dbf664406e82ec1fe1",
     "client/agentnote_common.py": "eb76e29735589ef07ba875fc29ac19ddcd61a7595869ac4259b1e8eb9ec0202d",
     "client/agentnote_hook.py": "b5cb4beb31702d3ec5d17b7f780351e1103bd6d50821b68fa288e750d83c0377",
     "client/agentnote_mcp.py": "2b570e314d8e18c0517f5fee1131358ba4a6c322f42ed06876faca5e457273fd",
-    "client/manage.py": "52d91886a01f0422d1ea5bca1377d1f2352bb3170206eb4bd3b2fb3df1cb115c",
+    "client/manage.py": "57f0460211ce412210dcc21c3e19678229e69bc1c4d18b3f72e1c3672d04cc5c",
     "client/requirements.txt": "47d33b50bb38601f200fab9c1b9c7213ad3f6e81db6412903cc37f5a4b094bfa",
     "deploy/client_update.py": "97f7ff4acf005a716d398f0d02916edfa3b12d50770a894d86d0d0a09b6a1f2a",
     "deploy/manager.py": "af4644672c2f932541517bf557a7d8c5837a286e7f29d06ad8e8b254c69a3aa8",
@@ -29,5 +29,5 @@
     "web/sw.js": "8e6b07333e0d2d30f0a2ddca99f7bb9d13e1090d4ff351ce006ab98e353e2e98"
   },
   "format": 1,
-  "version": "0.4.0"
+  "version": "0.4.1"
 }

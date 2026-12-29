@@ -27,7 +27,9 @@
 
 ## 已经安装过 AgentNote？
 
-**从 v0.3 升级到 v0.4.0** 请按[双端更新与回退](docs/upgrade.md)操作。原离线服务器和学校客户端可以保留现有运行时及密钥。先在云端预检，再迁移客户端。已经迁移的用户可用 `sudo /usr/local/bin/agentnote status` 和 `~/.local/bin/agentnote-client status` 分别检查稳定版。更新需要手动确认。
+**v0.4.1 修复 Codex 控制套接字链接兼容性**。已有 v0.4.0 服务端的用户只需更新运行 Codex 的客户端。详见[升级与回退](docs/upgrade.md)。
+
+从 v0.3 升级时，原离线服务器和学校客户端可以保留现有运行时及密钥。先在云端预检，再迁移客户端。已经迁移的用户可用 `sudo /usr/local/bin/agentnote status` 和 `~/.local/bin/agentnote-client status` 分别检查稳定版。更新需要手动确认。
 
 一台公网服务器可以承载独立的收件箱。需要和同学分别收发消息时，请先看[共享服务器与隐私隔离](docs/sharing.md)。
 

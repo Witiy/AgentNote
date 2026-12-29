@@ -41,6 +41,8 @@ from agentnote_hook import content_policy, deliver, post, send_turn
 
 HERE = Path(__file__).resolve().parent
 CODEX = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
+# Codex deliberately ignores TMPDIR when selecting its protected socket directory.
+SYSTEM_TMP = Path("/tmp")
 HOOKS = CODEX / "hooks.json"
 BACKUP = CODEX / "agentnote-hooks.backup.json"
 COMMAND = [sys.executable, "-I", str(HERE / "agentnote_mcp.py")]
@@ -362,6 +364,63 @@ def report_failure(cfg, job, exc):
         receipt(cfg, job, "failed", error=reason[:160])
 
 
+def daemon_socket() -> Path:
+    """Verify the local Codex endpoint without following an arbitrary symlink."""
+    folder = CODEX / "app-server-control"
+    sock = folder / "app-server-control.sock"
+    uid = os.getuid()
+    require(uid == os.geteuid(), "请用运行 Codex 的普通用户启动桥接。")
+    try:
+        directory = folder.lstat()
+        require(
+            stat.S_ISDIR(directory.st_mode)
+            and directory.st_uid == uid
+            and not directory.st_mode & 0o022,
+            "请核对 Codex 控制目录的归属和权限。",
+        )
+        entry = sock.lstat()
+        require(entry.st_uid == uid, "Codex 控制入口不属于当前用户。")
+        if not stat.S_ISLNK(entry.st_mode):
+            # Older Codex versions bind directly at the advertised path.
+            require(
+                stat.S_ISSOCK(entry.st_mode) and not entry.st_mode & 0o022,
+                "请核对 Codex 控制套接字的类型和权限。",
+            )
+            return sock
+
+        # Match Codex's protected_socket_path. Only canonicalize the parent:
+        # the final component is the rendezvous link, not part of the real path.
+        name = digest(os.fsencode(folder.resolve(strict=True) / sock.name))
+        root = SYSTEM_TMP.resolve(strict=True) / f"codex-daemon-{uid}"
+        target = root / name
+        require(
+            os.readlink(sock) == os.fspath(target),
+            "Codex 控制链接的目标与当前用户和目录不匹配，请核对节点和 CODEX_HOME。",
+        )
+        private = root.lstat()
+        require(
+            stat.S_ISDIR(private.st_mode)
+            and private.st_uid == uid
+            and private.st_mode & 0o777 == 0o700,
+            "Codex 套接字目录应归当前用户所有，权限为 700。",
+        )
+        endpoint = target.lstat()
+        require(
+            stat.S_ISSOCK(endpoint.st_mode)
+            and endpoint.st_uid == uid
+            and endpoint.st_mode & 0o777 == 0o600,
+            "Codex 链接目标应为当前用户的套接字，权限为 600。",
+        )
+        # Connect to the validated endpoint, never traverse the link a second time.
+        return target
+    except AgentNoteError:
+        raise
+    except (OSError, RuntimeError):
+        raise AgentNoteError(
+            "无法读取 Codex 控制入口或套接字，请确认两个终端在同一节点、同一账户且 daemon 正在运行。"
+        ) from None
+
+
 @contextmanager
 def daemon():
     # No user-supplied endpoint. Codex's Unix socket speaks WebSocket (not stdio JSONL).
@@ -370,15 +429,8 @@ def daemon():
         from websockets.sync.client import unix_connect
     except ImportError:
         raise AgentNoteError("请在当前 Python 环境安装可选依赖 websockets==16.0。") from None
-    folder = CODEX / "app-server-control"
-    sock = folder / "app-server-control.sock"
+    sock = daemon_socket()
     try:
-        for path, check in ((folder, stat.S_ISDIR), (sock, stat.S_ISSOCK)):
-            info = path.lstat()
-            require(
-                check(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022,
-                "请核对 Codex 控制目录与套接字的归属和权限。",
-            )
         conn = unix_connect(
             path=str(sock),
             proxy=None,
@@ -458,7 +510,7 @@ class LocalCodex:
 
     def initialize(self):
         self.call(
-            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.4.0")
+            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.4.1")
         )
         self.write({"method": "initialized"})
 

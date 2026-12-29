@@ -1,5 +1,17 @@
 # 升级与回退
 
+## 从 v0.4.0 更新到 v0.4.1
+
+这次修复位于客户端。云端和 iPhone 可以继续使用 v0.4.0。等正在运行的轮次结束，在桥接终端按 Ctrl+C 停止旧桥接，退出交互式 Codex。使用原账号执行以下命令，核对预检版本后在正式更新时输入 `UPDATE`。
+
+```bash
+"$HOME/.local/bin/agentnote-client" update --dry-run
+"$HOME/.local/bin/agentnote-client" update
+"$HOME/.local/bin/agentnote-client" status --offline
+```
+
+无需重装 Hook、改动 Codex 套接字或重新配对。回到原项目目录，按[手机追问指南](mobile-client.md)重开只读会话和桥接。已有的目录授权会保留。请发起新的一轮对话验证全文和追问。
+
 ## 已在使用 v0.3 的用户
 
 两端分别执行。先停在空闲时段，保留当前备份和令牌，退出正在使用的 Codex。新版继续使用原 HTTPS 地址、请求路径和 32 KiB 请求上限。线上更新读取 stable。以下预检不会安装，只有执行 update 并按提示确认后才更新。
@@ -13,7 +25,7 @@ sudo /usr/local/bin/agentnote update
 sudo /usr/local/bin/agentnote status --offline
 ```
 
-检查目标版本并输入 `UPDATE`。重新打开原 iPhone 主屏幕图标，在「设置」底部确认 v0.4.0、原有消息和订阅。新版本首次启动会在原 SQLite 库内增加表，原手机成为管理员。多人共享前，先确认原手机令牌只在你手里。
+检查目标版本并输入 `UPDATE`。重新打开原 iPhone 主屏幕图标，在「设置」底部确认 v0.4.x、原有消息和订阅。新版本首次启动会在原 SQLite 库内增加表，原手机成为管理员。多人共享前，先确认原手机令牌只在你手里。
 
 **第二步，在实际运行 Codex 的普通账号下执行。**
 
@@ -25,7 +37,7 @@ sudo /usr/local/bin/agentnote status --offline
 codex mcp list
 ```
 
-重启 Codex，检查 `/hooks` 里的原两条规则。保留原注册即可。仅需普通提问、通知、收件箱时，升级至此完成。若线上更新无法访问 GitHub，可从独立的可信 v0.4.0 源码目录使用下面的 `update --source` 方法。
+重启 Codex，检查 `/hooks` 里的原两条规则。保留原注册即可。仅需普通提问、通知、收件箱时，升级至此完成。若线上更新无法访问 GitHub，可从独立的可信 v0.4.x 源码目录使用下面的 `update --source` 方法。
 
 **第三步，按需启用全文与续聊。** 参见[本机授权和测试](mobile-client.md)。先拿无敏感内容的项目测试。原学校客户端使用原虚拟环境；桥接程序需额外安装 `websockets==16.0`。客户端更新器不会代装，也不会自动启动后台程序。
 
