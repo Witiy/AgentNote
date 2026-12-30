@@ -8,8 +8,8 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/style.css?v=0.6.0" />
-    <script src="/app.js?v=0.6.0" defer></script>
+    <link rel="stylesheet" href="/style.css?v=0.7.0" />
+    <script src="/app.js?v=0.7.0" defer></script>
   </head>
   <body>
     <main>
@@ -83,6 +83,9 @@
           </section>
           <div id="deviceRows" class="dir-list"></div>
           <div id="projectRows" class="dir-list"></div>
+          <button type="button" id="findLocal" hidden>
+            <span data-icon="desktop"></span>查找电脑端对话<span data-icon="next"></span>
+          </button>
           <div id="sessionRows" class="dir-list"></div>
           <section id="recent">
             <h2>最近对话</h2>
@@ -110,6 +113,7 @@
           <div id="threadMeta" hidden><span id="threadTask" role="status"></span><span id="threadPermission"></span></div>
         </div>
         <button id="older" class="plain" hidden>查看更早的消息</button>
+        <button id="importOlder" class="plain" hidden><span data-icon="history"></span>从电脑同步历史记录</button>
         <p id="offline" role="status" hidden>同步失败。请检查连接后刷新。</p>
         <div id="cards"></div>
         <button id="jumpLatest" hidden><span data-icon="down"></span>回到最新</button>
@@ -130,6 +134,7 @@
         </div>
         <fieldset id="manageActions">
           <button id="pinToggle" class="option-row" type="button"></button>
+          <div id="historyActions" hidden></div>
           <form id="renameForm">
             <label for="renameTitle">对话名称</label>
             <input id="renameTitle" type="text" autocomplete="off" placeholder="输入对话名称" required />
@@ -151,10 +156,21 @@
               <code>mobile prompts on</code>
               <p>以上为 manage.py 子命令。重启 Codex 后，在 /hooks 中核对新增规则。</p>
             </div>
-            <p class="privacy-copy">仅同步之后的新输入，每轮最多 4,000 字。服务器管理员可读取内容。暂停不会删除已同步记录。</p>
+            <p class="privacy-copy">自动同步只包含新输入。另行授权历史并主动勾选时，可导入旧输入。每轮最多 4,000 字，服务器管理员可读取，暂停不删除已存记录。</p>
           </section>
         </fieldset>
         <p id="organizeError" role="alert" hidden></p>
+      </dialog>
+
+      <dialog id="historyDialog" aria-labelledby="historyTitle" aria-describedby="historyScope">
+        <header>
+          <button id="historyBack" class="plain" aria-label="上一步" hidden><span data-icon="prev"></span></button>
+          <div><h2 id="historyTitle"></h2><p id="historyScope"></p></div>
+          <button id="historyClose" class="plain" aria-label="关闭" autofocus><span data-icon="close"></span></button>
+        </header>
+        <div id="historyContent"></div>
+        <p id="historyError" role="alert" hidden></p>
+        <div id="historyBottom"></div>
       </dialog>
 
       <section id="panel" hidden aria-labelledby="panelTitle">
@@ -168,6 +184,7 @@
           <div id="accountData"></div>
           <div id="codeResult" hidden></div>
         </details>
+        <button id="storageSettings" class="sheet" hidden><span data-icon="storage"></span>存储空间<span data-icon="next"></span></button>
         <details class="sheet fold" id="mobile" hidden>
           <summary><span data-icon="chat"></span>会话与隐私</summary>
           <p id="mobileStatus" role="status" class="note"></p>

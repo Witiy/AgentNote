@@ -341,6 +341,185 @@ class Conversations(AccountFixture):
         self.post(AGENT, self.agent, dict(item, id=uid()))
         self.assertIsNone(self.chat(group)["items"][0]["desktop_prompt"])
 
+    def desktop(self, **kw):
+        return dict(
+            dict(
+                action="activity",
+                id=uid(),
+                project="Study",
+                source="demo",
+                session=SESSION,
+                state="running",
+                prompt_allowed=True,
+                desktop_prompt="未完成回合的输入",
+                prompt_truncated=False,
+            ),
+            **kw,
+        )
+
+    def test_live_first_turn_private_preview_and_atomic_completion(self):
+        event = self.desktop(prompt_truncated=True)
+        mid = event["id"]
+        text = event["desktop_prompt"]
+        policy = dict(action="policy", source="demo", project="Study")
+        flags = self.post(AGENT, self.agent, policy)
+        self.assertTrue(flags["supports_live_prompts"])
+        self.assertTrue(flags["live_prompt_sync"])
+        for change in (
+            dict(prompt_allowed=False),
+            dict(state="interrupted"),
+            dict(desktop_prompt=" "),
+            dict(desktop_prompt="x" * 4001),
+            dict(desktop_prompt=None),
+        ):
+            self.post(AGENT, self.agent, dict(event, **change), 422)
+        self.post(AGENT, self.agent, event)
+        self.post(AGENT, self.agent, dict(event, desktop_prompt="重试不应覆盖"))
+        (row,) = self.catalog()
+        self.assertTrue(row["temporary"])
+        self.assertEqual((row["id"], row["count"], row["task"]), (mid, 0, "running"))
+        self.assertNotIn(text, str(row))
+        self.assertFalse(self.push.called)
+        self.assertFalse(self.inbox(self.phone))
+        self.assertEqual(self.c.get(INBOX + "?id=" + mid, headers=self.phone).status_code, 404)
+        self.post(respond(mid), self.phone, dict(action="continue", id=uid(), text="Wait"), 404)
+        self.assertIsNone(self.claim())
+        result = self.chat(row)
+        self.assertFalse(result["items"])
+        self.assertEqual(
+            result["pending_input"],
+            dict(id=mid, text=text, truncated=True, created_at=row["created_at"]),
+        )
+        self.post(PHONE, self.phone, dict(action="organize", id=mid, title="首轮命名"))
+        self.package.database.cleanup()
+        self.assertEqual(self.catalog()[0]["title"], "首轮命名")
+        self.post(AGENT, self.agent, message("permission", session=SESSION, project="Study"))
+        self.assertEqual(self.catalog()[0]["task"], "approval")
+        self.assertEqual(self.chat(row)["pending_input"]["text"], text)
+        final = answer(id=mid, prompt_allowed=True, desktop_prompt=text)
+        self.post(AGENT, self.agent, final)
+        self.post(AGENT, self.agent, event)
+        self.post(AGENT, self.agent, final)
+        (done,) = self.catalog()
+        self.assertFalse(done.get("temporary"))
+        self.assertEqual((done["title"], done["count"], done["task"]), ("首轮命名", 1, "completed"))
+        result = self.chat(done)
+        self.assertIsNone(result["pending_input"])
+        self.assertEqual(str(result).count(text), 1)
+        self.assertNotIn(text, str(self.note(mid)))
+
+    def test_pending_scope_paginated_history_and_interrupt(self):
+        mid = self.post(AGENT, self.agent, answer())["id"]
+        clock = self.package.now()
+        active = self.desktop(started_at=clock + 1)
+        with patch.object(self.package, "now", return_value=clock + 1):
+            self.post(AGENT, self.agent, active)
+            (row,) = self.catalog()
+            self.assertNotIn(active["desktop_prompt"], str(self.catalog()))
+            self.assertNotIn("pending_input", self.chat(row, before=mid))
+            self.assertIsNone(self.chat(row, phone=self.owner)["pending_input"])
+            self.assertIsNone(self.chat(row, project="Different")["pending_input"])
+            self.assertIsNone(self.chat(row, session="c" * 32)["pending_input"])
+            self.assertEqual(self.chat(row)["pending_input"]["id"], active["id"])
+            self.assertFalse(self.chat(row)["items"][0]["can_reply"])
+            self.post(AGENT, self.other, self.desktop(desktop_prompt="Other"))
+            sibling = next(item for item in self.catalog() if item["device"] != row["device"])
+            self.assertEqual(self.chat(sibling)["pending_input"]["text"], "Other")
+            interrupted = dict(active, state="interrupted")
+            del interrupted["desktop_prompt"], interrupted["prompt_truncated"]
+            self.post(AGENT, self.agent, interrupted)
+            self.post(AGENT, self.agent, active)
+            self.assertIsNone(self.chat(row)["pending_input"])
+            self.assertEqual(self.chat(row)["conversation"]["task"], "failed")
+            self.post(AGENT, self.agent, self.desktop(started_at=clock, desktop_prompt="Stale"))
+            self.assertIsNone(self.chat(row)["pending_input"])
+            self.post(AGENT, self.agent, self.desktop(started_at=clock + 1))
+            self.post(AGENT, self.agent, interrupted)
+            self.assertEqual(self.chat(row)["conversation"]["task"], "running")
+        with patch.object(self.package, "now", return_value=clock + 601):
+            self.assertIsNone(self.chat(row)["pending_input"])
+            self.assertEqual(self.chat(row)["conversation"]["task"], "unknown")
+            self.assertEqual(len(self.catalog()), 1)
+            with self.package.connect() as db:
+                self.assertIsNone(
+                    db.execute(
+                        "SELECT desktop_prompt FROM an_activity WHERE mid=?", (sibling["id"],)
+                    ).fetchone()[0]
+                )
+
+    def test_pending_legacy_sources_pause_and_veto_during_stop(self):
+        first = self.desktop(source="Laptop")
+        second = self.desktop(source="Desktop", desktop_prompt="Other")
+        self.post(AGENT, self.original, first)
+        self.post(AGENT, self.original, second)
+        row = next(r for r in self.catalog(self.owner) if r["source"] == "Laptop")
+        self.chat(row, phone=self.owner, status=409)
+
+        def preview(source):
+            return self.chat(row, phone=self.owner, source=source)["pending_input"]
+
+        self.assertEqual(preview("Laptop")["text"], first["desktop_prompt"])
+        self.assertIsNone(preview("None"))
+        pause = dict(action="organize", id=first["id"], prompt_sync=False)
+        self.post(PHONE, self.phone, pause, 404)
+        self.post(PHONE, self.owner, pause)
+        self.assertIsNone(preview("Laptop"))
+        self.assertEqual(preview("Desktop")["text"], "Other")
+        self.post(PHONE, self.owner, dict(pause, prompt_sync=True))
+        self.post(AGENT, self.original, first)
+        self.assertIsNone(preview("Laptop"))
+        self.post(
+            AGENT,
+            self.original,
+            answer(
+                id=first["id"],
+                source="Laptop",
+                prompt_allowed=True,
+                desktop_prompt=first["desktop_prompt"],
+            ),
+        )
+        self.assertIsNone(
+            self.chat(row, phone=self.owner, source="Laptop")["items"][0]["desktop_prompt"]
+        )
+        self.post(
+            AGENT, self.original, answer(id=second["id"], source="Desktop", prompt_allowed=False)
+        )
+        self.assertIsNone(preview("Desktop"))
+
+    def test_pending_first_turn_interrupt_out_of_order(self):
+        event = self.desktop()
+        stop = {k: v for k, v in event.items() if k not in ("desktop_prompt", "prompt_truncated")}
+        stop["state"] = "interrupted"
+        self.post(AGENT, self.agent, stop)
+        self.post(AGENT, self.agent, event)
+        self.assertFalse(self.catalog())
+        next_turn = self.desktop()
+        self.post(AGENT, self.agent, next_turn)
+        self.post(AGENT, self.agent, dict(stop, id=next_turn["id"]))
+        self.post(AGENT, self.agent, next_turn)
+        (row,) = self.catalog()
+        self.assertEqual(row["task"], "failed")
+        self.assertIsNone(self.chat(row)["pending_input"])
+
+    def test_pending_disabled_project_or_delivery_is_not_revived(self):
+        policy = dict(action="policy", source="demo", project="Study")
+        for rule in (dict(sync=False), dict(levels={"stop": "off"})):
+            self.post(AGENT, self.agent, self.desktop())
+            (row,) = self.catalog()
+            self.assertIsNotNone(self.chat(row)["pending_input"])
+            self.post(
+                PHONE,
+                self.phone,
+                dict(self.prefs(), action="mobile", rules=[dict(project="Study", **rule)]),
+            )
+            self.assertFalse(self.post(AGENT, self.agent, policy)["live_prompt_sync"])
+            self.assertIsNone(self.chat(row)["pending_input"])
+            self.post(AGENT, self.agent, self.desktop(session="b" * 32))
+            self.assertEqual(len(self.catalog()), 1)
+            self.post(PHONE, self.phone, dict(self.prefs(), action="mobile", rules=[]))
+            self.assertIsNone(self.chat(row)["pending_input"])
+            self.post(AGENT, self.agent, answer(id=row["id"], prompt_allowed=True))
+
     def test_desktop_activity_order_approval_timeout_and_completion(self):
         clock = self.package.now()
         run = dict(
@@ -360,7 +539,7 @@ class Conversations(AccountFixture):
             self.assertEqual(self.catalog()[0]["task"], "completed")
             self.post(AGENT, self.other, run)
             self.assertFalse(self.catalog()[0]["prompt_allowed"])
-            self.post(AGENT, self.agent, dict(run, desktop_prompt="No"), 422)
+            self.post(AGENT, self.agent, dict(run, prompt_allowed=False, desktop_prompt="No"), 422)
             self.post(AGENT, self.agent, run)
             group = self.catalog()[0]
             self.assertEqual(group["task"], "running")

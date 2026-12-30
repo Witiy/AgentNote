@@ -135,6 +135,18 @@ class Activity(Strict):
     prompt_allowed: Flag
     state: Literal["running", "interrupted"]
     started_at: int | None = Field(default=None, ge=0, lt=2**53, strict=True)
+    desktop_prompt: str | None = Field(default=None, min_length=1, max_length=4000)
+    prompt_truncated: Flag | None = None
+
+    @model_validator(mode="after")
+    def validate_input(self):
+        if self.desktop_prompt is not None and not (
+            self.state == "running" and self.prompt_allowed and self.desktop_prompt.strip()
+        ):
+            raise ValueError("同步电脑输入需要本机授权和运行中的回合")
+        if self.prompt_truncated is not None and not self.desktop_prompt:
+            raise ValueError("截断标记需要输入正文")
+        return self
 
 
 class Organize(Strict):
@@ -213,3 +225,131 @@ class Endpoint(Strict):
 class Sub(Strict):
     endpoint: str = Field(min_length=12, max_length=2048)
     keys: dict[str, str] = Field(max_length=6)
+
+
+# The history channel accepts only a project label and opaque identifiers.
+# No model/permission options, raw paths, tool events or reply targets.
+Timestamp = Annotated[int, Field(strict=True, ge=0, lt=2**53)]
+Device = Annotated[str, StringConstraints(min_length=1, max_length=48)]
+
+
+class HistoryProject(Strict):
+    project: Project
+    generation: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")] | None = None
+    prompts: Flag
+
+
+class HistoryClaim(Strict):
+    action: Literal["history_claim"]
+    source: Source
+    projects: list[HistoryProject] = Field(max_length=100)
+
+    @model_validator(mode="after")
+    def unique(self):
+        if len({p.project for p in self.projects}) != len(self.projects):
+            raise ValueError("项目名称重复")
+        return self
+
+
+class Candidate(Strict):
+    id: UUID4
+    session: Session
+    updated: Timestamp
+    title: str | None = Field(default=None, max_length=48)
+
+
+class PastTurn(Strict):
+    id: UUID4
+    created_at: Timestamp
+    full_text: str | None = Field(default=None, min_length=1, max_length=MAX_TEXT)
+    chunks: int | None = Field(default=None, ge=1, le=64, strict=True)
+    desktop_prompt: str | None = Field(default=None, min_length=1, max_length=4000)
+    truncated: Flag = False
+    prompt_truncated: Flag = False
+
+    @model_validator(mode="after")
+    def whole_or_parts(self):
+        if bool(self.chunks) == bool(self.full_text):
+            raise ValueError("请提供回答正文或分段数")
+        if self.prompt_truncated and not self.desktop_prompt:
+            raise ValueError("截断标记需要输入正文")
+        return self
+
+
+class HistoryBatch(Strict):
+    action: Literal["history_batch"]
+    id: UUID4
+    entries: list[Candidate] | None = Field(default=None, min_length=1, max_length=200)
+    turns: list[PastTurn] | None = Field(default=None, min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def one_kind(self):
+        if bool(self.entries) == bool(self.turns):
+            raise ValueError("每批只能传输一种内容")
+        return self
+
+
+class HistoryPart(Strict):
+    action: Literal["history_part"]
+    id: UUID4
+    mid: UUID4
+    index: int = Field(ge=0, lt=64, strict=True)
+    text: str = Field(min_length=1, max_length=6000)
+
+
+class HistoryFinish(Strict):
+    action: Literal["history_finish"]
+    id: UUID4
+    status: Literal["completed", "failed"]
+    error: str | None = Field(default=None, max_length=160)
+
+
+class HistoryRequest(Strict):
+    action: Literal["history_request"]
+    device: Device
+    source: Source
+    project: Project
+    session: Session | None = None
+    kind: Literal["discover", "sync"]
+    prompts: Flag = False
+    limit: Literal[0, 10, 30, 100] = 10
+    from_ts: Timestamp | None = None
+    to_ts: Timestamp | None = None
+
+    @model_validator(mode="after")
+    def valid_scope(self):
+        if (self.kind == "sync") != bool(self.session):
+            raise ValueError("同步需指定对话，查找只需指定项目")
+        if self.kind == "discover" and (self.from_ts is not None or self.to_ts is not None):
+            raise ValueError("查找项目不使用时间范围")
+        if self.from_ts is not None and self.to_ts is not None and self.to_ts <= self.from_ts:
+            raise ValueError("时间范围无效")
+        return self
+
+
+class HistoryStatus(Strict):
+    action: Literal["history_status"]
+    id: UUID4
+
+
+class Storage(Strict):
+    action: Literal["storage"]
+
+
+class Erase(Strict):
+    action: Literal["erase"]
+    revision: Proof | None = None
+    device: Device
+    source: Source
+    project: Project
+    session: Session
+    mode: Literal["selected", "all", "forget", "history"]
+    ids: list[UUID4] | None = Field(default=None, min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def valid_selection(self):
+        if (self.mode == "selected") != bool(self.ids):
+            raise ValueError("请选择要清除的消息")
+        if self.ids and len(set(self.ids)) != len(self.ids):
+            raise ValueError("请勿重复选择")
+        return self

@@ -1,4 +1,4 @@
-"""AgentNote v0.6. All inbox and conversation operations use authenticated account scope.
+"""AgentNote v0.7. All inbox and conversation operations use authenticated account scope.
 
 The existing HTTPS gateway accepts a narrow list of paths. Actions share those paths
 and their original phone/agent role boundaries, including on migrated installations.
@@ -7,6 +7,7 @@ and their original phone/agent role boundaries, including on migrated installati
 import json
 import os
 from pathlib import Path
+from uuid import uuid4
 
 import database
 import models as wire
@@ -90,6 +91,7 @@ def setup(db):
       started INTEGER NOT NULL, stamp INTEGER NOT NULL, after_seq INTEGER NOT NULL,
       PRIMARY KEY(uid,device,origin,project,session));
     """)
+    db.executescript(database.HISTORY)
     # v0.4 inserts name their columns. This keeps both old rows and any rows written
     # during a rollback read-only. Jobs record what the phone actually confirmed.
     with db:
@@ -108,6 +110,12 @@ def setup(db):
             db.execute("ALTER TABLE an_notes ADD COLUMN desktop_prompt TEXT")
         if "prompt_truncated" not in columns:
             db.execute("ALTER TABLE an_notes ADD COLUMN prompt_truncated INTEGER DEFAULT 0")
+        # Bind transient text to the exact turn independently of the status.
+        # A v0.6.0 binary can still write activity metadata after a rollback.
+        columns = {r[1] for r in db.execute("PRAGMA table_info(an_activity)")}
+        for field in ("input_mid TEXT", "desktop_prompt TEXT", "prompt_truncated INTEGER"):
+            if field.split()[0] not in columns:
+                db.execute(f"ALTER TABLE an_activity ADD COLUMN {field}")
 
 
 def mobile_settings(db, uid):
@@ -128,6 +136,7 @@ def expire(db, uid, t):
 
 
 def cleanup(db, t, uid):
+    prune_history(db, uid, t)
     life = mobile_settings(db, uid).retention * 86400
     db.execute("DELETE FROM messages WHERE created_at<=?", (t - life,))
     db.execute("DELETE FROM an_chunks WHERE uid=? AND stamp<=?", (uid, t - 600))
@@ -137,6 +146,7 @@ def cleanup(db, t, uid):
         )
     # A project-level pause is a privacy preference. Retain its opaque scope
     # even after the last message ages out, never the deleted content or title.
+    purge_inputs(db, uid, t)
     for table in ("an_topics", "an_activity"):
         db.execute(
             f"""DELETE FROM {table} WHERE uid=? AND NOT EXISTS (
@@ -144,8 +154,18 @@ def cleanup(db, t, uid):
               WHERE n.uid={table}.uid AND n.device={table}.device AND n.session IS NOT NULL
                 AND coalesce(n.project,'')={table}.project
                 AND ({table}.session='' OR n.session={table}.session)
-                AND ({table}.device!='owner' OR m.source={table}.origin))""",
-            (uid,),
+                AND ({table}.device!='owner' OR m.source={table}.origin))
+              AND NOT EXISTS (
+                SELECT 1 FROM an_activity a WHERE a.uid={table}.uid AND a.device={table}.device
+                AND a.origin={table}.origin AND a.project={table}.project
+                AND ({table}.session='' OR a.session={table}.session)
+                AND a.after_seq<=0 AND a.stamp>?)
+              AND NOT EXISTS (
+                SELECT 1 FROM an_history_chats c WHERE c.uid={table}.uid AND c.device={table}.device
+                AND c.origin={table}.origin AND c.project={table}.project
+                AND ({table}.session='' OR c.session={table}.session)
+                AND '{table}'='an_topics')""",
+            (uid, t - 600),
         )
     expire(db, uid, t)
 
@@ -225,6 +245,8 @@ def save_mobile(db, new, uid):
                WHERE uid=? AND project=? AND status='queued'""",
                 (uid, row[0]),
             )
+    revoke_blocked_inputs(db, uid, cfg)
+    cancel_blocked_history(db, uid)
     if cfg.retention < current.retention:
         cleanup(db, now(), uid)
     return cfg.model_dump()
@@ -258,6 +280,15 @@ def update_preferences(request: Request, data: dict):
             return save_mobile(db, parse(wire.MobileUpdate, data), uid)
         if action == "organize":
             return organize(db, uid, parse(wire.Organize, data))
+        if action == "history_request":
+            return request_history(db, identity(), parse(wire.HistoryRequest, data))
+        if action == "history_status":
+            return history_status(db, uid, parse(wire.HistoryStatus, data))
+        if action == "erase":
+            return erase_chat(db, uid, parse(wire.Erase, data))
+        if action == "storage":
+            parse(wire.Storage, data)
+            return storage(db, uid)
         if action == "mark":
             return mark(db, parse(wire.Mark, data), uid)
         t = now()
@@ -267,6 +298,8 @@ def update_preferences(request: Request, data: dict):
         result = prefs.write(db, settings, t)
         if result is None:
             raise HTTPException(409, "设置已在其他设备上更新，请重新加载后再保存。")
+        revoke_blocked_inputs(db, uid, mobile_settings(db, uid))
+        cancel_blocked_history(db, uid)
         return result.export(t)
 
 
@@ -436,7 +469,48 @@ def paused(db, scope):
     )
 
 
+def live_enabled(db, cfg, scope):
+    project = scope[3]
+    return (
+        cfg.allowed(project)["sync"]
+        and not paused(db, scope)
+        and cfg.override(prefs.read(db), project).levels.stop != "off"
+    )
+
+
+def revoke_inputs(db, scope):
+    # Keep the turn marker but erase the text. Resuming during this turn
+    # must not restore it from the eventual, separately authorized Stop.
+    db.execute(
+        """UPDATE an_activity SET desktop_prompt=NULL,prompt_truncated=NULL
+        WHERE uid=? AND device=? AND origin=? AND project=? AND desktop_prompt IS NOT NULL""",
+        scope,
+    )
+
+
+def revoke_blocked_inputs(db, uid, cfg):
+    for row in db.execute(
+        """SELECT DISTINCT uid,device,origin,project FROM an_activity
+        WHERE uid=? AND desktop_prompt IS NOT NULL""",
+        (uid,),
+    ).fetchall():
+        if not live_enabled(db, cfg, tuple(row)):
+            revoke_inputs(db, tuple(row))
+
+
+def purge_inputs(db, uid, t):
+    # A long-running turn can still submit its answer and the local client
+    # checks consent again. Expiring a preview is distinct from revocation.
+    db.execute(
+        """UPDATE an_activity SET desktop_prompt=NULL,prompt_truncated=NULL,input_mid=NULL
+        WHERE uid=? AND desktop_prompt IS NOT NULL AND stamp<=?""",
+        (uid, t - 600),
+    )
+
+
 def set_topic(db, scope, session, *, title=None, pinned=None, prompt_allowed=None):
+    if prompt_allowed is False:
+        revoke_inputs(db, scope)
     # The empty session is reserved for project settings. Update one field
     # at a time so that different phones can rename and pin independently.
     db.execute(
@@ -454,6 +528,22 @@ def set_topic(db, scope, session, *, title=None, pinned=None, prompt_allowed=Non
 def organize(db, uid, data):
     row = lookup(db, str(data.id))
     cutoff = now() - mobile_settings(db, uid).retention * 86400
+    if not row:
+        # A first submission has no message yet. Its ID is only usable for
+        # organizing this chat, never as a mobile reply or inbox target.
+        temporary = db.execute(
+            """SELECT device,origin AS source,project,session,stamp AS created_at
+            FROM an_activity WHERE uid=? AND mid=? AND after_seq=0 AND stamp>? LIMIT 2""",
+            (uid, str(data.id), now() - 600),
+        ).fetchall()
+        if len(temporary) == 1:
+            row = temporary[0]
+    if not row:
+        row = db.execute(
+            """SELECT device,origin AS source,project,session,? AS created_at
+            FROM an_history_chats WHERE uid=? AND id=?""",
+            (now(), uid, str(data.id)),
+        ).fetchone()
     if not row or not row["session"] or row["created_at"] <= cutoff:
         raise HTTPException(404, "未找到当前账户的对话。")
     scope = project_scope(uid, row["device"], row["source"], row["project"])
@@ -463,6 +553,8 @@ def organize(db, uid, data):
             db.execute("DELETE FROM an_prompt_pauses WHERE uid=? AND scope=?", key)
         else:
             db.execute("INSERT OR IGNORE INTO an_prompt_pauses(uid,scope) VALUES(?,?)", key)
+            revoke_inputs(db, scope)
+            cancel_blocked_history(db, uid)
     elif data.project_pinned is not None:
         set_topic(db, scope, "", pinned=data.project_pinned)
     else:
@@ -478,10 +570,11 @@ def activity(db, actor, data):
     scope = project_scope(uid, actor.device, data.source, data.project)
     started = data.started_at if data.started_at is not None else t
     # The asynchronous submit hook can arrive after Stop or after a mobile
-    # job was claimed. It must never publish content or create a binding.
+    # job was claimed. It must never create a message or a reply binding.
     if (
         not cfg.allowed(data.project)["sync"]
         or lookup(db, mid)
+        or erased(db, uid, actor.device, mid)
         or prefs.suppressed(mid, t)
         or started <= t - 600
         or started > t + 60
@@ -502,8 +595,14 @@ def activity(db, actor, data):
             t - cfg.retention * 86400,
         ),
     ).fetchone()
-    if not latest_row or latest_row["created_at"] > started:
+    preview = data.desktop_prompt if data.desktop_prompt and live_enabled(db, cfg, scope) else None
+    if latest_row and latest_row["created_at"] > started and data.state == "running":
         return {"ok": True}
+    if not latest_row and not preview and data.state != "interrupted":
+        return {"ok": True}
+    # No history: zero means a visible first submission. A negative marker
+    # hides an Interrupt that arrived before its asynchronous submit hook.
+    after_seq = latest_row["seq"] if latest_row else (0 if preview else -1)
     if db.execute(
         """SELECT 1 FROM an_jobs j JOIN messages original ON original.id=j.mid
         WHERE j.uid=? AND j.device=? AND j.project=? AND j.session=?
@@ -513,28 +612,72 @@ def activity(db, actor, data):
         (uid, actor.device, data.project, data.session, data.source, started),
     ).fetchone():
         return {"ok": True}
+    purge_inputs(db, uid, t)
     saved = db.execute(
         """INSERT INTO an_activity
-        (uid,device,origin,project,session,mid,state,started,stamp,after_seq)
-        VALUES(?,?,?,?,?,?,?,?,?,?)
+        (uid,device,origin,project,session,mid,state,started,stamp,after_seq,
+         input_mid,desktop_prompt,prompt_truncated)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(uid,device,origin,project,session) DO UPDATE SET
         mid=excluded.mid,state=excluded.state,started=excluded.started,
-        stamp=excluded.stamp,after_seq=excluded.after_seq
-        WHERE (excluded.mid!=mid AND excluded.started>=started)
+        stamp=excluded.stamp,
+        after_seq=CASE WHEN excluded.after_seq<0 THEN after_seq ELSE excluded.after_seq END,
+        input_mid=CASE WHEN excluded.mid=mid THEN input_mid ELSE excluded.input_mid END,
+        desktop_prompt=excluded.desktop_prompt,prompt_truncated=excluded.prompt_truncated
+        WHERE (excluded.mid!=mid AND excluded.started>=started AND excluded.state='running')
            OR (excluded.mid=mid AND state='running' AND excluded.state='interrupted')""",
-        (*scope, data.session, mid, data.state, started, t, latest_row["seq"]),
+        (
+            *scope,
+            data.session,
+            mid,
+            data.state,
+            started,
+            t,
+            after_seq,
+            mid if data.desktop_prompt else None,
+            preview,
+            bool(data.prompt_truncated) if preview else None,
+        ),
     )
-    if saved.rowcount:
+    if saved.rowcount and after_seq >= 0:
         set_topic(db, scope, "", prompt_allowed=data.prompt_allowed)
     return {"ok": True}
 
 
 def clear_activity(db, scope, session, mid, job_id):
+    revoked = db.execute(
+        """SELECT 1 FROM an_activity WHERE uid=? AND device=? AND origin=?
+        AND project=? AND session=? AND mid=? AND input_mid=mid AND desktop_prompt IS NULL""",
+        (*scope, session, mid),
+    ).fetchone()
     db.execute(
         """DELETE FROM an_activity WHERE
         uid=? AND device=? AND origin=? AND project=? AND session=?
         AND (mid=? OR ? OR state='interrupted' OR stamp<=?)""",
         (*scope, session, mid, bool(job_id), now() - 600),
+    )
+    return bool(revoked)
+
+
+def pending_input(db, uid, cfg, entry, t):
+    if not entry or not entry["prompt_allowed"] or not entry["prompt_sync"]:
+        return None
+    scope = project_scope(uid, entry["device"], entry["source"], entry["project"])
+    if entry["device"] not in enabled_devices(uid, db) or not live_enabled(db, cfg, scope):
+        return None
+    row = db.execute(
+        """SELECT mid,desktop_prompt,prompt_truncated,stamp FROM an_activity
+        WHERE uid=? AND device=? AND origin=? AND project=? AND session=?
+          AND input_mid=mid AND state='running' AND desktop_prompt IS NOT NULL AND stamp>?""",
+        (*scope, entry["session"], t - 600),
+    ).fetchone()
+    if not row:
+        return None
+    return dict(
+        id=row["mid"],
+        text=row["desktop_prompt"],
+        truncated=bool(row["prompt_truncated"]),
+        created_at=row["stamp"],
     )
 
 
@@ -571,20 +714,24 @@ def task_status(row, t):
     return task
 
 
-def conversation_catalog(db, uid, cutoff, selected=None):
+def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=False):
     # Group inside this account before the 200-message inbox window. A chat
     # request may also open an entirely archived conversation.
-    params = {"uid": uid, "cutoff": cutoff}
+    t = now()
+    params = {"uid": uid, "cutoff": cutoff, "active": t - 600, "history_cutoff": t - HISTORY_TTL}
     restrict = ""
-    visible = "HAVING min(n.archived)=0"
+    transient = ""
+    visible = "" if include_archived else "HAVING min(n.archived)=0"
     if selected:
         device, project, session, source = selected
         params.update(device=device, project=project, session=session, source=source)
         restrict = """AND n.device=:device AND coalesce(n.project,'')=:project
             AND n.session=:session AND (:device!='owner' OR :source IS NULL OR m.source=:source)"""
+        transient = """AND a.device=:device AND a.project=:project AND a.session=:session
+           AND (:device!='owner' OR :source IS NULL OR a.origin=:source)"""
         visible = ""
     rows = db.execute(
-        f"""WITH conversations AS (
+        f"""WITH history AS (
           SELECT n.device,CASE WHEN n.device='owner' THEN m.source ELSE '' END AS origin,
             coalesce(n.project,'') AS project,n.session,min(n.seq) AS first_seq,max(n.seq) AS last_seq,
             min(CASE WHEN d.category='stop' THEN n.seq END) AS first_stop,
@@ -594,20 +741,56 @@ def conversation_catalog(db, uid, cutoff, selected=None):
           FROM an_notes n JOIN messages m ON m.id=n.mid LEFT JOIN an_delivery d ON d.mid=m.id
           WHERE n.uid=:uid AND n.session IS NOT NULL AND m.created_at>:cutoff {restrict}
           GROUP BY n.device,origin,n.project,n.session {visible}
+        ), anchors AS (
+          SELECT a.*,count(h.mid) AS cached,count(h.prompt_stamp) AS cached_prompts,
+                 sum(CASE WHEN m.id IS NULL AND h.full_text!='' THEN 1 ELSE 0 END) AS added,
+                 max(h.created_at) AS latest_past
+          FROM an_history_chats a LEFT JOIN an_history_turns h
+             ON h.uid=a.uid AND h.chat=a.id AND h.imported>:history_cutoff
+          LEFT JOIN messages m ON m.id=h.mid AND m.created_at>:cutoff
+          WHERE a.uid=:uid {transient}
+          GROUP BY a.id
+        ), conversations AS (
+          SELECT * FROM history
+          UNION ALL
+          SELECT a.device,a.origin,a.project,a.session,NULL,NULL,NULL,NULL,0,0
+          FROM an_activity a
+          WHERE a.uid=:uid AND a.after_seq=0 AND a.stamp>:active {transient}
+          AND NOT EXISTS (
+            SELECT 1 FROM history h WHERE h.device=a.device AND h.origin=a.origin
+               AND h.project=a.project AND h.session=a.session)
         )
-        SELECT m.id,c.device,coalesce(dev.name,m.source) AS device_name,m.source,
-          c.project,c.session,opening.body AS title,
-          substr(CASE WHEN a.created_at>=m.created_at THEN a.text ELSE m.body END,1,180) AS body,
-          max(m.created_at,coalesce(a.created_at,0),coalesce(act.stamp,0)) AS created_at,
-          c.unread,c.turns AS count,j.status AS state,coalesce(stop.permission_mode,'readonly') AS permission_mode,
+        , catalog AS (
+          SELECT * FROM conversations
+          UNION ALL
+          SELECT a.device,a.origin,a.project,a.session,NULL,NULL,NULL,NULL,0,0
+          FROM anchors a
+          WHERE NOT EXISTS (
+            SELECT 1 FROM conversations v WHERE v.device=a.device AND v.origin=a.origin
+              AND v.project=a.project AND v.session=a.session)
+          AND NOT EXISTS (
+            SELECT 1 FROM an_notes n JOIN messages m ON m.id=n.mid WHERE n.uid=:uid
+              AND n.device=a.device AND coalesce(n.project,'')=a.project AND n.session=a.session
+              AND (a.device!='owner' OR a.origin=m.source) AND m.created_at>:cutoff)
+        )
+        SELECT coalesce(m.id,CASE WHEN act.stamp>:active THEN act.mid END,b.id) AS id,
+          c.device,coalesce(dev.name,m.source,b.name,c.origin) AS device_name,
+          coalesce(m.source,dev.name,b.name,c.origin) AS source,
+          c.project,c.session,coalesce(opening.body,'新对话') AS title,
+          b.id AS anchor,b.last_sync,b.revision,coalesce(b.cached,0) AS history_count,b.cached_prompts,
+          substr(CASE WHEN a.created_at>=m.created_at THEN a.text ELSE coalesce(m.body,'') END,1,180) AS body,
+          max(coalesce(m.created_at,0),coalesce(a.created_at,0),coalesce(act.stamp,0),
+              coalesce(b.latest_past,CASE WHEN m.id IS NULL THEN b.stamp END,0)) AS created_at,
+          c.unread,c.turns+coalesce(b.added,0) AS count,j.status AS state,coalesce(stop.permission_mode,'readonly') AS permission_mode,
           n.seq AS last_seq,d.category AS latest_category,m.created_at AS last_message,j.updated AS job_updated,
           act.stamp,act.after_seq,act.state AS activity_state,coalesce(label.title,'') AS custom_title,
           label.pinned,project.pinned AS project_pinned,project.prompt_allowed
-        FROM conversations c
-        JOIN an_notes n ON n.seq=c.last_seq AND n.uid=:uid
-        JOIN messages m ON m.id=n.mid
-        JOIN an_notes first ON first.seq=coalesce(c.first_stop,c.first_seq) AND first.uid=:uid
-        JOIN messages opening ON opening.id=first.mid
+        FROM catalog c
+        LEFT JOIN anchors b ON b.device=c.device AND b.origin=c.origin AND b.project=c.project AND b.session=c.session
+        LEFT JOIN an_notes n ON n.seq=c.last_seq AND n.uid=:uid
+        LEFT JOIN messages m ON m.id=n.mid
+        LEFT JOIN an_notes first ON first.seq=coalesce(c.first_stop,c.first_seq) AND first.uid=:uid
+        LEFT JOIN messages opening ON opening.id=first.mid
         LEFT JOIN an_delivery d ON d.mid=m.id
         LEFT JOIN an_devices dev ON dev.uid=:uid AND dev.id=c.device
         LEFT JOIN an_notes stop ON stop.seq=c.last_stop AND stop.uid=:uid
@@ -625,15 +808,43 @@ def conversation_catalog(db, uid, cutoff, selected=None):
     )
     pauses = {r[0] for r in db.execute("SELECT scope FROM an_prompt_pauses WHERE uid=?", (uid,))}
     result = []
-    t = now()
     for row in rows:
         item = dict(row)
+        anchor = item.pop("anchor")
+        item["history_revision"] = (
+            f"{anchor or ''}:{item.pop('revision') or 0}:{item['history_count']}:{item.pop('cached_prompts') or 0}"
+        )
+        if item["last_seq"] is None:
+            if anchor and item["id"] == anchor:
+                item["stub"] = True
+                item["title"] = "对话 " + item["session"][-6:]
+            else:
+                item["temporary"] = True
         title = " ".join(item["title"].partition("\n")[0].split()).strip("#>* `")
         item["title"] = item["custom_title"] or title[:48] or "会话 " + item["session"][-6:]
         for field in ("pinned", "project_pinned", "prompt_allowed"):
             item[field] = bool(item[field])
         scope = project_scope(uid, item["device"], item["source"], item["project"])
         item["prompt_sync"] = pause_key(scope) not in pauses
+        # A confirmation must not clear an answer received since the phone
+        # measured this chat. Read receipts do not invalidate the selection.
+        item["erase_revision"] = digest(
+            json.dumps(
+                [
+                    scope,
+                    item["session"],
+                    item["id"],
+                    item["count"],
+                    item["last_seq"],
+                    item["history_revision"],
+                    item["state"],
+                    item["job_updated"],
+                    item["stamp"],
+                    item["custom_title"],
+                    item["pinned"],
+                ]
+            )
+        )
         item["task"] = task_status(item, t)
         result.append(item)
     return result
@@ -673,6 +884,275 @@ def chat_page(db, uid, cutoff, device, project, session, before, source):
     return rows, False
 
 
+def mixed_page(db, uid, cfg, cutoff, entry, before, t):
+    # Merge the two streams by their original timestamps. Normal message seq
+    # and newest-first import position provide stable ties within a second.
+    # Only fetch long text for the bounded set of visible IDs.
+    scope = project_scope(uid, entry["device"], entry["source"], entry["project"])
+    chat = db.execute(
+        f"SELECT id FROM an_history_chats WHERE {CHAT_KEY}", (*scope, entry["session"])
+    ).fetchone()[0]
+    params = dict(
+        uid=uid,
+        chat=chat,
+        device=entry["device"],
+        origin=scope[2],
+        project=scope[3],
+        session=entry["session"],
+        cutoff=cutoff,
+        past=t - HISTORY_TTL,
+        before=str(before),
+    )
+    cursor = ""
+    if before:
+        cursor = """WHERE (moment,native,ranking,serial)<=(
+               SELECT moment,native,ranking,serial FROM timeline WHERE mid=:before)"""
+    results = db.execute(
+        f"""WITH timeline AS (
+          SELECT n.mid,m.created_at AS moment,1 AS native,n.seq AS ranking,n.seq AS serial
+          FROM an_notes n CROSS JOIN messages m ON m.id=n.mid WHERE n.uid=:uid
+            AND n.device=:device AND n.project=:project AND n.session=:session
+            AND (:origin='' OR m.source=:origin) AND m.created_at>:cutoff
+          UNION ALL
+          SELECT h.mid,h.created_at,0,-h.position,-h.seq FROM an_history_turns h
+          WHERE h.uid=:uid AND h.chat=:chat AND h.imported>:past AND h.full_text!=''
+           AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.id=h.mid AND m.created_at>:cutoff))
+        SELECT * FROM timeline {cursor}
+        ORDER BY moment DESC,native DESC,ranking DESC,serial DESC LIMIT {CHAT_PAGE + 2}""",
+        params,
+    ).fetchall()
+    if before and (not results or results.pop(0)["mid"] != str(before)):
+        raise HTTPException(404, "历史记录已变化，请重新打开对话。")
+    if not results:
+        return [], False
+    ids = [r["mid"] for r in results[:CHAT_PAGE]]
+    marks = ",".join("?" for _ in ids)
+    rows = db.execute(
+        CHAT_MESSAGES + f"m.created_at>? AND n.mid IN ({marks})", (uid, cutoff, *ids)
+    ).fetchall()
+    native = {r["id"]: r for r in cards(db, rows, cfg, uid, detail=True)}
+    cached = {
+        r["mid"]: r
+        for r in db.execute(
+            f"SELECT * FROM an_history_turns WHERE uid=? AND chat=? AND imported>? AND mid IN ({marks})",
+            (uid, chat, t - HISTORY_TTL, *ids),
+        )
+    }
+    page = []
+    remaining = wire.MAX_TEXT
+    for mid in ids:
+        old = cached.get(mid)
+        item = native.get(mid)
+        if item is None:
+            item = dict(
+                id=mid,
+                kind="notify",
+                status="notice",
+                delivery="silent",
+                source=entry["source"],
+                project=entry["project"],
+                session=entry["session"],
+                device=entry["device"],
+                title="历史回答",
+                body="",
+                category="stop",
+                history=True,
+                created_at=old["created_at"],
+                read=True,
+                archived=False,
+                has_full=True,
+                can_reply=False,
+                full_text=old["full_text"],
+                truncated=bool(old["truncated"]),
+                permission_mode="readonly",
+                followup=None,
+                desktop_prompt=old["desktop_prompt"],
+                prompt_truncated=bool(old["prompt_truncated"]),
+                options=[],
+                count=1,
+            )
+        elif old:
+            if not item["desktop_prompt"] and old["desktop_prompt"]:
+                item.update(
+                    desktop_prompt=old["desktop_prompt"],
+                    prompt_truncated=bool(old["prompt_truncated"]),
+                )
+            if old["full_text"] and (not item["full_text"] or item["truncated"]):
+                item.update(
+                    full_text=old["full_text"], has_full=True, truncated=bool(old["truncated"])
+                )
+        remaining -= len(item["full_text"] or "")
+        if page and remaining < 0:
+            break
+        page.append(item)
+    return page, len(page) < len(results)
+
+
+def erased_fingerprint(device, mid):
+    # A delayed Stop retry may not undo an explicit erasure. Only a subsequent
+    # user-requested history job can re-import that turn as a read-only copy.
+    return digest(json.dumps([device, mid]))
+
+
+def erased(db, uid, device, mid):
+    return bool(
+        db.execute(
+            "SELECT 1 FROM an_history_erased WHERE uid=? AND fingerprint=?",
+            (uid, erased_fingerprint(device, mid)),
+        ).fetchone()
+    )
+
+
+def erase_chat(db, uid, data):
+    t = now()
+    scope = project_scope(uid, data.device, data.source, data.project)
+    key = (*scope, data.session)
+    prune_history(db, uid, t)
+    expire(db, uid, t)
+    conversations = conversation_catalog(
+        db,
+        uid,
+        t - mobile_settings(db, uid).retention * 86400,
+        (data.device, data.project, data.session, data.source),
+    )
+    if len(conversations) != 1:
+        raise HTTPException(404, "此对话已清理。")
+    row = conversations[0]
+    if data.revision is not None and data.revision != row["erase_revision"]:
+        raise HTTPException(409, "对话已更新，请刷新并重新确认。")
+    # Delete in the same IMMEDIATE transaction as the scope and activity checks.
+    # Do not interrupt a running task or re-enable the previous reply target.
+    if (
+        row["task"] in ("approval", "queued", "running", "received")
+        or db.execute(
+            f"SELECT 1 FROM an_history_jobs WHERE {CHAT_KEY} AND status IN ('queued','running')",
+            key,
+        ).fetchone()
+        or db.execute(
+            """SELECT 1 FROM an_jobs j JOIN messages m ON m.id=j.mid
+            WHERE j.uid=? AND j.device=? AND (?='' OR m.source=?) AND j.project=? AND j.session=?
+            AND j.status IN ('queued','running','received')""",
+            (uid, data.device, scope[2], scope[2], data.project, data.session),
+        ).fetchone()
+    ):
+        raise HTTPException(409, "此对话正在处理任务或同步，请结束后再清理。")
+    chat = history_chat(db, key, row["device_name"], t)
+    actual = db.execute(
+        """SELECT n.mid,m.answer,m.expires_at,d.category,n.parent_id
+        FROM an_notes n JOIN messages m ON m.id=n.mid LEFT JOIN an_delivery d ON d.mid=n.mid
+        WHERE n.uid=? AND n.device=? AND (?='' OR m.source=?) AND n.project=? AND n.session=?
+        ORDER BY n.seq DESC""",
+        (uid, data.device, scope[2], scope[2], data.project, data.session),
+    ).fetchall()
+    native = {r["mid"] for r in actual}
+    imported = {
+        r["mid"]
+        for r in db.execute(
+            "SELECT mid FROM an_history_turns WHERE uid=? AND chat=?", (uid, chat["id"])
+        )
+    }
+    if data.mode == "forget":
+        if native or imported:
+            raise HTTPException(409, "请先清空云端记录，再移除空对话入口。")
+        if not row.get("stub"):
+            raise HTTPException(409, "只能移除已清空的对话入口。")
+        db.execute(f"DELETE FROM an_topics WHERE {CHAT_KEY}", key)
+        db.execute(f"DELETE FROM an_activity WHERE {CHAT_KEY}", key)
+        db.execute(f"DELETE FROM an_history_chats WHERE {CHAT_KEY}", key)
+        return {"ok": True, "count": 0}
+    if data.mode == "selected":
+        chosen = {str(mid) for mid in data.ids}
+        if not chosen.issubset(native | imported):
+            raise HTTPException(404, "所选记录已变化，请刷新后重试。")
+        native &= chosen
+        imported &= chosen
+    elif data.mode == "history":
+        native.clear()
+    if any(
+        r["mid"] in native and r["answer"] is None and (r["expires_at"] or 0) > t for r in actual
+    ):
+        raise HTTPException(409, "本次选择中仍有待回复的问题，请完成后再清理。")
+    if native:
+        latest_id = next((r["mid"] for r in actual if r["category"] == "stop"), None)
+        if latest_id in native:
+            db.executemany(
+                "UPDATE an_notes SET can_reply=0 WHERE uid=? AND mid=?",
+                [(uid, r["mid"]) for r in actual if r["category"] == "stop"],
+            )
+        # Mobile follow-ups are stored on their parent's answer, while their
+        # completed result is its own message. Remove the matching question
+        # and steers when its result is selected, without deleting the parent.
+        parents = {r["parent_id"] for r in actual if r["mid"] in native and r["parent_id"]}
+        db.executemany(
+            "DELETE FROM an_jobs WHERE uid=? AND mid=?", [(uid, mid) for mid in parents | native]
+        )
+        db.executemany("DELETE FROM an_notes WHERE uid=? AND mid=?", [(uid, mid) for mid in native])
+        db.executemany("DELETE FROM messages WHERE id=?", [(mid,) for mid in native])
+        db.executemany(
+            "DELETE FROM an_chunks WHERE uid=? AND device=? AND mid=?",
+            [(uid, data.device, mid) for mid in native],
+        )
+    if data.mode == "all" or (data.mode == "selected" and len(native) == len(actual)):
+        db.execute(f"DELETE FROM an_activity WHERE {CHAT_KEY}", key)
+    db.executemany(
+        "DELETE FROM an_history_turns WHERE uid=? AND chat=? AND mid=?",
+        [(uid, chat["id"], mid) for mid in imported],
+    )
+    db.executemany(
+        "INSERT OR IGNORE INTO an_history_erased VALUES(?,?)",
+        [(uid, erased_fingerprint(data.device, mid)) for mid in native | imported],
+    )
+    db.execute(
+        "UPDATE an_history_chats SET revision=revision+1 WHERE uid=? AND id=?", (uid, chat["id"])
+    )
+    return {"ok": True, "count": len(native | imported)}
+
+
+def storage(db, uid):
+    t = now()
+    cutoff = t - mobile_settings(db, uid).retention * 86400
+    prune_history(db, uid, t)
+    rows = conversation_catalog(db, uid, cutoff, include_archived=True)
+    # Measure logical UTF-8 message data, not allocated SQLite file pages.
+    usage = {}
+    for r in db.execute(
+        """SELECT n.device,CASE WHEN n.device='owner' THEN m.source ELSE '' END AS origin,
+         coalesce(n.project,'') AS label,n.session,
+         sum(length(CAST(m.title AS BLOB))+length(CAST(m.body AS BLOB))
+             +length(CAST(coalesce(m.answer,'') AS BLOB))
+             +length(CAST(coalesce(n.full_text,'') AS BLOB))
+             +length(CAST(coalesce(n.desktop_prompt,'') AS BLOB))
+             +coalesce((SELECT sum(length(CAST(j.text AS BLOB))) FROM an_jobs j
+                        WHERE j.uid=n.uid AND j.mid=n.mid),0)) AS size
+       FROM an_notes n JOIN messages m ON m.id=n.mid WHERE n.uid=? AND m.created_at>?
+         AND n.session IS NOT NULL GROUP BY n.device,origin,label,n.session""",
+        (uid, cutoff),
+    ):
+        usage[tuple(r)[:4]] = r["size"]
+    cache = {}
+    for r in db.execute(
+        """SELECT c.device,c.origin,c.project,c.session,
+            sum(length(CAST(h.full_text AS BLOB))+length(CAST(coalesce(h.desktop_prompt,'') AS BLOB))) AS size
+            FROM an_history_chats c JOIN an_history_turns h ON h.chat=c.id AND h.uid=c.uid
+            WHERE c.uid=? AND h.imported>? GROUP BY c.id""",
+        (uid, t - HISTORY_TTL),
+    ):
+        cache[tuple(r)[:4]] = r["size"]
+    for row in rows:
+        key = (
+            *project_scope(uid, row["device"], row["source"], row["project"])[1:],
+            row["session"],
+        )
+        row["history_bytes"] = cache.get(key, 0)
+        row["bytes"] = row["history_bytes"] + usage.get(key, 0)
+        row.pop("body", None)
+    return dict(
+        rows=rows,
+        bytes=sum(r["bytes"] for r in rows),
+        history_bytes=sum(r["history_bytes"] for r in rows),
+    )
+
+
 @app.get("/api/inbox", dependencies=PHONE)
 def inbox(
     id: UUID4 | None = None,
@@ -698,6 +1178,20 @@ def inbox(
             (uid, t - 300),
         ).fetchone():
             expire(db, uid, t)
+        if (chat or catalog) and db.execute(
+            "SELECT 1 FROM an_activity WHERE uid=? AND desktop_prompt IS NOT NULL AND stamp<=? LIMIT 1",
+            (uid, t - 600),
+        ).fetchone():
+            purge_inputs(db, uid, t)
+        if (chat or catalog) and db.execute(
+            """SELECT 1 FROM an_history_turns WHERE uid=? AND prompt_stamp<=? LIMIT 1""",
+            (uid, t - HISTORY_TTL),
+        ).fetchone():
+            prune_history(db, uid, t)
+        # Use one snapshot for the transient input and completed answers,
+        # including when Stop arrives during a page refresh.
+        if (chat or catalog) and not db.in_transaction:
+            db.execute("BEGIN")
         cfg = mobile_settings(db, uid)
         cutoff = t - cfg.retention * 86400
         if id:
@@ -712,12 +1206,20 @@ def inbox(
             if len(scopes) > 1:
                 raise HTTPException(409, "请选择准确的发送来源。")
             extra["conversation"] = scopes[0] if scopes else None
-            rows, extra["has_more"] = chat_page(
-                db, uid, cutoff, device, project, session, before, source
-            )
+            extra["history_revision"] = scopes[0]["history_revision"] if scopes else None
+            if not before:
+                extra["pending_input"] = pending_input(db, uid, cfg, extra["conversation"], t)
+            if scopes and scopes[0]["history_count"]:
+                rows, extra["has_more"] = mixed_page(db, uid, cfg, cutoff, scopes[0], before, t)
+            else:
+                page, extra["has_more"] = chat_page(
+                    db, uid, cutoff, device, project, session, before, source
+                )
+                rows = cards(db, page, cfg, uid, detail=True)
         else:
             if catalog:
                 extra["catalog"] = conversation_catalog(db, uid, cutoff)
+                extra["history_projects"] = history_projects(db, uid, cfg)
             if session:
                 condition = "n.session=? AND n.device=?"
                 args = (session, device)
@@ -733,7 +1235,7 @@ def inbox(
                 (uid, cutoff, *args, t),
             ).fetchall()
         return {
-            "items": cards(db, rows, cfg, uid, detail=chat),
+            "items": rows if chat else cards(db, rows, cfg, uid),
             **extra,
             "vapid_key": config["vapid_key"],
             "version": VERSION,
@@ -991,7 +1493,7 @@ def chunk(db, actor, data):
         raise HTTPException(409, "已关闭全文同步。")
     key = (uid, actor.device, str(data.id))
     db.execute("DELETE FROM an_chunks WHERE uid=? AND stamp<=?", (uid, now() - 600))
-    if lookup(db, key[2]):
+    if lookup(db, key[2]) or erased(db, *key):
         return {"ok": True}
     existing = db.execute(
         "SELECT body FROM an_chunks WHERE uid=? AND device=? AND mid=? AND idx=?",
@@ -1026,6 +1528,452 @@ def whole(db, actor, msg):
     return text
 
 
+# History requests travel on the same authenticated channels as notifications.
+# Only phone-created jobs are claimable. No job can change the project scope,
+# raw thread, permission mode or last executable turn of a conversation.
+HISTORY_WRITES = {
+    "history_batch": wire.HistoryBatch,
+    "history_part": wire.HistoryPart,
+    "history_finish": wire.HistoryFinish,
+}
+HISTORY_TTL = 86400
+PROJECT_TTL = 30 * 86400
+CHAT_KEY = "uid=? AND device=? AND origin=? AND project=? AND session=?"
+PROJECT_KEY = "uid=? AND device=? AND origin=? AND project=?"
+
+
+def history_scope(row):
+    return row["uid"], row["device"], row["origin"], row["project"]
+
+
+def expire_history(db, uid, t):
+    db.execute(
+        """UPDATE an_history_jobs SET status='expired',error='请求超时，请确认电脑已联网并运行桥接。'
+        WHERE uid=? AND ((status='queued' AND stamp<=?) OR (status='running' AND stamp<=?))""",
+        (uid, t - 900, t - 300),
+    )
+    db.execute(
+        """DELETE FROM an_history_parts WHERE uid=? AND job NOT IN
+        (SELECT id FROM an_history_jobs WHERE uid=? AND status='running')""",
+        (uid, uid),
+    )
+
+
+def prune_history(db, uid, t):
+    expire_history(db, uid, t)
+    db.execute("DELETE FROM an_history_projects WHERE uid=? AND stamp<=?", (uid, t - PROJECT_TTL))
+    db.execute("DELETE FROM an_history_jobs WHERE uid=? AND stamp<=?", (uid, t - 3600))
+    db.execute(
+        """DELETE FROM an_history_entries WHERE uid=? AND job NOT IN
+        (SELECT id FROM an_history_jobs WHERE uid=?)""",
+        (uid, uid),
+    )
+    db.execute("DELETE FROM an_history_turns WHERE uid=? AND imported<=?", (uid, t - HISTORY_TTL))
+    db.execute(
+        """UPDATE an_history_turns SET desktop_prompt=NULL,prompt_truncated=0,prompt_stamp=NULL
+       WHERE uid=? AND prompt_stamp<=?""",
+        (uid, t - HISTORY_TTL),
+    )
+
+
+def history_grant(db, cfg, scope):
+    uid, device, _, project = scope
+    row = db.execute(
+        f"SELECT * FROM an_history_projects WHERE {PROJECT_KEY} AND stamp>?",
+        (*scope, now() - PROJECT_TTL),
+    ).fetchone()
+    if not row or not device_enabled(uid, device, db) or not cfg.allowed(project)["sync"]:
+        return None
+    if cfg.override(prefs.read(db), project).levels.stop == "off":
+        return None
+    return bool(row["prompts"] and not paused(db, scope))
+
+
+def history_projects(db, uid, cfg):
+    permitted = enabled_devices(uid, db)
+    policy = prefs.read(db)
+    pauses = {r[0] for r in db.execute("SELECT scope FROM an_prompt_pauses WHERE uid=?", (uid,))}
+    return [
+        dict(
+            device=r["device"],
+            source=r["name"] or r["origin"],
+            device_name=r["name"] or r["origin"],
+            project=r["project"],
+            prompts=bool(r["prompts"] and pause_key(history_scope(r)) not in pauses),
+            updated=r["stamp"],
+        )
+        for r in db.execute(
+            """SELECT p.*,d.name FROM an_history_projects p
+           LEFT JOIN an_devices d ON d.uid=p.uid AND d.id=p.device
+           WHERE p.uid=? AND p.stamp>? ORDER BY p.stamp DESC,p.project""",
+            (uid, now() - PROJECT_TTL),
+        )
+        if r["device"] in permitted
+        and cfg.allowed(r["project"])["sync"]
+        and cfg.override(policy, r["project"]).levels.stop != "off"
+    ]
+
+
+def cancel_blocked_history(db, uid):
+    cfg = mobile_settings(db, uid)
+    for job in db.execute(
+        """SELECT * FROM an_history_jobs
+             WHERE uid=? AND status IN ('queued','running')""",
+        (uid,),
+    ).fetchall():
+        permission = history_grant(db, cfg, history_scope(job))
+        if (
+            permission is None
+            or (job["prompts"] and not permission)
+            or not device_enabled(uid, job["phone"], db)
+        ):
+            db.execute(
+                """UPDATE an_history_jobs SET status='failed',error='授权已更改，请核对后重新同步。'
+                WHERE uid=? AND id=?""",
+                (uid, job["id"]),
+            )
+            db.execute("DELETE FROM an_history_parts WHERE uid=? AND job=?", (uid, job["id"]))
+
+
+def request_history(db, actor, data):
+    uid = actor.uid
+    t = now()
+    expire_history(db, uid, t)
+    scope = project_scope(uid, data.device, data.source, data.project)
+    cfg = mobile_settings(db, uid)
+    permission = history_grant(db, cfg, scope)
+    if permission is None:
+        raise HTTPException(
+            409, "请确认该项目已授权历史读取、开启全文和回合结束通知，并启动电脑端桥接。"
+        )
+    if data.prompts and (not permission or data.kind != "sync"):
+        raise HTTPException(409, "此项目当前不能同步输入，可仅同步回答。")
+    if data.kind == "sync":
+        known = conversation_catalog(
+            db,
+            uid,
+            t - cfg.retention * 86400,
+            (data.device, data.project, data.session, data.source),
+        )
+        if (
+            not known
+            and not db.execute(
+                f"""SELECT 1 FROM an_history_jobs j WHERE {PROJECT_KEY}
+                AND j.kind='discover' AND j.status='completed' AND j.stamp>?
+                AND EXISTS(SELECT 1 FROM an_history_entries e WHERE e.uid=j.uid
+                     AND e.job=j.id AND e.session=?)""",
+                (*scope, t - 3600, data.session),
+            ).fetchone()
+        ):
+            raise HTTPException(404, "未找到对话，请先在此项目查找电脑端对话。")
+    if db.execute(
+        f"""SELECT 1 FROM an_history_jobs WHERE {PROJECT_KEY}
+                  AND session IS ? AND status IN ('queued','running')""",
+        (*scope, data.session),
+    ).fetchone():
+        raise HTTPException(409, "已有相同范围的历史请求，请稍候。")
+    if (
+        db.execute(
+            """SELECT count(*) FROM an_history_jobs WHERE uid=?
+          AND status IN ('queued','running')""",
+            (uid,),
+        ).fetchone()[0]
+        >= 30
+    ):
+        raise HTTPException(429, "历史请求过多，请等待电脑处理。")
+    jid = str(uuid4())
+    db.execute(
+        """INSERT INTO an_history_jobs(uid,id,device,origin,project,session,phone,
+           kind,n,from_ts,to_ts,prompts,status,stamp) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?)""",
+        (
+            uid,
+            jid,
+            *scope[1:],
+            data.session,
+            actor.device,
+            data.kind,
+            data.limit,
+            data.from_ts,
+            data.to_ts,
+            data.prompts,
+            t,
+        ),
+    )
+    return {"id": jid, "status": "queued"}
+
+
+def history_status(db, uid, data):
+    t = now()
+    expire_history(db, uid, t)
+    job = db.execute(
+        """SELECT id,kind,status,count,error FROM an_history_jobs
+                 WHERE uid=? AND id=? AND stamp>?""",
+        (uid, str(data.id), t - 3600),
+    ).fetchone()
+    if not job:
+        raise HTTPException(404, "请求已过期，请重新查找。")
+    result = dict(job)
+    if job["kind"] == "discover" and job["status"] == "completed":
+        result["entries"] = [
+            dict(r, title="对话 " + r["session"][-6:])
+            for r in db.execute(
+                """SELECT id,session,updated FROM an_history_entries
+            WHERE uid=? AND job=? ORDER BY updated DESC,rowid""",
+                (uid, str(data.id)),
+            )
+        ]
+    return result
+
+
+def claim_history(db, actor, data):
+    uid = actor.uid
+    t = now()
+    source = project_scope(uid, actor.device, data.source, None)[:3]
+    # A claim is a complete snapshot. Empty grants only retract advertisements;
+    # there is no implicit request to enumerate local sessions on startup.
+    # A permission rotated between polls cannot implicitly approve work
+    # queued for the previous grant, even when the project label is unchanged.
+    previous = {
+        p["project"]: p["generation"]
+        for p in db.execute(
+            "SELECT project,generation FROM an_history_projects WHERE uid=? AND device=? AND origin=?",
+            source,
+        )
+    }
+    for p in data.projects:
+        if p.project in previous and previous[p.project] != p.generation:
+            db.execute(
+                f"""UPDATE an_history_jobs SET status='failed',error='本机授权已变化，请重新请求。'
+                       WHERE {PROJECT_KEY} AND status IN ('queued','running')""",
+                (*source, p.project),
+            )
+    db.execute("DELETE FROM an_history_projects WHERE uid=? AND device=? AND origin=?", source)
+    db.executemany(
+        "INSERT INTO an_history_projects VALUES(?,?,?,?,?,?,?)",
+        [(*source, p.project, p.prompts, t, p.generation) for p in data.projects],
+    )
+    expire_history(db, uid, t)
+    cancel_blocked_history(db, uid)
+    row = db.execute(
+        """SELECT id,kind,project,session,n AS 'limit',from_ts,to_ts,prompts
+               FROM an_history_jobs WHERE uid=? AND device=? AND origin=? AND status='queued'
+               ORDER BY rowid LIMIT 1""",
+        source,
+    ).fetchone()
+    if not row:
+        return {"job": None}
+    db.execute(
+        """UPDATE an_history_jobs SET status='running',stamp=?
+                 WHERE uid=? AND id=?""",
+        (t, uid, row["id"]),
+    )
+    payload = {k: v for k, v in dict(row).items() if v is not None}
+    payload["prompts"] = bool(row["prompts"])
+    return {"job": payload}
+
+
+def history_chat(db, key, name, t):
+    db.execute(
+        """INSERT OR IGNORE INTO an_history_chats
+          (uid,device,origin,project,session,id,name,stamp) VALUES(?,?,?,?,?,?,?,?)""",
+        (*key, str(uuid4()), name, t),
+    )
+    return db.execute(f"SELECT * FROM an_history_chats WHERE {CHAT_KEY}", key).fetchone()
+
+
+def stage_history(db, uid, jid, part):
+    key = (uid, jid, str(part.mid), part.index)
+    old = db.execute(
+        """SELECT body FROM an_history_parts WHERE uid=? AND job=? AND mid=?
+                     AND idx=?""",
+        key,
+    ).fetchone()
+    if old:
+        if old[0] != part.text:
+            raise HTTPException(409, "历史分段内容冲突。")
+        return
+    if db.execute("SELECT count(*) FROM an_history_parts WHERE uid=?", (uid,)).fetchone()[0] >= 256:
+        raise HTTPException(429, "待组装的历史分段过多。")
+    db.execute("INSERT INTO an_history_parts VALUES(?,?,?,?,?)", (*key, part.text))
+
+
+def history_text(db, uid, jid, turn):
+    if not turn.chunks:
+        return turn.full_text
+    key = (uid, jid, str(turn.id))
+    parts = db.execute(
+        """SELECT idx,body FROM an_history_parts WHERE uid=? AND job=? AND mid=?
+                      ORDER BY idx""",
+        key,
+    ).fetchall()
+    if [p[0] for p in parts] != list(range(turn.chunks)):
+        raise HTTPException(409, "历史分段不完整。")
+    text = "".join(p[1] for p in parts)
+    if len(text) > wire.MAX_TEXT:
+        raise HTTPException(413, "本轮历史超出长度上限。")
+    db.execute("DELETE FROM an_history_parts WHERE uid=? AND job=? AND mid=?", key)
+    return text
+
+
+def cache_turns(db, actor, job, turns, t):
+    key = (*history_scope(job), job["session"])
+    uid = actor.uid
+    chat = history_chat(db, key, actor.name or job["origin"], t)
+    cutoff = t - mobile_settings(db, uid).retention * 86400
+    if job["n"] and job["count"] + len(turns) > job["n"]:
+        raise HTTPException(409, "超出本次同步的轮次范围。")
+    for position, turn in enumerate(turns, job["count"]):
+        if (
+            (turn.desktop_prompt and not job["prompts"])
+            or (job["from_ts"] is not None and turn.created_at < job["from_ts"])
+            or (job["to_ts"] is not None and turn.created_at >= job["to_ts"])
+        ):
+            raise HTTPException(409, "超出本次同步的授权范围。")
+        mid = str(turn.id)
+        text = history_text(db, uid, job["id"], turn)
+        if not text.strip():
+            raise HTTPException(422, "历史回答不能为空。")
+        # Previously delivered Stop IDs stay canonical, including phone turns.
+        # v0.6 phone bridges used random IDs. Match only exact old results in
+        # this conversation with an actual phone parent and a close timestamp.
+        existing = lookup(db, mid)
+        if existing and existing["created_at"] > cutoff:
+            if (
+                project_scope(uid, existing["device"], existing["source"], existing["project"])
+                != key[:4]
+                or existing["session"] != key[4]
+            ):
+                raise HTTPException(409, "历史编号冲突。")
+            if existing["parent_id"] or existing["category"] != "stop":
+                continue
+            prompt = db.execute(
+                "SELECT desktop_prompt FROM an_notes WHERE uid=? AND mid=?", (uid, mid)
+            ).fetchone()[0]
+            if existing["has_full"] and not existing["truncated"]:
+                if not turn.desktop_prompt or prompt:
+                    continue
+                # Only cache the newly authorized input. Its own TTL still applies.
+                text = ""
+        if db.execute(
+            """SELECT 1 FROM an_notes n JOIN messages m ON m.id=n.mid
+                JOIN an_jobs j ON j.uid=n.uid AND j.mid=n.parent_id AND j.result_id=n.mid
+                WHERE n.uid=? AND n.device=? AND (?='' OR m.source=?) AND n.project=?
+                AND n.session=? AND n.parent_id IS NOT NULL AND n.full_text=?
+                AND m.created_at>? AND ? BETWEEN j.created_at-5 AND m.created_at+5
+                AND (? IS NULL OR substr(?,1,length(j.text))=j.text) LIMIT 1""",
+            (
+                uid,
+                key[1],
+                key[2],
+                key[2],
+                key[3],
+                key[4],
+                text,
+                cutoff,
+                turn.created_at,
+                turn.desktop_prompt,
+                turn.desktop_prompt,
+            ),
+        ).fetchone():
+            continue
+        changed = db.execute(
+            """INSERT INTO an_history_turns(uid,chat,mid,created_at,imported,position,full_text,
+                     truncated,desktop_prompt,prompt_truncated,prompt_stamp) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+              ON CONFLICT(uid,mid) DO UPDATE SET
+                imported=excluded.imported,created_at=excluded.created_at,position=excluded.position,
+                full_text=excluded.full_text,truncated=excluded.truncated,
+                desktop_prompt=coalesce(excluded.desktop_prompt,desktop_prompt),
+                prompt_stamp=coalesce(excluded.prompt_stamp,prompt_stamp),
+                prompt_truncated=CASE WHEN excluded.desktop_prompt IS NULL THEN prompt_truncated
+                                  ELSE excluded.prompt_truncated END
+                WHERE chat=excluded.chat""",
+            (
+                uid,
+                chat["id"],
+                mid,
+                turn.created_at,
+                t,
+                position,
+                text,
+                turn.truncated,
+                turn.desktop_prompt,
+                turn.prompt_truncated,
+                t if turn.desktop_prompt else None,
+            ),
+        )
+        if not changed.rowcount:
+            raise HTTPException(409, "历史编号冲突。")
+    db.execute(
+        """UPDATE an_history_chats SET revision=revision+1,last_sync=?,stamp=?
+                WHERE uid=? AND id=?""",
+        (t, t, uid, chat["id"]),
+    )
+
+
+def submit_history(db, actor, data):
+    t = now()
+    uid = actor.uid
+    jid = str(data.id)
+    job = db.execute(
+        """SELECT * FROM an_history_jobs WHERE uid=? AND device=? AND id=?
+              AND status='running' AND stamp>?""",
+        (uid, actor.device, jid, t - 300),
+    ).fetchone()
+    if not job:
+        raise HTTPException(404, "未找到本机有效的历史请求。")
+    if not device_enabled(uid, job["phone"], db):
+        raise HTTPException(409, "发起请求的设备已解绑。")
+    permission = history_grant(db, mobile_settings(db, uid), history_scope(job))
+    if permission is None or (job["prompts"] and not permission):
+        raise HTTPException(409, "项目授权或同步设置已更改。")
+    if isinstance(data, wire.HistoryFinish):
+        if (
+            data.status == "completed"
+            and db.execute(
+                "SELECT 1 FROM an_history_parts WHERE uid=? AND job=?", (uid, jid)
+            ).fetchone()
+        ):
+            raise HTTPException(409, "仍有未组装的历史分段。")
+        if data.status == "completed" and job["kind"] == "sync":
+            chat = history_chat(
+                db, (*history_scope(job), job["session"]), actor.name or job["origin"], t
+            )
+            db.execute(
+                "UPDATE an_history_chats SET last_sync=? WHERE uid=? AND id=?", (t, uid, chat["id"])
+            )
+        db.execute("DELETE FROM an_history_parts WHERE uid=? AND job=?", (uid, jid))
+        error = "读取未完成，请核对电脑端授权与会话记录。" if data.status == "failed" else None
+        db.execute(
+            "UPDATE an_history_jobs SET status=?,error=?,stamp=? WHERE uid=? AND id=?",
+            (data.status, error, t, uid, jid),
+        )
+        return {"ok": True}
+    count = 0
+    if job["kind"] == "discover":
+        if not isinstance(data, wire.HistoryBatch) or not data.entries:
+            raise HTTPException(409, "查找请求不接收对话正文。")
+        # Do not persist automatically generated titles or snippets, even when
+        # provided by an older client. Their contents can reveal a prompt.
+        for row in data.entries:
+            count += db.execute(
+                """INSERT OR IGNORE INTO an_history_entries
+                      (uid,job,id,session,updated) VALUES(?,?,?,?,?)""",
+                (uid, jid, str(row.id), row.session, row.updated),
+            ).rowcount
+    elif isinstance(data, wire.HistoryPart):
+        stage_history(db, uid, jid, data)
+    elif not data.turns:
+        raise HTTPException(409, "同步请求只接收指定会话的回答。")
+    else:
+        cache_turns(db, actor, job, data.turns, t)
+        count = len(data.turns)
+    db.execute(
+        """UPDATE an_history_jobs SET count=count+?,stamp=? WHERE uid=? AND id=?""",
+        (count, t, uid, jid),
+    )
+    return {"ok": True}
+
+
 def publish(db, actor, msg, tasks):
     uid = actor.uid
     mid = str(msg.id)
@@ -1041,6 +1989,8 @@ def publish(db, actor, msg, tasks):
         ] != fingerprint:
             raise HTTPException(409, "编号已被使用。")
         return view(previous)
+    if erased(db, uid, actor.device, mid):
+        return prefs.remember(mid, "off", t)
     retry = prefs.suppressed(mid, t)
     if retry:
         return retry
@@ -1067,8 +2017,9 @@ def publish(db, actor, msg, tasks):
     policy = cfg.override(prefs.read(db), msg.project)
     mode = policy.delivery(category, t)
     scope = project_scope(uid, actor.device, msg.source, msg.project)
+    revoked = False
     if category == "stop" and msg.session and msg.project:
-        clear_activity(db, scope, msg.session, mid, msg.job_id)
+        revoked = clear_activity(db, scope, msg.session, mid, msg.job_id)
     if mode == "off":
         if msg.job_id:
             finish(db, uid, str(msg.job_id), "completed", "本轮结果被通知设置过滤。")
@@ -1090,6 +2041,17 @@ def publish(db, actor, msg, tasks):
         >= 20
     ):
         raise HTTPException(429, "每分钟最多 20 条。")
+    # A real Stop arriving just after the matching import supersedes the
+    # read-only cache. Never let an old cache alias a different conversation.
+    cached = db.execute(
+        """SELECT c.* FROM an_history_chats c JOIN an_history_turns h
+             ON c.uid=h.uid AND c.id=h.chat WHERE h.uid=? AND h.mid=?""",
+        (uid, mid),
+    ).fetchone()
+    if cached:
+        if category != "stop" or history_scope(cached) != scope or cached["session"] != msg.session:
+            raise HTTPException(409, "编号已被其他对话使用。")
+        db.execute("DELETE FROM an_history_turns WHERE uid=? AND mid=?", (uid, mid))
     expires = t + msg.ttl_seconds if msg.kind == "ask" else None
     allowed = cfg.allowed(msg.project)
     text = whole(db, actor, msg)
@@ -1097,7 +2059,7 @@ def publish(db, actor, msg, tasks):
     if msg.prompt_allowed is not None:
         set_topic(db, scope, "", prompt_allowed=msg.prompt_allowed)
     prompt = None
-    if msg.desktop_prompt and allowed["sync"] and text and not paused(db, scope):
+    if msg.desktop_prompt and allowed["sync"] and text and not revoked and not paused(db, scope):
         prompt = msg.desktop_prompt
     if not allowed["sync"] and category == "stop" and msg.session:
         text = None
@@ -1162,7 +2124,10 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
             if query.source is not None:
                 scope = project_scope(actor.uid, actor.device, query.source, query.project)
                 result.update(
-                    supports_prompts=True, prompt_sync=result["sync"] and not paused(db, scope)
+                    supports_prompts=True,
+                    prompt_sync=result["sync"] and not paused(db, scope),
+                    supports_live_prompts=True,
+                    live_prompt_sync=live_enabled(db, cfg, scope),
                 )
             if query.job_id is not None:
                 result["job_valid"] = job_valid(db, actor, query, cfg)
@@ -1170,6 +2135,10 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
     with connect(True) as db:
         if action == "activity":
             return activity(db, actor, parse(wire.Activity, data))
+        if action == "history_claim":
+            return claim_history(db, actor, parse(wire.HistoryClaim, data))
+        if isinstance(action, str) and action in HISTORY_WRITES:
+            return submit_history(db, actor, parse(HISTORY_WRITES[action], data))
         if action == "chunk":
             return chunk(db, actor, parse(wire.Chunk, data))
         if action == "claim":

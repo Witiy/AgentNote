@@ -1,0 +1,370 @@
+"""Exercise the authenticated, on-demand history channel with real SQLite requests."""
+
+from unittest.mock import patch
+
+from test_accounts import AGENT, PHONE, AccountFixture
+from test_conversations import INBOX, SESSION, answer, respond, uid
+
+
+class HistoryServer(AccountFixture):
+    def setUp(self):
+        super().setUp()
+        self.phone = self.guest()
+        self.agent = self.pair(self.phone)
+        self.project = dict(project="Study", source="Lab")
+        self.assertIsNone(self.claim())
+        self.scope = dict(self.project, device=self.catalog()["history_projects"][0]["device"])
+        self.thread = dict(self.scope, session=SESSION)
+        self.clock = self.package.now()
+        self.turn = dict(id=uid(), created_at=self.clock - 90 * 86400, full_text="历史文本")
+
+    def claim(self, token=None, source="Lab", grants=None):
+        if grants is None:
+            grants = [dict(project="Study", prompts=True)]
+        return self.post(
+            AGENT, token or self.agent, dict(action="history_claim", source=source, projects=grants)
+        )["job"]
+
+    def get(self, user=None, code=200, **params):
+        result = self.c.get(INBOX, headers=user or self.phone, params=params)
+        self.assertEqual(result.status_code, code, result.text[:200])
+        return result.json()
+
+    def catalog(self, user=None):
+        return self.get(user, catalog=1)
+
+    def chat(self, before=None, **kw):
+        params = dict(self.thread, chat=1)
+        if before:
+            params["before"] = before
+        return self.get(**params, **kw)
+
+    def request(self, discover=False, status=200, **kw):
+        data = dict(
+            self.scope if discover else self.thread,
+            action="history_request",
+            kind="discover" if discover else "sync",
+        )
+        data.update(kw)
+        return self.post(PHONE, self.phone, data, status).get("id")
+
+    def new(self, discover=False, **kw):
+        jid = self.request(discover, **kw)
+        job = self.claim()
+        self.assertEqual(job["id"], jid)
+        self.assertEqual(job["prompts"], kw.get("prompts", False))
+        return jid
+
+    def batch(self, jid, token=None, status=200, **kw):
+        return self.post(
+            AGENT, token or self.agent, dict(action="history_batch", id=jid, **kw), status
+        )
+
+    def finish(self, jid, token=None, status=200):
+        return self.post(
+            AGENT,
+            token or self.agent,
+            dict(action="history_finish", id=jid, status="completed"),
+            status,
+        )
+
+    def state(self, jid, user=None, status=200):
+        return self.post(PHONE, user or self.phone, dict(action="history_status", id=jid), status)
+
+    def discover(self):
+        jid = self.new(True)
+        candidate = dict(id=uid(), session=SESSION, title="never reveal", updated=self.clock)
+        self.batch(jid, entries=[candidate, candidate])
+        self.finish(jid)
+        result = self.state(jid)
+        self.assertEqual(result["count"], 1)
+        self.assertNotIn(candidate["title"], str(result))
+        self.assertEqual(result["entries"][0]["session"], SESSION)
+        return jid
+
+    def erase(self, mode="all", status=200, **kw):
+        data = dict(self.thread, action="erase", mode=mode)
+        data.update(kw)
+        return self.post(PHONE, self.phone, data, status)
+
+    def storage(self):
+        return self.post(PHONE, self.phone, dict(action="storage"))
+
+    def test_authorized_discovery_sync_clear_and_explicit_restore(self):
+        self.request(status=404)
+        self.discover()
+        self.assertFalse(self.catalog()["catalog"])
+        jid = self.new(prompts=True)
+        self.batch(jid, turns=[dict(self.turn, desktop_prompt="旧问题")])
+        self.finish(jid)
+        self.assertEqual(self.state(jid)["status"], "completed")
+        self.assertFalse(self.inbox(self.phone))
+        (row,) = self.catalog()["catalog"]
+        self.assertTrue(row["stub"])
+        self.assertEqual(row["count"], 1)
+        self.assertEqual(row["history_count"], 1)
+        self.assertNotIn("旧问题", str(row))
+        self.assertNotIn("历史文本", str(row))
+        self.post(PHONE, self.phone, dict(action="organize", id=row["id"], title="Important"))
+        self.post(PHONE, self.phone, dict(action="organize", id=row["id"], pinned=True))
+        self.assertEqual(self.storage()["bytes"], len("旧问题历史文本".encode()))
+        (item,) = self.chat()["items"]
+        self.assertTrue(item["history"])
+        self.assertFalse(item["can_reply"])
+        self.assertTrue(item["read"])
+        self.assertEqual(item["desktop_prompt"], "旧问题")
+        self.get(code=404, id=self.turn["id"])
+        self.post(
+            respond(item["id"]), self.phone, dict(action="continue", id=uid(), text="test"), 404
+        )
+        self.erase("forget", 409)
+        self.assertEqual(self.erase()["count"], 1)
+        self.assertEqual(self.storage()["bytes"], 0)
+        self.assertFalse(self.chat()["items"])
+        (empty,) = self.catalog()["catalog"]
+        self.assertEqual(empty["title"], "Important")
+        self.assertTrue(empty["pinned"])
+        self.assertEqual(empty["id"], row["id"])
+        self.assertIsNone(self.claim())
+        self.assertFalse(self.chat()["items"])
+        jid = self.new()
+        self.batch(jid, turns=[self.turn])
+        self.finish(jid)
+        self.assertIsNone(self.chat()["items"][0]["desktop_prompt"])
+        self.assertEqual(self.erase("history")["count"], 1)
+        self.erase("forget")
+        self.assertFalse(self.catalog()["catalog"])
+        self.assertFalse(self.push.called)
+
+    def test_old_time_new_ttl_and_repeated_pagination(self):
+        msg = answer()
+        self.post(AGENT, self.agent, msg)
+        turns = [dict(self.turn, id=uid(), full_text=f"old-{i}") for i in range(44)]
+
+        def sync():
+            jid = self.new(limit=0)
+            self.batch(jid, turns=turns[:22])
+            self.batch(jid, turns=turns[22:])
+            self.finish(jid)
+
+        sync()
+        self.assertEqual(self.chat()["conversation"]["count"], 45)
+        self.assertTrue(self.chat()["items"][0]["can_reply"])
+        self.assertEqual(self.erase("selected", ids=[turns[0]["id"], turns[1]["id"]])["count"], 2)
+        sync()
+        page = self.chat()
+        seen = []
+        while True:
+            seen.extend(item["id"] for item in page["items"])
+            if not page["has_more"]:
+                break
+            page = self.chat(before=seen[-1])
+        self.assertEqual(seen, [msg["id"], *(turn["id"] for turn in turns)])
+        self.assertEqual(len(self.chat()["items"]), 20)
+        revision = self.chat()["history_revision"]
+        with patch.object(self.package, "now", return_value=self.clock + 86420):
+            self.assertEqual([r["id"] for r in self.chat()["items"]], [msg["id"]])
+            self.assertEqual(self.storage()["history_bytes"], 0)
+            self.assertNotEqual(self.chat()["history_revision"], revision)
+            self.chat(before=turns[0]["id"], code=404)
+
+    def test_live_overlap_and_deletion_cannot_reactivate_reply(self):
+        old = answer()
+        latest = answer()
+        for msg in (old, latest):
+            self.post(AGENT, self.agent, msg)
+        jid = self.new(prompts=True)
+        self.batch(jid, turns=[dict(self.turn, id=old["id"], desktop_prompt="older")])
+        self.finish(jid)
+        page = self.chat()
+        self.assertEqual(page["conversation"]["count"], 2)
+        self.assertEqual(page["items"][1]["desktop_prompt"], "older")
+        self.assertEqual(page["items"][1]["full_text"], old["full_text"])
+        self.erase("history")
+        self.assertIsNone(self.chat()["items"][1]["desktop_prompt"])
+        self.erase("selected", 404, ids=[latest["id"], uid()])
+        self.assertTrue(self.chat()["items"][0]["can_reply"])
+        self.erase("selected", ids=[latest["id"]])
+        self.assertFalse(self.chat()["items"][0]["can_reply"])
+        result = self.post(AGENT, self.agent, latest)
+        self.assertEqual(result["delivery"], "off")
+        self.assertEqual(len(self.chat()["items"]), 1)
+        self.erase()
+        self.assertEqual(self.catalog()["catalog"][0]["count"], 0)
+        self.assertFalse(self.inbox(self.phone))
+        self.post(AGENT, self.agent, answer())
+        self.assertTrue(self.chat()["items"][0]["can_reply"])
+
+    def test_roles_bounds_pauses_and_terminal_writes(self):
+        msg = answer()
+        self.post(AGENT, self.agent, msg)
+        self.request(status=422, limit=11)
+        self.request(status=422, from_ts=10, to_ts=9)
+        jid = self.new(from_ts=8, to_ts=16)
+        self.erase("all", 409)
+        self.request(status=409)
+        self.batch(jid, status=409, turns=[self.turn])
+        self.batch(jid, status=409, turns=[dict(self.turn, created_at=8, desktop_prompt="no")])
+        self.batch(jid, status=422, turns=[dict(self.turn, created_at=8, can_reply=True)])
+        self.batch(jid, status=409, turns=[dict(self.turn, created_at=16)])
+        self.batch(jid, turns=[dict(self.turn, created_at=8)])
+        self.finish(jid)
+        self.batch(jid, status=404, turns=[self.turn])
+        self.assertEqual(self.state(jid)["count"], 1)
+        self.assertEqual(self.storage()["history_bytes"], len("历史文本".encode()))
+        jid = self.new(prompts=True)
+        self.post(PHONE, self.phone, dict(action="organize", id=msg["id"], prompt_sync=False))
+        self.assertEqual(self.state(jid)["status"], "failed")
+        self.batch(jid, status=404, turns=[self.turn])
+        self.assertFalse(self.catalog()["history_projects"][0]["prompts"])
+        self.request(status=409, prompts=True)
+        only = self.new()
+        self.finish(only)
+        queued = self.request()
+        self.assertIsNone(self.claim(grants=[]))
+        self.assertEqual(self.state(queued)["status"], "failed")
+        self.assertFalse(self.catalog()["history_projects"])
+
+    def test_job_and_device_isolation(self):
+        other = self.pair(self.phone)
+        jid = self.request(True)
+        self.assertIsNone(self.claim(other))
+        self.assertEqual(self.claim()["id"], jid)
+        self.batch(jid, other, 404, entries=[dict(id=uid(), session=SESSION, updated=1)])
+        self.batch(jid, self.original, 404, entries=[dict(id=uid(), session=SESSION, updated=1)])
+        self.state(jid, self.owner, 404)
+        self.batch(jid, status=409, turns=[self.turn])
+        self.finish(jid)
+        self.post(AGENT, self.agent, answer())
+        self.post(AGENT, other, answer())
+        self.assertEqual(len(self.catalog()["catalog"]), 2)
+        self.erase()
+        self.assertEqual(len(self.inbox(self.phone)), 1)
+        self.assertNotEqual(self.inbox(self.phone)[0]["device"], self.scope["device"])
+        self.assertFalse(self.catalog(self.owner)["history_projects"])
+        jid = self.new()
+        self.post(PHONE, self.phone, dict(action="revoke", id=self.scope["device"]))
+        self.assertEqual(self.state(jid)["status"], "failed")
+        self.finish(jid, self.agent, 401)
+
+    def test_long_parts_and_deadline(self):
+        self.discover()
+        jid = self.new()
+        part = dict(
+            action="history_part", id=jid, mid=self.turn["id"], index=0, text="long-" * 1000
+        )
+        self.post(AGENT, self.agent, part)
+        self.post(AGENT, self.agent, dict(part, text="different"), 409)
+        payload = dict(id=self.turn["id"], created_at=1000, chunks=2)
+        self.batch(jid, status=409, turns=[payload])
+        self.post(AGENT, self.agent, dict(part, index=1, text="end"))
+        self.batch(jid, turns=[payload])
+        self.finish(jid)
+        self.assertEqual(self.chat()["items"][0]["full_text"], part["text"] + "end")
+        queued = self.request()
+        with patch.object(self.package, "now", return_value=self.clock + 930):
+            self.assertEqual(self.state(queued)["status"], "expired")
+            self.assertIsNone(self.claim())
+        running = self.new()
+        with patch.object(self.package, "now", return_value=self.clock + 330):
+            self.assertEqual(self.state(running)["status"], "expired")
+            self.finish(running, status=404)
+
+    def test_separate_prompt_expiry_on_answers_only_refresh(self):
+        self.discover()
+        jid = self.new(prompts=True)
+        self.batch(jid, turns=[dict(self.turn, desktop_prompt="do not extend")])
+        self.finish(jid)
+        with patch.object(self.package, "now", return_value=self.clock + 3600):
+            jid = self.new()
+            self.batch(jid, turns=[self.turn])
+            self.finish(jid)
+            previous = self.chat()
+            self.assertEqual(previous["items"][0]["desktop_prompt"], "do not extend")
+        with patch.object(self.package, "now", return_value=self.clock + 86410):
+            current = self.chat()
+            self.assertNotEqual(previous["history_revision"], current["history_revision"])
+            self.assertEqual(current["items"][0]["full_text"], "历史文本")
+            self.assertIsNone(current["items"][0]["desktop_prompt"])
+            self.assertEqual(self.storage()["bytes"], len("历史文本".encode()))
+
+    def test_grant_rotation_and_stale_confirmation(self):
+        self.post(AGENT, self.agent, answer())
+        self.assertIsNone(
+            self.claim(grants=[dict(project="Study", prompts=True, generation="a" * 32)])
+        )
+        jid = self.request(prompts=True)
+        self.assertIsNone(
+            self.claim(grants=[dict(project="Study", prompts=True, generation="b" * 32)])
+        )
+        self.assertEqual(self.state(jid)["status"], "failed")
+        revision = self.storage()["rows"][0]["erase_revision"]
+        self.post(AGENT, self.agent, answer())
+        self.erase(status=409, revision=revision)
+        prior = self.storage()["rows"][0]
+        self.assertEqual(prior["count"], 2)
+        self.post(PHONE, self.phone, dict(action="mark", id=prior["id"], read=True))
+        self.erase(revision=prior["erase_revision"])
+        self.assertFalse(self.chat()["items"])
+
+    def test_pending_reply_and_result_removal(self):
+        msg = answer()
+        self.post(AGENT, self.agent, msg)
+        job = dict(action="continue", id=uid(), text="an old question")
+        self.post(respond(msg["id"]), self.phone, job)
+        self.erase(status=409)
+        self.post(AGENT, self.agent, dict(action="claim", sessions=[SESSION]))
+        self.erase(status=409)
+        result = answer(job_id=job["id"])
+        self.post(AGENT, self.agent, result)
+        self.assertEqual(self.chat()["items"][1]["followup"]["text"], job["text"])
+        self.erase("selected", ids=[result["id"]])
+        (previous,) = self.chat()["items"]
+        self.assertIsNone(previous["followup"])
+        self.assertFalse(previous["can_reply"])
+        self.post(respond(msg["id"]), self.phone, dict(job, id=uid()), 409)
+
+    def test_original_sender_source_isolation(self):
+        self.claim(self.original, "Home")
+        self.claim(self.original, "Lab")
+        self.phone = self.owner
+        self.scope = dict(device="owner", source="Home", project="Study")
+        self.thread = dict(self.scope, session=SESSION)
+        for name in ("Home", "Lab"):
+            self.post(AGENT, self.original, answer(source=name))
+        jid = self.request()
+        self.assertIsNone(self.claim(self.original, "Lab"))
+        self.assertEqual(self.claim(self.original, "Home")["id"], jid)
+        self.batch(jid, self.original, turns=[self.turn])
+        self.finish(jid, self.original)
+        self.assertEqual(len(self.chat()["items"]), 2)
+        self.erase("all")
+        self.assertFalse(self.chat()["items"])
+        other = self.get(chat=1, **dict(self.thread, source="Lab"))
+        self.assertEqual(len(other["items"]), 1)
+        self.assertEqual(other["items"][0]["source"], "Lab")
+
+    def test_different_device_cannot_replace_a_cached_turn(self):
+        self.discover()
+        jid = self.new()
+        self.batch(jid, turns=[self.turn])
+        self.finish(jid)
+        msg = answer(id=self.turn["id"])
+        self.post(AGENT, self.pair(self.phone), msg, 409)
+        self.post(AGENT, self.agent, dict(msg, session="z" * 32), 409)
+        self.assertEqual(self.chat()["items"][0]["full_text"], "历史文本")
+        self.post(AGENT, self.agent, msg)
+        (current,) = self.chat()["items"]
+        self.assertTrue(current["can_reply"])
+        self.assertEqual(current["full_text"], msg["full_text"])
+
+    def test_normal_expiry_cannot_mask_fresh_import_while_cleanup_pending(self):
+        msg = answer(id=self.turn["id"])
+        self.post(AGENT, self.agent, msg)
+        self.discover()
+        with patch.object(self.package, "now", return_value=self.clock + 8 * 86400):
+            self.discover()
+            jid = self.new()
+            self.batch(jid, turns=[self.turn])
+            self.finish(jid)
+            self.assertEqual(self.chat()["items"][0]["full_text"], "历史文本")

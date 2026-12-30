@@ -186,3 +186,43 @@ async def lifespan(_):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+
+
+# History is a cache, never a source of executable jobs, inbox notifications
+# or reply bindings. Keep separate tables so a rollback cannot surface it in
+# the legacy owner-only tables, even for a completely empty conversation.
+HISTORY = """
+CREATE TABLE IF NOT EXISTS an_history_projects(
+ uid TEXT NOT NULL, device TEXT NOT NULL, origin TEXT NOT NULL, project TEXT NOT NULL,
+ prompts INTEGER NOT NULL, stamp INTEGER NOT NULL, generation TEXT, PRIMARY KEY(uid,device,origin,project));
+CREATE TABLE IF NOT EXISTS an_history_jobs(
+ uid TEXT NOT NULL, id TEXT NOT NULL, device TEXT NOT NULL, origin TEXT NOT NULL,
+ project TEXT NOT NULL, session TEXT, phone TEXT NOT NULL, kind TEXT NOT NULL,
+ n INTEGER NOT NULL, from_ts INTEGER, to_ts INTEGER, prompts INTEGER NOT NULL,
+ status TEXT NOT NULL, stamp INTEGER NOT NULL, count INTEGER DEFAULT 0, error TEXT,
+ PRIMARY KEY(uid,id));
+CREATE INDEX IF NOT EXISTS an_history_queue ON an_history_jobs(uid,device,origin,status,stamp);
+CREATE TABLE IF NOT EXISTS an_history_entries(
+ uid TEXT NOT NULL, job TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL,
+ updated INTEGER NOT NULL, PRIMARY KEY(uid,job,session));
+CREATE TABLE IF NOT EXISTS an_history_parts(
+ uid TEXT NOT NULL, job TEXT NOT NULL, mid TEXT NOT NULL, idx INTEGER NOT NULL,
+ body TEXT NOT NULL, PRIMARY KEY(uid,job,mid,idx));
+CREATE TABLE IF NOT EXISTS an_history_chats(
+ uid TEXT NOT NULL, device TEXT NOT NULL, origin TEXT NOT NULL, project TEXT NOT NULL,
+ session TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, stamp INTEGER NOT NULL,
+ last_sync INTEGER, revision INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(uid,device,origin,project,session), UNIQUE(uid,id));
+CREATE TABLE IF NOT EXISTS an_history_turns(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, chat TEXT NOT NULL,
+ mid TEXT NOT NULL, created_at INTEGER NOT NULL, imported INTEGER NOT NULL,
+ position INTEGER NOT NULL,
+ full_text TEXT NOT NULL, truncated INTEGER NOT NULL, desktop_prompt TEXT,
+ prompt_truncated INTEGER NOT NULL, prompt_stamp INTEGER, UNIQUE(uid,mid));
+CREATE INDEX IF NOT EXISTS an_history_chat_time
+ ON an_history_turns(uid,chat,created_at DESC,seq);
+CREATE INDEX IF NOT EXISTS an_history_expiry ON an_history_turns(uid,imported);
+CREATE INDEX IF NOT EXISTS an_history_prompt_expiry ON an_history_turns(uid,prompt_stamp);
+CREATE TABLE IF NOT EXISTS an_history_erased(
+ uid TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(uid,fingerprint));
+"""

@@ -102,7 +102,7 @@ import secrets, sys
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 import manage, agentnote_hook
-for version in ("0.3", "0.3.01", "0.3.1a", "0.3.2-dev", "0.7.0", "0.6.01", "0.5.01", "0.4.01", 3, None, "0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1"):
+for version in ("0.3", "0.3.01", "0.3.1a", "0.3.2-dev", "0.8.0", "0.7.01", "0.6.01", "0.5.01", "0.4.01", 3, None, "0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1"):
     previous = manage.configuration()
     token = "an_agent_" + secrets.token_urlsafe(32)
     responses = [(200, {"version": version}), (404, {})]
@@ -112,10 +112,10 @@ for version in ("0.3", "0.3.01", "0.3.1a", "0.3.2-dev", "0.7.0", "0.6.01", "0.5.
         try:
             manage.configure()
         except manage.AgentNoteError:
-            assert version not in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1")
+            assert version not in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1")
             assert manage.configuration() == previous
         else:
-            assert version in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1")
+            assert version in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1")
             assert agentnote_hook.configuration()[1] == token
 """
         subprocess.run(

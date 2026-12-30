@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.6.0"}`。v0.6 兼容 v0.2 至 v0.5 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.7.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -91,16 +91,33 @@
 
 ### v0.6 对话管理与任务状态
 
-- 手机向 `POST /api/preferences` 提交 `{"action":"organize","id":"目录项的消息 UUID","title":"新名称"}`。服务器根据实际消息确定账户内的设备、项目和对话。消息已清理或不属于当前账户时返回 404。
+- 手机向 `POST /api/preferences` 提交 `{"action":"organize","id":"目录项的消息 UUID","title":"新名称"}`。服务器根据实际消息或有效的首轮临时目录项确定账户内的设备、项目和对话。消息已清理或不属于当前账户时返回 404。
 - 每次只改一项。可选字段为 `title`（去掉首尾空白后最多 48 个可打印字符，空字符串恢复默认）、`pinned`（对话置顶）、`project_pinned`（项目置顶）、`prompt_sync`（允许接收本机已授权的电脑输入）。后三项为布尔值。项目设置仅适用于同一台电脑的这个项目。目录项和 `conversation` 都包含这些布尔值、`custom_title`（默认空字符串）以及本机最近上报的 `prompt_allowed`（默认 false）。客户端可按置顶标记分组展示。
 - `task` 是最近任务的显示状态。手机追问依次为 `queued`、`received`、`running`，终态为 `completed`、`failed` 或 `expired`。电脑端开始和中断分别显示 `running` 和 `failed`，收到最终回答显示 `completed`。等待权限审批显示 `approval`。运行或审批超过 10 分钟没有新状态则显示 `unknown`，请在电脑端核对。显示状态不改变原有追问的有效期，也不会自动重试或批准操作。
-- 电脑端可向 `POST /api/messages` 提交 `action=activity`，包含该轮最终回答的 UUID v4 `id`、`project`、`session`、`source`、`prompt_allowed`、`state`（`running` 或 `interrupted`），可携带 Unix 秒数 `started_at`，不接受提示词。仅更新已有对话的活动记录，不生成消息或新的回复目标。首次同步消息前不会出现临时目录项。电脑端运行或等待审批期间不能新建竞争的追问，已在运行的手机任务仍按原有规则处理补充说明。
+- 电脑端可向 `POST /api/messages` 提交 `action=activity`，包含该轮最终回答的 UUID v4 `id`、`project`、`session`、`source`、`prompt_allowed`、`state`（`running` 或 `interrupted`），可携带 Unix 秒数 `started_at`。活动不生成消息或新的回复目标。v0.6.1 支持在获准的运行事件里附带本轮输入，首轮可在目录显示 `temporary=true`、`count=0` 的「新对话」，使用本轮 `id`。没有输入时仍只显示已有对话。电脑端运行或等待审批期间不能新建竞争的追问，已在运行的手机任务仍按原有规则处理补充说明。
 
 ### v0.6 电脑端输入同步
 
 - 发送端查询 `action=policy` 时增加 `source`，服务端会额外返回 `supports_prompts=true` 与 `prompt_sync`。后者要求全文同步开启且手机没有暂停该项目。手机的项目开关默认允许接收，但电脑本机默认关闭发送，手机无法代替本机授权。未收到服务器明确支持时不发送电脑输入。
+- 自 v0.6.1 起，仅当策略同时返回 `supports_live_prompts=true` 和 `live_prompt_sync=true`，且本机已授权时，才在 `running` 活动上附带 `prompt_allowed=true`、`desktop_prompt` 和 `prompt_truncated`。要求未关闭回合结束通知。中断事件不携带文本。
+- `chat=1` 的最新页额外返回顶层 `pending_input`，有临时输入时包含 `id`、`text`、`truncated`、`created_at`，否则为 null。临时输入不参与分页和已读计数。中断、暂停或超过 10 分钟不再显示。最终回答沿用同一 `id`，写入时移除临时输入并独立核对该次请求中的输入。
 - 电脑本机发起的 `stop` 消息可报告 `prompt_allowed`。仅在本机授权、服务器允许且同时同步回答正文时附带 `desktop_prompt`（1 至 4,000 字符），可用布尔值 `prompt_truncated` 标记截断。手机发起的 `job_id` 回合不接收这些字段。服务端写入前再次检查同步开关，暂停期间丢弃在途输入。
-- 电脑输入仅随聊天详情 `items` 返回，不进入推送、摘要、目录、普通收件箱或单条详情。未同步时 `desktop_prompt` 为 null。暂停不删除历史，恢复也不补传过去的输入。输入随对应回答过期，重命名和置顶随对应历史清空。为避免自动恢复上传，服务端保留暂停设置，仅使用账户、设备、来源和项目组合的哈希值标识该范围。
+- 电脑输入只在聊天详情的 `pending_input` 或已完成轮次的 `items` 中返回，不进入推送、摘要、目录、普通收件箱或单条详情。未同步时 `desktop_prompt` 为 null。暂停不删除历史，恢复也不补传过去的输入。输入随对应回答过期，重命名和置顶随对应历史清空。为避免自动恢复上传，服务端保留暂停设置，仅使用账户、设备、来源和项目组合的哈希值标识该范围。
+
+### v0.7 按需历史与云端清理
+
+沿用已部署的 HTTPS 路径和角色校验。所有历史请求都按账户、发送设备、项目、会话隔离，旧版 `owner` 设备同时匹配 `source`。手机端使用 `POST /api/preferences`，发送端使用 `POST /api/messages`。以下为 `action` 取值。
+
+| 手机操作 | 字段及结果 |
+| --- | --- |
+| `history_request` | 传 `device`、`source`、`project` 和 `kind`。`discover` 只请求目录。`sync` 需再传已知 `session`。`limit` 取 10、30、100 或 0（全部），时间可用 Unix 秒 `from_ts` 到 `to_ts`，含起点不含终点。`prompts` 默认 false。返回 `id` 和 `status` |
+| `history_status` | 传任务 `id`，返回 `queued`、`running`、`completed`、`failed` 或 `expired`，另有进度 `count` 和错误信息。查找完成时返回 `entries`。排队限 15 分钟，处理时连续 5 分钟无进展会过期 |
+| `storage` | 返回 `bytes`、`history_bytes` 和 `rows`。按会话估算文本字节数，含已归档记录。`count` 为合并后的轮数，`history_count` 包括缓存补全的记录。`last_sync` 记录同步历史的时间 |
+| `erase` | 传范围四字段、`mode` 和刚读取的 `erase_revision` 作为 `revision`。`selected` 另需 1 到 500 个不重复的 `ids`。`history` 只删缓存，`all` 清空会话，`forget` 移除空入口。数据变化或正在处理任务时返回冲突，请重新读取 |
+
+发送端通过 `history_claim` 上报 `source` 和授权项目快照 `projects`，包含 `project`、`prompts` 与授权变更标记 `generation`。返回的 `job` 为 null 或手机请求。`history_batch` 按任务 `id` 交付目录 `entries` 或问答 `turns`。超长回答先通过 `history_part` 提交 `mid`、`index` 和 `text`，再传分段数 `chunks`。`history_finish` 标记完成或失败。每个请求限制 32 KiB，已接收批次不会因后续传输中断自动撤销。
+
+`GET /api/inbox?catalog=1` 返回 `history_projects`，即使项目还没有消息。聊天分页按原时间合并，`history=true` 标识独立历史卡片，`stub=true` 标识没有普通消息的入口。导入不进入普通收件箱、推送或追问队列。`history_revision` 变化时应重新加载分页。历史缓存的 24 小时保留期从导入时计算，不能用日常消息的 `cutoff` 丢弃已导入的旧对话。
 
 ### 会话往返
 

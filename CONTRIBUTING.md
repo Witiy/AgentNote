@@ -46,6 +46,8 @@ python3 -m venv .venv
 
 ## 提交前
 
+为兼容已有更新器的固定文件清单，`web/app.js` 末尾内嵌 KaTeX 0.19.5 的 MIT 许可和 npm 包中的原版 `dist/katex.min.js`（SHA-256 `0a286f25c75d7a63975a52e146b022e0df4913952f45b29286bf3755986c2ccd`）。编辑前端时保持该段原样。更新依赖时核对来源、许可证和摘要，保留本地 MathML 渲染与现有 CSP，无需 CDN。
+
 检查 `git diff --check` 和 `git diff --cached`。不要提交令牌、服务器真实地址、订阅端点、私钥或消息数据。示例请使用保留地址和虚构内容。涉及数据边界的改动请更新 [SECURITY.md](SECURITY.md)。涉及用户操作的改动同步更新 [README](README.md) 和对应指南。持续集成配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)。
 
 ## 发布一个兼容更新

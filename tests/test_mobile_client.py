@@ -70,7 +70,7 @@ def handle_connection(conn):
         for t, kind, text in [
             (target, "commentary", "never share"),
             (turn, "final_answer", "stale answer"),
-            (target, "final_answer", "mobile result"),
+            (target, "final_answer", os.environ.get("TEST_ANSWER", "mobile result")),
         ]:
             send(
                 method="item/completed",
@@ -338,8 +338,89 @@ class MobileTests(unittest.TestCase):
                     db.execute("SELECT 1 FROM prompt_turns WHERE prompt IS NOT NULL").fetchone()
                 )
 
+    def test_live_prompt_requires_explicit_capabilities_and_matching_grant(self):
+        self.enable()
+        self.policy.update(
+            supports_prompts=True,
+            prompt_sync=True,
+            supports_live_prompts=True,
+            live_prompt_sync=True,
+        )
+        with patch.object(hook, "api", self.api):
+            self.submit_input("no local consent")
+            self.assertFalse(self.messages[-1]["prompt_allowed"])
+            self.assertNotIn("no local consent", str(self.messages))
+            self.assertIn("提交后", self.prompts_on())
+            for key in (
+                "sync",
+                "supports_prompts",
+                "prompt_sync",
+                "supports_live_prompts",
+                "live_prompt_sync",
+            ):
+                for value in (None, False, 1, "true"):
+                    with self.subTest(key=key, value=value), patch.dict(self.policy, {key: value}):
+                        self.messages.clear()
+                        self.submit_input("private", turn_id=str(uuid4()))
+                        self.assertNotIn("private", str(self.messages))
+                        self.assertNotIn("prompt_truncated", self.messages[-1])
+            text = "🔍" * 4100
+            self.submit_input(text, turn_id=self.next)
+            active = self.messages[-1]
+            self.assertEqual(active["desktop_prompt"], text[:4000])
+            self.assertTrue(active["prompt_truncated"])
+            self.assertEqual(active["state"], "running")
+            self.assertNotIn(self.thread, str(active))
+            self.assertNotIn(self.next, str(active))
+            self.assertNotIn(str(self.cwd), str(active))
+            self.assertNotIn("do not forward", str(active))
+            self.submit_input("duplicate", turn_id=self.next)
+            self.assertNotIn("duplicate", str(self.messages))
+            hook.deliver(dict(self.hook, turn_id=self.next), "Stop")
+            self.assertEqual(self.messages[-1]["id"], active["id"])
+            self.assertEqual(self.messages[-1]["desktop_prompt"], text[:4000])
+            self.submit_input("too late", turn_id=self.next)
+            self.assertNotIn("too late", str(self.messages))
+
+    def test_live_prompt_guard_during_policy_and_fallback_after_network_failure(self):
+        self.enable()
+        self.prompts_on()
+        self.policy.update(
+            supports_prompts=True,
+            prompt_sync=True,
+            supports_live_prompts=True,
+            live_prompt_sync=True,
+        )
+
+        def disconnect(url, path, token, payload):
+            if payload.get("action") == "activity":
+                raise OSError("connection closed")
+            return self.api(url, path, token, payload)
+
+        with patch.object(hook, "api", disconnect):
+            with self.assertRaises(OSError):
+                self.submit_input("retained only for Stop")
+            hook.deliver(self.hook, "Stop")
+            self.assertEqual(self.messages[-1]["desktop_prompt"], "retained only for Stop")
+
+        def revoke(url, path, token, payload):
+            result = self.api(url, path, token, payload)
+            self.mobile("prompts", "off")
+            self.prompts_on()
+            return result
+
+        with patch.object(hook, "api", revoke):
+            self.submit_input("revoked while waiting", turn_id=self.next)
+            self.assertEqual(self.messages[-1]["action"], "policy")
+            self.assertNotIn("revoked while waiting", str(self.messages))
+
     def test_prompt_revocation_phone_jobs_and_secrets(self):
-        self.policy.update(supports_prompts=True, prompt_sync=True)
+        self.policy.update(
+            supports_prompts=True,
+            prompt_sync=True,
+            supports_live_prompts=True,
+            live_prompt_sync=True,
+        )
         self.enable()
         self.prompts_on()
         with patch.object(hook, "api", self.api):
@@ -364,8 +445,14 @@ class MobileTests(unittest.TestCase):
                     text = {"secret": self.token, "key": "anp_" + secrets.token_urlsafe(18)}.get(
                         reason, "test question"
                     )
+                    self.messages.clear()
                     self.policy["prompt_sync"] = reason != "submit-paused"
                     self.submit_input(text, turn_id=turn)
+                    if reason in ("submit-paused", "secret", "key"):
+                        self.assertNotIn(text, str(self.messages))
+                    else:
+                        self.assertEqual(self.messages[-1]["desktop_prompt"], text)
+                    self.messages.clear()
                     self.policy["prompt_sync"] = reason != "stop-paused"
                     if reason == "expired":
                         with common.mobile_db() as db:
@@ -426,7 +513,12 @@ class MobileTests(unittest.TestCase):
             self.assertNotIn("desktop_prompt", self.messages[-1])
 
     def test_reconfigure_drops_old_prompt_grants_and_cache(self):
-        self.policy.update(supports_prompts=True, prompt_sync=True)
+        self.policy.update(
+            supports_prompts=True,
+            prompt_sync=True,
+            supports_live_prompts=True,
+            live_prompt_sync=True,
+        )
         self.enable()
         self.prompts_on()
         with patch.object(hook, "api", self.api):
@@ -550,6 +642,8 @@ class MobileTests(unittest.TestCase):
     def test_revocation_during_attach_blocks_submit(self):
         with (
             patch.object(hook, "api", self.api),
+            # Both RPCs are mocked here. An idle socket can outlive the test's environment.
+            patch.object(manage, "daemon", side_effect=contextlib.nullcontext),
             patch.object(manage.LocalCodex, "submit") as submit,
         ):
             for inherit in (False, True):
@@ -744,35 +838,135 @@ class MobileTests(unittest.TestCase):
         self.assertEqual((result.stdout, result.stderr), (b"{}\n", b""))
 
     def test_prompts_real_hook_and_phone_pause(self):
+        # A real HTTP service and isolated hook processes; no calls to Codex.
         phone = self.server()
         self.enable()
         self.prompts_on()
-        self.trigger(hook_event_name="UserPromptSubmit", prompt="桌面的第一条输入")
-        self.trigger()
 
         def conversation():
-            (item,) = phone.get("/api/inbox?catalog=1").raise_for_status().json()["catalog"]
+            result = phone.get("/api/inbox?catalog=1").raise_for_status().json()
+            (item,) = result["catalog"]
+            self.assertNotIn("AN-00", str(result))
             return item
 
+        self.trigger(hook_event_name="UserPromptSubmit", prompt="AN-001 新会话第一条输入")
         item = conversation()
+        self.assertTrue(item["temporary"])
         self.assertTrue(item["prompt_allowed"])
-        self.assertNotIn("桌面的第一条输入", str(item))
-        q = dict(chat=1, session=item["session"], device=item["device"], project=item["project"])
+        self.assertEqual(item["task"], "running")
+        self.assertFalse(common.bindings(self.cfg))
+        q = dict(
+            chat=1,
+            session=item["session"],
+            device=item["device"],
+            project=item["project"],
+            source=item["source"],
+        )
 
         def chat():
-            return phone.get("/api/inbox", params=q).raise_for_status().json()["items"]
+            return phone.get("/api/inbox", params=q).raise_for_status().json()
 
-        self.assertEqual(chat()[0]["desktop_prompt"], "桌面的第一条输入")
-        phone.post(
-            "/api/preferences", json=dict(action="organize", id=item["id"], prompt_sync=False)
-        ).raise_for_status()
-        self.trigger(hook_event_name="UserPromptSubmit", turn_id=self.next, prompt="暂停后不应上传")
+        pending = chat()
+        self.assertEqual(pending["items"], [])
+        self.assertEqual(pending["pending_input"]["text"], "AN-001 新会话第一条输入")
+        self.assertEqual(pending["pending_input"]["id"], item["id"])
+        self.trigger()
+        result = chat()
+        self.assertIsNone(result["pending_input"])
+        self.assertEqual(result["items"][0]["id"], item["id"])
+        self.assertEqual(str(result).count("AN-001"), 1)
+        self.assertFalse(conversation().get("temporary"))
+
+        self.trigger(
+            hook_event_name="UserPromptSubmit", turn_id=self.next, prompt="AN-002 正在进行的第二轮"
+        )
         self.assertEqual(conversation()["task"], "running")
-        self.assertEqual(len(chat()), 1)
+        pending = chat()
+        self.assertEqual(len(pending["items"]), 1)
+        self.assertEqual(pending["pending_input"]["text"], "AN-002 正在进行的第二轮")
         self.trigger(turn_id=self.next)
+        result = chat()
+        self.assertIsNone(result["pending_input"])
+        self.assertEqual(len(result["items"]), 2)
+        self.assertEqual(str(result).count("AN-002"), 1)
         self.assertEqual(conversation()["task"], "completed")
-        self.assertNotIn("暂停后不应上传", str(chat()))
-        self.assertEqual(len(chat()), 2)
+
+        interrupted = str(uuid4())
+        self.trigger(
+            hook_event_name="UserPromptSubmit", turn_id=interrupted, prompt="AN-003 中途停止"
+        )
+        self.assertEqual(chat()["pending_input"]["text"], "AN-003 中途停止")
+        self.trigger(hook_event_name="Interrupt", turn_id=interrupted)
+        self.assertEqual(conversation()["task"], "failed")
+        self.assertIsNone(chat()["pending_input"])
+        self.assertNotIn("AN-003", str(chat()))
+
+        def sync(enabled):
+            phone.post(
+                "/api/preferences", json=dict(action="organize", id=item["id"], prompt_sync=enabled)
+            ).raise_for_status()
+
+        sync(False)
+        paused = str(uuid4())
+        self.trigger(hook_event_name="UserPromptSubmit", turn_id=paused, prompt="PRIVATE-TEST-005")
+        self.assertEqual(conversation()["task"], "running")
+        self.assertIsNone(chat()["pending_input"])
+        self.trigger(turn_id=paused, last_assistant_message="第五轮测试完成")
+        self.assertEqual(conversation()["task"], "completed")
+        self.assertEqual(chat()["items"][0]["full_text"], "第五轮测试完成")
+        self.assertNotIn("PRIVATE-TEST-005", str(chat()))
+        sync(True)
+        resumed = str(uuid4())
+        self.trigger(hook_event_name="UserPromptSubmit", turn_id=resumed, prompt="AN-006 恢复同步")
+        self.assertEqual(chat()["pending_input"]["text"], "AN-006 恢复同步")
+        self.trigger(turn_id=resumed)
+        result = chat()
+        self.assertIsNone(result["pending_input"])
+        self.assertEqual(len(result["items"]), 4)
+        self.assertEqual(str(result).count("AN-006"), 1)
+        self.assertNotIn("PRIVATE-TEST-005", str(result))
+
+    def test_live_desktop_to_phone_same_conversation(self):
+        phone = self.server()
+        self.enable()
+        self.prompts_on()
+        self.trigger(hook_event_name="UserPromptSubmit", prompt="AN-004 Project Alpha 样本 A、B、C")
+        self.trigger(last_assistant_message="Sample_A 100 万，Sample_B 200 万，Sample_C 300 万")
+        entry = phone.get("/api/inbox").raise_for_status().json()["items"][0]
+        question = "项目叫什么？增加 Sample_D 400 万后各占多少？"
+        answer = "Project Alpha。A 10%，B 20%，C 30%，D 40%。"
+        phone.post(
+            "/api/questions/" + entry["id"] + "/reply", json=dict(self.event, text=question)
+        ).raise_for_status()
+        with patch.dict(os.environ, TEST_ANSWER=answer):
+            manage.bridge(once=True)
+        # A second hook from the daemon's own mobile turn must not duplicate this input.
+        self.trigger(hook_event_name="UserPromptSubmit", turn_id=self.next, prompt=question)
+        self.trigger(turn_id=self.next, last_assistant_message=answer)
+        result = (
+            phone.get(
+                "/api/inbox",
+                params=dict(
+                    chat=1,
+                    session=entry["session"],
+                    device=entry["device"],
+                    source=entry["source"],
+                    project=entry["project"],
+                ),
+            )
+            .raise_for_status()
+            .json()
+        )
+        latest, first = result["items"]
+        self.assertEqual(first["followup"]["text"], question)
+        self.assertEqual(first["followup"]["result_id"], latest["id"])
+        self.assertEqual(latest["full_text"], answer)
+        self.assertFalse(latest.get("desktop_prompt"))
+        self.assertIsNone(result["pending_input"])
+        log = (self.home / "proxy.log").read_text().splitlines()
+        (start,) = [json.loads(line) for line in log if "turn/start" in line]
+        self.assertEqual(start["params"]["threadId"], self.thread)
+        self.assertEqual(start["params"]["input"][0]["text"], question)
 
     def test_roundtrip(self):
         self.roundtrip(False)

@@ -220,6 +220,13 @@ def mobile_db(create=False):
             db.execute("""CREATE TABLE IF NOT EXISTS prompt_grants (
                 scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
                 epoch TEXT UNIQUE NOT NULL)""")
+            # Reading saved turns never requires, creates or extends a reply binding.
+            db.execute("""CREATE TABLE IF NOT EXISTS history_grants (
+                scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
+                history_epoch TEXT UNIQUE NOT NULL)""")
+            # Send one final empty advertisement even after the last project is removed.
+            db.execute("""CREATE TABLE IF NOT EXISTS history_advertised (
+                profile TEXT PRIMARY KEY)""")
             db.execute("""CREATE TABLE IF NOT EXISTS prompt_turns (
                 epoch TEXT REFERENCES prompt_grants(epoch) ON DELETE CASCADE,
                 session TEXT, turn TEXT, stamp INTEGER NOT NULL,
@@ -233,13 +240,19 @@ def mobile_db(create=False):
         db.close()
 
 
+PROJECTS = """SELECT p.*, i.project_key, g.epoch, h.history_epoch FROM projects p
+              LEFT JOIN inherited_grants i USING(scope)
+              LEFT JOIN prompt_grants g USING(scope)
+              LEFT JOIN history_grants h USING(scope) WHERE profile=?"""
+
+
 def project_row(db, profile, cwd):
-    return db.execute(
-        """SELECT p.*, i.project_key, g.epoch FROM projects p
-           LEFT JOIN inherited_grants i USING(scope)
-           LEFT JOIN prompt_grants g USING(scope) WHERE profile=? AND cwd=?""",
-        (profile, cwd),
-    ).fetchone()
+    return db.execute(PROJECTS + " AND cwd=?", (profile, cwd)).fetchone()
+
+
+def project_rows(db, profile, *, history=False):
+    clause = " AND h.history_epoch IS NOT NULL" if history else ""
+    return db.execute(PROJECTS + clause + " ORDER BY project", (profile,))
 
 
 def permission_mode(project):

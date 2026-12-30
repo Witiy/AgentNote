@@ -530,7 +530,7 @@ def organization_smoke(page, origin, tokens, http):
     project = "资料整理"
     scope = dict(project=project, source="Workstation", session="z" * 24)
     answer = dict(kind="notify", category="stop", title="回合结束", can_reply=True)
-    prompt = "桌面输入 <img src=x onerror=alert(1)>\n**保留原文**"
+    prompt = "桌面输入 <img src=x onerror=alert(1)>\n**保留原文** $x_i$"
     send(
         **scope,
         **answer,
@@ -599,7 +599,7 @@ def organization_smoke(page, origin, tokens, http):
     assert title == page.inner_text("#threadName")
     timeline = page.locator("#cards .desktop-prompt, #cards .agent-text").all_text_contents()
     assert len(timeline) == 2 and prompt in timeline[0] and "已整理" in timeline[1]
-    assert not page.locator(".desktop-prompt img, .desktop-prompt strong").count()
+    assert not page.locator(".desktop-prompt :is(img, strong, math)").count()
     check_widths(page)
 
     turn = str(uuid4())
@@ -633,6 +633,127 @@ def organization_smoke(page, origin, tokens, http):
     assert not errors, errors
 
 
+def live_prompt_smoke(page, origin, tokens, http):
+    """View a desktop turn before Stop, then reconcile it with the saved answer."""
+
+    def send(turn, **data):
+        return post_api(http, origin, "messages", tokens["agent"], **turn, **data)
+
+    errors = []
+    page.on("pageerror", lambda err: errors.append(err))
+    page.set_default_timeout(8000)
+    page.goto(origin)
+    page.fill("#token", tokens["phone"])
+    prompts = page.locator("#cards .desktop-prompt")
+    live = page.locator("#cards .desktop-prompt.live-prompt")
+    previous = None
+    for index in (1, 2, 3):
+        paused = index == 3
+        if paused:
+            # Simulate a sender with an out-of-date policy. The server must drop the text.
+            post_api(
+                http,
+                origin,
+                "preferences",
+                tokens["phone"],
+                action="organize",
+                id=previous,
+                prompt_sync=False,
+            )
+        marker = f"AN-{index:03}"
+        mid = str(uuid4())
+        turn = dict(
+            id=mid,
+            session="z" * 24,
+            source="Workstation",
+            project="演示项目",
+            prompt_allowed=True,
+            desktop_prompt=f"{marker} 请检查 **进度**。",
+            prompt_truncated=False,
+        )
+
+        send(turn, action="activity", state="running")
+        if previous is None:
+            with page.expect_response(lambda r: "catalog=1" in r.url) as response:
+                page.click("#loginSubmit")
+            listing = response.value.json()
+            assert not listing["items"] and marker not in str(listing)
+            assert listing["catalog"][0]["temporary"] is True
+            page.wait_for_selector('#recentRows .task-status[data-state="running"]')
+            with page.expect_response(lambda r: "chat=1" in r.url) as response:
+                page.click("#recentRows .session-row")
+            detail = response.value.json()
+            assert not detail["items"] and detail["pending_input"]["text"] == turn["desktop_prompt"]
+        # Leave the idle chat open. A new desktop input must appear without a manual refresh.
+        page.wait_for_selector('#threadBar .task-status[data-state="running"]')
+        if paused:
+            assert marker not in page.inner_text("#cards") and not live.count()
+        else:
+            live.wait_for()
+            assert turn["desktop_prompt"] in live.text_content()
+            assert not live.locator("strong").count()
+        assert prompts.filter(has_text=marker).count() == (0 if paused else 1)
+        assert page.is_hidden("#composer textarea") or page.is_disabled("#composer textarea")
+
+        send(
+            turn,
+            kind="notify",
+            category="stop",
+            title="回合结束",
+            body="处理完成",
+            full_text=f"已完成第 {index} 轮",
+            can_reply=True,
+        )
+        if index != 2:
+            page.click("#chatRefresh")
+        page.wait_for_selector(f'article.turn[data-id="{mid}"] .agent-text')
+        page.wait_for_selector('#threadBar .task-status[data-state="completed"]')
+        assert not live.count()
+        assert prompts.filter(has_text=marker).count() == (0 if paused else 1)
+        assert prompts.count() == min(index, 2)
+        page.wait_for_selector("#composer textarea:enabled")
+        previous = mid
+    assert not errors, errors
+
+
+MATH_REPLY = r"""
+行内 \(x_i\) 和 $y^2$。价格 $5 和 $12。
+
+\[
+\frac{\partial v_{\mathrm{KLF1}}}
+{\partial x_{\mathrm{GATA1}}}
+=f(x_{\mathrm{KLF1}})
+\]
+
+保留原文 `\(x_i\)`，无效公式 \(\frac{a}{\)。
+不允许 \(\href{https://example.invalid}{外部链接}\)。
+"""
+# Force a formula wider than any phone. check_widths verifies both inbox and chat.
+MATH_REPLY += "\n$$\n" + "+".join(f"x_{{{i}}}" for i in range(60)) + "\n$$\n"
+
+
+def check_math(reply):
+    """Check native layout, not just the presence of the TeX in an annotation."""
+    blocks = reply.locator('math[display="block"]')
+    assert blocks.count() == 2
+    fraction = blocks.first.locator("mfrac")
+    assert fraction.evaluate("""f => {
+        const [top, bottom] = f.children;
+        return f.namespaceURI === 'http://www.w3.org/1998/Math/MathML'
+            && top.textContent.includes('KLF1') && bottom.textContent.includes('GATA1')
+            && top.getBoundingClientRect().bottom <= bottom.getBoundingClientRect().top;
+    }""")
+    assert blocks.first.locator("msub").count() >= 3
+    assert reply.locator("p math msub").count() == 1
+    assert reply.locator("p math msup").count() == 1
+    assert reply.locator("td math").count() == 1
+    assert not reply.locator("code math, [href], [src]").count()
+    assert r"\(x_i\)" in reply.locator("p code").all_text_contents()
+    assert "$$x^2$$" in reply.locator("pre code").text_content()
+    assert "价格 $5 和 $12。" in reply.inner_text()
+    assert r"\frac{a}{" in reply.inner_text()
+
+
 def conversation_smoke(page, origin, tokens, http):
     def check_proof(job, action, running_id=""):
         payload = json.dumps(
@@ -657,10 +778,10 @@ def conversation_smoke(page, origin, tokens, http):
         text = (
             "## 测试报告\n共通过 **10 项** 检查。\n"
             "| 项目 | 结果 |\n| --- | --- |\n| 页面 | 通过 |\n"
-            "\x60\x60\x60text\n" + "unbroken" * 180 + "\n\x60\x60\x60\n"
+            "\x60\x60\x60text\n$$x^2$$\n" + "unbroken" * 180 + "\n\x60\x60\x60\n"
             "<img src=x onerror=alert(1)>\n"
             "### 后续\n1. **第一项**\n2. 第二项\n   - 子项\n\n---\n\n> 提醒\n> 第二行\n\n"
-            "| 项目 | 结果 |\n| :--- | ---: |\n| A\\|B | 12 |"
+            "| 项目 | 结果 |\n| :--- | ---: |\n| A\\|B | $P(A|B)$ |\n" + MATH_REPLY
         )
         return send(
             id=str(uuid4()),
@@ -700,6 +821,7 @@ def conversation_smoke(page, origin, tokens, http):
     assert page.locator(".markdown img").count() == 0
     assert page.locator(".markdown table tbody tr").count() == 2
     assert len(page.inner_text(".markdown code")) > 1000
+    check_math(page.locator("article:visible .markdown"))
     check_widths(page)
     page.click("article:visible .respond")
     text = '我的问题 "1"\n继续 👍'
@@ -776,6 +898,7 @@ def conversation_smoke(page, origin, tokens, http):
     assert latest.locator("table").last.locator("tbody td").first.inner_text() == "A|B"
     assert latest.locator(".code-block .copy").count() == 1
     assert not latest.locator("img").count()
+    check_math(latest)
     check_widths(page)
     page.click("#exitThread")
     page.wait_for_selector("article.focused")
@@ -826,6 +949,148 @@ def conversation_smoke(page, origin, tokens, http):
     page.wait_for_selector("#codeResult")
     assert page.locator("#codeResult pre").text_content().startswith("an_pair_")
     assert not errors, errors
+
+
+def history_smoke(page, origin, tokens, http):
+    """Real service and phone UI. A synthetic bridge serves only explicit requests."""
+
+    def send(**data):
+        return post_api(http, origin, "messages", tokens["agent"], **data)
+
+    def claim():
+        return send(
+            action="history_claim",
+            source="School",
+            projects=[dict(project="EvoCell", prompts=True)],
+        )["job"]
+
+    def click(label):
+        page.locator("#historyDialog[open], #manageDialog[open]").get_by_role(
+            "button", name=label
+        ).first.click()
+
+    def check_sheet():
+        page.wait_for_selector("#historyDialog[open]")
+        assert page.evaluate(
+            "document.getElementById('historyDialog').scrollWidth <= document.getElementById('historyDialog').clientWidth + 1"
+        )
+
+    def request(label, kind):
+        with page.expect_response(
+            lambda r: (
+                r.url.endswith("preferences")
+                and r.request.method == "POST"
+                and r.request.post_data_json.get("action") == "history_request"
+            )
+        ) as result:
+            click(label)
+        assert result.value.ok
+        job = claim()
+        assert job["kind"] == kind
+        return job
+
+    def complete(job, **batch):
+        send(action="history_batch", id=job["id"], **batch)
+        send(action="history_finish", id=job["id"], status="completed")
+
+    def manage():
+        page.click("#threadMore")
+        click("管理云端记录")
+        page.wait_for_selector(".record-details")
+
+    assert claim() is None
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.set_default_timeout(8000)
+    page.goto(origin)
+    page.fill("#token", tokens["phone"])
+    page.click("#loginSubmit")
+    page.click("#deviceRows .device-row")
+    page.click("#projectRows .project-row")
+    assert claim() is None
+    page.click("#findLocal")
+    job = request("查找对话", "discover")
+    t = int(time.time()) - 40 * 86400
+    session = "a" * 32
+    complete(job, entries=[dict(id=str(uuid4()), session=session, updated=t)])
+    page.click(".device-choices button")
+    check_sheet()
+    assert not page.is_checked(".include-input input")
+    page.click(".range-choice[value='-1']")
+    check_sheet()
+    assert page.locator(".history-dates input").count() == 2
+    page.click(".range-choice[value='30']")
+    page.check(".include-input input")
+    job = request("开始同步", "sync")
+    assert job["prompts"] and job["limit"] == 30 and job["session"] == session
+    turns = [
+        dict(
+            id=str(uuid4()),
+            created_at=t - i * 60,
+            desktop_prompt=f"第{23 - i}轮提问",
+            full_text=rf"回答 {23 - i}。 \(\frac{{a}}{{b}}\)",
+        )
+        for i in range(23)
+    ]
+    complete(job, turns=turns)
+    click("查看对话")
+    page.wait_for_selector("#cards .source-history")
+    assert page.locator("mfrac").count() == 20
+    assert not page.locator("#composer textarea").count()
+    page.click("#older")
+    page.wait_for_selector("#importOlder")
+    assert page.locator("#cards .turn").count() == 23
+    page.click("#chatRefresh")
+    page.wait_for_timeout(350)
+    assert page.locator("#cards .turn").count() == 23
+    check_widths(page)
+    manage()
+    click("选择消息")
+    page.locator(".select-line").nth(0).click()
+    page.locator(".select-line").nth(1).click()
+    click("删除所选 2 条")
+    check_sheet()
+    click("确认删除")
+    page.wait_for_selector("#historyDialog", state="hidden")
+    page.wait_for_selector("#cards .source-history")
+    assert "第23轮提问" not in page.inner_text("#cards")
+    manage()
+    click("清空云端记录")
+    click("确认清空")
+    page.wait_for_selector("#empty:not([hidden])")
+    assert page.locator("#cards .turn").count() == 0
+    assert claim() is None
+    page.click("#importOlder")
+    job = request("开始同步", "sync")
+    assert job["limit"] == 10 and not job["prompts"]
+    complete(
+        job,
+        turns=[
+            dict(id=r["id"], created_at=r["created_at"], full_text=r["full_text"])
+            for r in turns[:10]
+        ],
+    )
+    click("查看对话")
+    page.wait_for_selector("#cards .source-history")
+    assert page.locator("#cards .desktop-prompt").count() == 0
+    assert page.locator("#cards mfrac").count() == 10
+    page.click("#exitThread")
+    page.wait_for_selector("#sessionRows .session-row")
+    page.click("#settings")
+    page.click("#storageSettings")
+    page.wait_for_selector(".storage-summary")
+    check_sheet()
+    for text in ("School", "EvoCell", "10 轮"):
+        click(text)
+    page.wait_for_selector(".record-details")
+    click("清理历史缓存")
+    click("确认删除")
+    page.wait_for_selector(".storage-summary")
+    assert page.locator(".storage-summary strong").inner_text() == "0 B"
+    assert not errors, errors
+    print(
+        "PASS project discovery, opt-in prompts, paging, mobile selection, clear, restore and storage"
+    )
 
 
 def loopback(page, check=None):
@@ -905,9 +1170,11 @@ def main():
             ):
                 loopback(context.new_page(), directory_smoke)
                 loopback(context.new_page(), organization_smoke)
+                loopback(context.new_page(), live_prompt_smoke)
+                loopback(context.new_page(), history_smoke)
                 loopback(context.new_page())
                 print(
-                    "PASS loopback directory, pins, rename, prompt sync, status, chat, pagination, "
+                    "PASS loopback directory, pins, rename, live prompts, status, chat, pagination, "
                     "full text, steering, archive, invites and pairing"
                 )
         finally:

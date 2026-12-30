@@ -119,8 +119,8 @@ def finish_prompt(project, session, turn):
 
 
 def activity(cfg, project, event):
-    # Both optional events run in the background. They never expose a prompt,
-    # local path or Codex identifier on the activity channel.
+    # Submission and Stop share a message id, never a raw Codex identifier.
+    # Only a server advertising live support may receive text before Stop.
     thread, turn = event.get("session_id"), event.get("turn_id")
     if not project or not canonical_id(thread) or not canonical_id(turn):
         return
@@ -133,6 +133,16 @@ def activity(cfg, project, event):
         policy = desktop_policy(cfg, project)
         if policy.get("sync") is not True or policy.get("supports_prompts") is not True:
             return
+        payload = dict(
+            action="activity",
+            id=event_id(dict(event, hook_event_name="Stop"), cfg[1], cfg[2]),
+            project=project["project"],
+            session=session,
+            source=cfg[2],
+            prompt_allowed=bool(project["epoch"]),
+            started_at=started,
+            state="interrupted" if cancelled else "running",
+        )
         with mobile_db() as db:
             db.execute("BEGIN IMMEDIATE")
             # A phone turn can reach the daemon just before the bridge receives
@@ -153,33 +163,21 @@ def activity(cfg, project, event):
                     and text[:PROMPT_LIMIT].strip()
                     and not PRIVATE_VALUE.search(text)
                 ):
+                    prompt = text[:PROMPT_LIMIT]
+                    truncated = len(text) > PROMPT_LIMIT
                     result = db.execute(
                         "INSERT OR IGNORE INTO prompt_turns VALUES(?,?,?,?,?,?)",
-                        (
-                            project["epoch"],
-                            session,
-                            turn,
-                            started,
-                            text[:PROMPT_LIMIT],
-                            len(text) > PROMPT_LIMIT,
-                        ),
+                        (project["epoch"], session, turn, started, prompt, truncated),
                     )
                     if not result.rowcount:
                         return
-        mid = event_id(dict(event, hook_event_name="Stop"), cfg[1], cfg[2])
-        post(
-            cfg,
-            dict(
-                action="activity",
-                id=mid,
-                project=project["project"],
-                session=session,
-                source=cfg[2],
-                prompt_allowed=bool(project["epoch"]),
-                started_at=started,
-                state="interrupted" if cancelled else "running",
-            ),
-        )
+                    if (
+                        policy.get("supports_live_prompts") is True
+                        and policy.get("live_prompt_sync") is True
+                    ):
+                        payload.update(desktop_prompt=prompt, prompt_truncated=truncated)
+        # Let Stop consume the cached text even if this request fails or arrives late.
+        post(cfg, payload)
 
 
 def attach_text(cfg, data, text, deadline=None):

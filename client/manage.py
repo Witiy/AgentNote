@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import warnings
 from collections import deque
@@ -32,16 +33,29 @@ from agentnote_common import (
     canonical_id,
     config_file,
     configuration,
+    grant,
+    keep_alive,
     mobile_db,
     origin,
     permission_mode,
     profile_id,
     project_row,
+    project_rows,
     read_owned,
     session_key,
     validate,
 )
-from agentnote_hook import PROMPT_EVENTS, content_policy, deliver, post, send_turn
+from agentnote_hook import (
+    PRIVATE_VALUE,
+    PROMPT_EVENTS,
+    PROMPT_LIMIT,
+    content_policy,
+    deliver,
+    desktop_policy,
+    event_id,
+    post,
+    send_turn,
+)
 
 HERE = Path(__file__).resolve().parent
 CODEX = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
@@ -111,15 +125,15 @@ def configure(pair=False):
     require(
         code == 200
         and isinstance(version, str)
-        and re.fullmatch(r"0\.(?:2|[3456]\.(?:0|[1-9][0-9]{0,5}))", version),
-        f"需要兼容的 AgentNote 服务（0.2、0.3.x、0.4.x、0.5.x 或 0.6.x），HTTP {code}。",
+        and re.fullmatch(r"0\.(?:2|[3-7]\.(?:0|[1-9][0-9]{0,5}))", version),
+        f"需要兼容的 AgentNote 服务（0.2 至 0.7.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
             require(
-                version.startswith(("0.4.", "0.5.", "0.6.")),
-                "配对需要 0.4.x、0.5.x 或 0.6.x 服务。",
+                version.startswith(("0.4.", "0.5.", "0.6.", "0.7.")),
+                "配对需要 0.4.x 至 0.7.x 服务。",
             )
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
@@ -145,11 +159,12 @@ def configure(pair=False):
         if db is not None:
             # Switching accounts must also invalidate pending prompt hooks.
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                """DELETE FROM prompt_grants
-                   WHERE scope IN (SELECT scope FROM projects WHERE profile<>?)""",
-                (profile,),
-            )
+            for table in ("prompt_grants", "history_grants"):
+                db.execute(
+                    f"""DELETE FROM {table}
+                       WHERE scope IN (SELECT scope FROM projects WHERE profile<>?)""",
+                    (profile,),
+                )
         require(read(dest) == old, "配置已被其他程序修改，请重试。")
         atomic(dest, encode(cfg))
     print("已通过连接与鉴权检查，配置保存在", dest)
@@ -304,17 +319,14 @@ def hooks(action):
 
 
 def project_list(db, profile):
-    for row in db.execute(
-        """SELECT p.*, i.project_key, g.epoch FROM projects p LEFT JOIN inherited_grants i
-           USING(scope) LEFT JOIN prompt_grants g USING(scope) WHERE profile=? ORDER BY project""",
-        (profile,),
-    ):
+    for row in project_rows(db, profile):
         mode = "仅全文"
         if row["reply"]:
             mode = "继承电脑权限" if permission_mode(row) == "inherit" else "只读追问"
         if row["steer"]:
             mode += "，可追加"
         mode += "，电脑提示词已授权" if row["epoch"] else "，电脑提示词关闭"
+        mode += "，可按需查找历史" if row["history_epoch"] else "，历史同步关闭"
         print(row["project"], mode, row["cwd"])
 
 
@@ -326,7 +338,10 @@ def prompt_permission(cfg, row, enabled):
     if enabled:
         require_private_terminal("请在交互终端核对并授权同步电脑提示词。")
         print(f"项目「{row['project']}」仅限 {row['cwd']}，同步目标 {cfg[0]}。")
-        print("后续电脑输入将暂存在本机，与同轮回答一并同步，最多 4000 字。")
+        print("此后每轮电脑输入最多同步 4000 字。支持实时同步时，提交后即可在手机查看。")
+        print("本机会暂存输入，并在回答结束时再次核对授权。旧版服务仅随回答同步。")
+        if row["history_epoch"]:
+            print("本项目已开放历史读取。手机请求包含输入时，也可同步以前未上传的提示词。")
         print("服务器管理员及可读此收件箱的设备能查看，请勿输入密钥或敏感内容。")
         if input("确认授权请输入 PROMPTS  ") != "PROMPTS":
             print("已取消，未修改授权。")
@@ -353,6 +368,43 @@ def require_private_terminal(
     require(sys.stdin.isatty() and sys.stdout.isatty(), reason)
 
 
+def history_permission(cfg, row, enabled):
+    require(row is not None, "请先在当前项目执行 mobile enable 授权同步。")
+    if bool(row["history_epoch"]) == enabled:
+        print("已允许按需同步历史。" if enabled else "历史同步已关闭。")
+        return
+    if enabled:
+        require_private_terminal("请在交互终端核对并授权同步历史。")
+        print(f"项目「{row['project']}」仅限 {row['cwd']}，同步目标 {cfg[0]}。")
+        print("桥接会上报项目简称。手机主动请求后可列出本目录的原始对话、读取历史回答。")
+        print("同时开启电脑提示词同步后，手机可勾选包含输入，包括以前未同步或已从云端删除的输入。")
+        print("服务器管理员和可读此收件箱的设备能查看内容。请勿对含敏感数据的目录授权。")
+        if input("确认授权请输入 HISTORY  ") != "HISTORY":
+            print("已取消，未修改授权。")
+            return
+    profile = profile_id(cfg)
+    with mobile_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        require(
+            configuration() == cfg and project_row(db, profile, row["cwd"]) == row,
+            "项目或账户已更改，请核对后重试。",
+        )
+        if enabled:
+            count = db.execute(
+                "SELECT count(*) FROM projects JOIN history_grants USING(scope) WHERE profile=?",
+                (profile,),
+            ).fetchone()[0]
+            require(count < 100, "本设备已授权 100 个历史项目，请先停用不用的项目。")
+            db.execute("INSERT INTO history_grants VALUES(?,?)", (row["scope"], uuid4().hex))
+            db.execute("INSERT OR IGNORE INTO history_advertised VALUES(?)", (profile,))
+        else:
+            db.execute("DELETE FROM history_grants WHERE scope=?", (row["scope"],))
+    if enabled:
+        print("已允许按需读取历史。请保持本机 Codex 服务和 manage.py bridge 运行。")
+    else:
+        print("已停止读取本项目历史。已上传的内容可在手机清理。")
+
+
 def mobile_project(args):
     cfg = configuration()
     profile = profile_id(cfg)
@@ -367,6 +419,8 @@ def mobile_project(args):
             return
     if args.operation == "prompts":
         return prompt_permission(cfg, old, args.mode == "on")
+    if args.operation == "history":
+        return history_permission(cfg, old, args.mode == "on")
     if args.operation == "enable":
         name = args.project.strip()
         require(
@@ -412,6 +466,8 @@ def mobile_project(args):
         print("切换或重新授权会使旧绑定和验证码失效。请等当前任务结束后再操作。")
         if old["epoch"]:
             print("将同时关闭本机提示词同步，如需继续，请重新运行 mobile prompts on。")
+        if old["history_epoch"]:
+            print("将同时关闭历史同步，如需继续，请重新运行 mobile history on。")
     if not (args.operation == "permissions" and not inherit):
         confirm = "INHERIT" if inherit else "ENABLE"
         if input(f"确认授权请输入 {confirm}  ") != confirm:
@@ -696,7 +752,7 @@ class LocalCodex:
 
     def initialize(self):
         self.call(
-            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.6.0")
+            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.7.0")
         )
         self.write({"method": "initialized"})
 
@@ -803,20 +859,326 @@ def run_job(cfg, job, expected):
         bindings(cfg).get(row["session"]) == row and configuration() == cfg,
         "会话已变化，未上传本轮回答。",
     )
-    send_turn(cfg, row, row["thread"], turn, str(uuid4()), text, job["id"])
+    send_turn(cfg, row, row["thread"], turn, stop_id(cfg, row["thread"], turn), text, job["id"])
+
+
+def stop_id(cfg, thread, turn):
+    # Identical on a desktop Stop, a bridge result and a later history import.
+    event = dict(hook_event_name="Stop", session_id=thread, turn_id=turn)
+    return event_id(event, cfg[1], cfg[2])
+
+
+def saved_pages(agent, method, **params):
+    cursors = set()
+    while True:
+        page = agent.call(method, **params)
+        yield from page["data"]
+        cursor = page.get("nextCursor")
+        if not cursor:
+            return
+        require(
+            isinstance(cursor, str) and cursor not in cursors,
+            "电脑端翻页标记异常，已停止本次读取。",
+        )
+        cursors.add(cursor)
+        params["cursor"] = cursor
+
+
+HISTORY_SOURCES = ("cli", "vscode", "appServer", "exec")
+
+
+def original_thread(info, row):
+    return (
+        canonical_id(info.get("id"))
+        and info.get("cwd") == row["cwd"]
+        and info.get("source") in HISTORY_SOURCES
+        and info.get("ephemeral") is False
+        and not info.get("parentThreadId")
+        and not info.get("forkedFromId")
+        and not info.get("attachedToThreadId")
+        and not info.get("agentRole")
+        and not info.get("agentNickname")
+    )
+
+
+def saved_threads(agent, row):
+    # Rebuild the mapping locally on demand. The server never supplies a path,
+    # Codex ID or cursor and cannot select a thread outside this exact grant.
+    seen = set()
+    for archived in (False, True):
+        for info in saved_pages(
+            agent,
+            "thread/list",
+            cwd=row["cwd"],
+            sourceKinds=list(HISTORY_SOURCES),
+            currentAccountOnly=True,
+            modelProviders=[],
+            sortKey="updated_at",
+            limit=50,
+            archived=archived,
+        ):
+            if original_thread(info, row) and info["id"] not in seen:
+                seen.add(info["id"])
+                yield session_key(row["scope"], info["id"]), info
+
+
+def discover_history(agent, row):
+    for session, info in saved_threads(agent, row):
+        # Both 'name' and 'preview' may be derived from the first private input.
+        uid = UUID(bytes=bytes.fromhex(session[:32]), version=4)
+        yield dict(id=str(uid), session=session, updated=info["updatedAt"])
+
+
+def history_text(items, prompts):
+    # Only the explicit final answer, or the terminal assistant text of a legacy turn.
+    # Exclude commentary, command output, attachments, reasoning, and structured metadata.
+    last = next(
+        (
+            item
+            for item in reversed(items)
+            if item.get("type") == "agentMessage" and item.get("phase") == "final_answer"
+        ),
+        items[-1] if items else {},
+    )
+    moderation = last.get("moderation") or {}
+    answer = last.get("text")
+    if (
+        last.get("type") != "agentMessage"
+        or last.get("phase") not in (None, "final_answer")
+        or last.get("delivery")
+        or moderation.get("moderated")
+        or (moderation.get("display") or {}).get("mode", "show") != "show"
+        or not isinstance(answer, str)
+        or not answer.strip()
+        or PRIVATE_VALUE.search(answer)
+    ):
+        return None
+    answer = answer.strip()
+    result = dict(full_text=answer[:120000], truncated=len(answer) > 120000)
+    if prompts:
+        prompt = "\n".join(
+            part["text"]
+            for item in items
+            if item.get("type") == "userMessage"
+            for part in item.get("content", [])
+            if part.get("type") == "text" and isinstance(part.get("text"), str)
+        )
+        if prompt[:PROMPT_LIMIT].strip() and not PRIVATE_VALUE.search(prompt):
+            result.update(
+                desktop_prompt=prompt[:PROMPT_LIMIT], prompt_truncated=len(prompt) > PROMPT_LIMIT
+            )
+    return result
+
+
+def saved_turns(agent, cfg, row, job):
+    limit = job.get("limit", 10)
+    start, end = job.get("from_ts"), job.get("to_ts")
+    require(
+        type(limit) is int
+        and limit in (10, 30, 100, 0)
+        and all(t is None or type(t) is int and t >= 0 for t in (start, end))
+        and (start is None or end is None or start < end),
+        "历史范围无效。",
+    )
+    wanted = job.get("session")
+    thread = next((info["id"] for key, info in saved_threads(agent, row) if key == wanted), None)
+    require(thread, "未在此项目中找到原始对话，请重新查找。")
+    info = agent.call("thread/read", threadId=thread, includeTurns=False)["thread"]
+    require(
+        original_thread(info, row) and info["id"] == thread,
+        "原对话目录或标识已变化，已停止读取。",
+    )
+    returned = set()
+    for turn in saved_pages(
+        agent, "thread/turns/list", threadId=thread, sortDirection="desc", limit=5, itemsView="full"
+    ):
+        stamp = turn.get("startedAt") or turn.get("completedAt")
+        tid = turn.get("id")
+        if (
+            turn.get("status") != "completed"
+            or not canonical_id(tid)
+            or tid in returned
+            or type(stamp) is not int
+            or stamp <= 0
+            or (start is not None and stamp < start)
+            or (end is not None and stamp >= end)
+        ):
+            continue
+        payload = history_text(turn["items"], job.get("prompts") is True and bool(row["epoch"]))
+        if payload:
+            returned.add(tid)
+            yield dict(id=stop_id(cfg, thread, tid), created_at=stamp, **payload)
+            if limit and len(returned) == limit:
+                return
+
+
+class HistoryUpload:
+    """One phone request. Recheck the original grants before every upload."""
+
+    def __init__(self, cfg, row, job):
+        self.cfg, self.row, self.job = cfg, row, job
+        self.budget = 12
+        self.tick = time.monotonic()
+        self.check_at = 0
+
+    def check(self):
+        if time.monotonic() >= self.check_at:
+            policy = desktop_policy(self.cfg, self.row)
+            require(
+                policy.get("sync") is True
+                and (
+                    self.job.get("prompts") is not True
+                    or (
+                        self.row["epoch"]
+                        and policy.get("supports_prompts") is True
+                        and policy.get("prompt_sync") is True
+                    )
+                ),
+                "历史同步权限已更改，请核对项目设置。",
+            )
+            self.check_at = time.monotonic() + 12
+        require(
+            configuration() == self.cfg and self.row == grant(self.cfg, self.row["cwd"]),
+            "项目或账户已更改，已停止同步。",
+        )
+
+    def send(self, action, **data):
+        # Bound bursts so a long transcript leaves quota for live hooks and the phone.
+        elapsed = time.monotonic() - self.tick
+        self.budget = min(12, self.budget + elapsed * 1.5)
+        if self.budget < 1:
+            time.sleep((1 - self.budget) / 1.5)
+        self.budget = max(0, self.budget - 1)
+        self.tick = time.monotonic()
+        self.check()
+        result = post(self.cfg, dict(action=action, id=self.job["id"], **data))
+        require(result.get("ok") is True, "历史同步未获确认。")
+
+    def batches(self, key, records):
+        # The existing reverse proxy allows 32 KiB per JSON request. The remaining
+        # 168 bytes cover the action, job id and array key including whitespace.
+        batch, used = [], 0
+        for record in records:
+            size = len(json.dumps(record, ensure_ascii=False).encode()) + 2
+            if batch and (len(batch) == 200 or used + size > 32600):
+                self.send("history_batch", **{key: batch})
+                batch, used = [], 0
+            if size > 32600:
+                text = record.pop("full_text")
+                for index, start in enumerate(range(0, len(text), 5000)):
+                    self.send(
+                        "history_part",
+                        mid=record["id"],
+                        index=index,
+                        text=text[start : start + 5000],
+                    )
+                self.send("history_batch", turns=[dict(record, chunks=index + 1)])
+            else:
+                batch.append(record)
+                used += size
+        if batch:
+            self.send("history_batch", **{key: batch})
+
+    def run(self):
+        self.check()
+        with daemon() as conn:
+            agent = LocalCodex(conn, None)
+            agent.initialize()
+            self.check_at = 0
+            if self.job["kind"] == "discover":
+                self.batches("entries", discover_history(agent, self.row))
+            else:
+                self.batches("turns", saved_turns(agent, self.cfg, self.row, self.job))
+        self.send("history_finish", status="completed")
+
+
+def history_once(cfg):
+    profile = profile_id(cfg)
+    with mobile_db() as db:
+        if (
+            db is None
+            or not db.execute(
+                "SELECT 1 FROM history_advertised WHERE profile=?", (profile,)
+            ).fetchone()
+        ):
+            return
+        rows = {row["project"]: row for row in project_rows(db, profile, history=True)}
+    require(configuration() == cfg, "配置已变化，请核对后重启桥接。")
+    # An off-on cycle, even entirely between polls, invalidates requests from
+    # the previous grant. Never advertise the local grant or key itself.
+    projects = [
+        dict(
+            project=label,
+            prompts=bool(row["epoch"]),
+            generation=digest((row["history_epoch"] + (row["epoch"] or "")).encode())[:32],
+        )
+        for label, row in rows.items()
+    ]
+    job = post(cfg, dict(action="history_claim", source=cfg[2], projects=projects))["job"]
+    if not rows:
+        with mobile_db() as db:
+            db.execute(
+                """DELETE FROM history_advertised WHERE profile=? AND NOT EXISTS (
+                SELECT 1 FROM projects JOIN history_grants USING(scope) WHERE profile=?)""",
+                (profile, profile),
+            )
+        return
+    if job is None:
+        return
+    require(isinstance(job, dict) and valid_job_id(job), "历史识别码无效。")
+    try:
+        row = rows.get(job.get("project"))
+        require(
+            row is not None
+            and job.get("kind") in ("discover", "sync")
+            and type(job.get("prompts", False)) is bool,
+            "未授权该历史请求。",
+        )
+        with keep_alive(cfg[0]):
+            HistoryUpload(cfg, row, job).run()
+    except Exception:
+        # No daemon error strings, local filenames, identifiers or account details.
+        post(
+            cfg,
+            dict(
+                action="history_finish",
+                id=job["id"],
+                status="failed",
+                error="未完成同步，请核对电脑端历史、项目授权和手机同步设置。",
+            ),
+        )
+
+
+def history_worker(cfg):
+    while True:
+        try:
+            if configuration() != cfg:
+                return
+            history_once(cfg)
+        except (
+            AgentNoteError,
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+            KeyError,
+            sqlite3.Error,
+        ):
+            print("未能确认历史同步，请核对云端版本、连接和项目授权。", file=sys.stderr)
+        time.sleep(4)
 
 
 def bridge_once(cfg):
     current = bindings(cfg)
     if not current:
-        return
+        return False
     job = post(cfg, dict(action="claim", sessions=list(current)))["job"]
     if job is None:
-        return
+        return False
     try:
         run_job(cfg, job, current.get(job.get("session")))
     except Exception as exc:
         report_failure(cfg, job, exc)
+    return True
 
 
 def bridge(once=False, check=False):
@@ -827,22 +1189,33 @@ def bridge(once=False, check=False):
     if check:
         code, data = api(cfg[0], "/api/version")
         require(
-            code == 200 and str(data.get("version", "")).startswith(("0.4.", "0.5.", "0.6.")),
+            code == 200
+            and str(data.get("version", "")).startswith(("0.4.", "0.5.", "0.6.", "0.7.")),
             "请检查云端版本与 HTTPS。",
         )
+        with mobile_db() as db:
+            history_count = len(list(project_rows(db, profile_id(cfg), history=True))) if db else 0
+        require(not history_count or data["version"].startswith("0.7."), "历史同步需要 v0.7 云端。")
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
         require(code == 404, f"发送端权限检查失败，HTTP {code}。")
         print("已连接 Codex daemon 和 AgentNote 服务，发送端鉴权通过。")
-        print(f"本机已绑定会话数 {len(bindings(cfg))}。未领取消息或启动模型。")
+        print(
+            f"本机已绑定会话数 {len(bindings(cfg))}，历史项目数 {history_count}。未领取消息或启动模型。"
+        )
         return
     lock = config_file().with_name("bridge.lock")
     with os.fdopen(os.open(lock, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600), "r+b") as fp:
         fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        print("手机会话桥接已启动。等待已授权目录的回合结束事件，按 Ctrl+C 停止。", flush=True)
+        print("手机会话桥接已启动。等待已授权目录的手机请求，按 Ctrl+C 停止。", flush=True)
+        if not once:
+            # A long history read must not block a separate follow-up or steer.
+            threading.Thread(target=history_worker, args=(cfg,), daemon=True).start()
         while True:
             require(cfg == configuration(), "配置已变化，请核对后重启桥接。")
             try:
-                bridge_once(cfg)
+                claimed = bridge_once(cfg)
+                if once and not claimed:
+                    history_once(cfg)
             except (AgentNoteError, OSError, http.client.HTTPException, ValueError, KeyError):
                 if once:
                     raise
@@ -875,6 +1248,8 @@ def main():
     permissions.add_argument("mode", choices=["readonly", "inherit"])
     prompts = operation.add_parser("prompts", help="当前项目是否同步电脑端提示词")
     prompts.add_argument("mode", choices=["on", "off"])
+    history = operation.add_parser("history", help="允许手机按需查找并读取本项目历史")
+    history.add_argument("mode", choices=["on", "off"])
     operation.add_parser("key", help="查看当前项目的手机验证码")
     operation.add_parser("disable")
     operation.add_parser("list")

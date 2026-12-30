@@ -47,6 +47,21 @@ def cancel_queued(db, uid, mode=None, device=None):
         sql += " AND phone=?"
         params += (device,)
     db.execute(sql, params)
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='an_history_jobs'"
+    ).fetchone():
+        sql = """UPDATE an_history_jobs SET status='failed',error='账户或设备已停用，请重新请求。'
+                 WHERE uid=? AND status IN ('queued','running')"""
+        if mode in ("agent", "phone"):
+            sql += " AND device=?" if mode == "agent" else " AND phone=?"
+        db.execute(sql, params)
+        db.execute(
+            """DELETE FROM an_history_parts WHERE uid=? AND job IN (
+            SELECT id FROM an_history_jobs WHERE uid=? AND status='failed')""",
+            (uid, uid),
+        )
+        if mode == "agent":
+            db.execute("DELETE FROM an_history_projects WHERE uid=? AND device=?", (uid, device))
 
 
 def _manage_guest(parser, args):
