@@ -59,20 +59,28 @@ def identity():
     return _current.get()
 
 
+def enabled_devices(uid, db):
+    """Fetch an account's at most twelve devices once for a whole inbox page."""
+    devices = {
+        row[0]
+        for row in db.execute(
+            """SELECT d.id FROM an_devices d JOIN an_users u ON u.uid=d.uid
+            WHERE d.uid=? AND u.enabled=1""",
+            (uid,),
+        )
+    }
+    if uid == "owner":
+        devices.add("owner")
+    return devices
+
+
 def device_enabled(uid, device, db=None):
     if uid == "owner" and device == "owner":
         return True
     if db is None:
         with connect(uid="owner") as conn:
             return device_enabled(uid, device, conn)
-    return (
-        db.execute(
-            """SELECT 1 FROM an_devices d JOIN an_users u ON u.uid=d.uid
-           WHERE d.uid=? AND d.id=? AND u.enabled=1""",
-            (uid, device),
-        ).fetchone()
-        is not None
-    )
+    return device in enabled_devices(uid, db)
 
 
 def _lookup(token_hash, role):

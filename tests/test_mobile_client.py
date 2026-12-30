@@ -287,6 +287,163 @@ class MobileTests(unittest.TestCase):
             self.enable(inherit=True)
             with self.assertRaisesRegex(common.AgentNoteError, "交互终端"):
                 manage.mobile_project(argparse.Namespace(operation="key"))
+            with self.assertRaisesRegex(common.AgentNoteError, "交互终端"):
+                manage.mobile_project(argparse.Namespace(operation="prompts", mode="on"))
+
+    def prompts_on(self):
+        return self.mobile("prompts", "on", confirm="PROMPTS")
+
+    def submit_input(self, text, **kwargs):
+        event = dict(self.hook, hook_event_name="UserPromptSubmit", prompt=text, **kwargs)
+        hook.deliver(event, "UserPromptSubmit")
+
+    def test_optional_prompts_exact_turn_and_grant(self):
+        self.policy.update(supports_prompts=True, prompt_sync=True)
+        with patch.object(hook, "api", self.api):
+            self.submit_input("unshared")
+            self.assertEqual(self.messages, [])
+            with self.assertRaises(common.AgentNoteError):
+                self.prompts_on()
+            self.enable(reply=False)
+            self.mobile("prompts", "on", confirm="ENABLE")
+            self.assertIn("电脑提示词关闭", self.mobile("list"))
+            self.submit_input("before consent")
+            self.assertFalse(self.messages[-1]["prompt_allowed"])
+            self.prompts_on()
+            self.assertIn("电脑提示词已授权", self.mobile("list"))
+            hook.deliver(self.hook, "Stop")
+            self.assertNotIn("desktop_prompt", self.messages[-1])
+            self.assertNotIn("before consent", str(self.messages))
+            other = str(uuid4())
+            turn = str(uuid4())
+            self.submit_input("child event", turn_id=turn, agent_type="helper")
+            self.submit_input("private", session_id="bad", turn_id=turn)
+            self.submit_input("question " + "🧪" * 4050, turn_id=turn)
+            activity = self.messages[-1]
+            self.assertEqual(activity["state"], "running")
+            self.assertNotIn("question", str(self.messages))
+            self.assertNotIn(turn, str(self.messages))
+            self.submit_input("another", turn_id=other)
+            hook.deliver(dict(self.hook, turn_id=other), "Stop")
+            self.assertEqual(self.messages[-1]["desktop_prompt"], "another")
+            self.assertFalse(self.messages[-1]["prompt_truncated"])
+            hook.deliver(dict(self.hook, turn_id=turn, last_assistant_message="长" * 60000), "Stop")
+            self.assertEqual(self.messages[-1]["id"], activity["id"])
+            self.assertTrue(self.messages[-1]["prompt_truncated"])
+            self.assertEqual(len(self.messages[-1]["desktop_prompt"]), 4000)
+            self.assertNotIn("question", str(self.messages[:-1]))
+            self.submit_input("too late", turn_id=turn)
+            with common.mobile_db() as db:
+                self.assertFalse(
+                    db.execute("SELECT 1 FROM prompt_turns WHERE prompt IS NOT NULL").fetchone()
+                )
+
+    def test_prompt_revocation_phone_jobs_and_secrets(self):
+        self.policy.update(supports_prompts=True, prompt_sync=True)
+        self.enable()
+        self.prompts_on()
+        with patch.object(hook, "api", self.api):
+            self.submit_input("before switch")
+            self.mobile("prompts", "off")
+            with common.mobile_db() as db:
+                self.assertFalse(db.execute("SELECT 1 FROM prompt_turns").fetchone())
+            self.prompts_on()
+            hook.deliver(self.hook, "Stop")
+            self.assertNotIn("desktop_prompt", self.messages[-1])
+            for reason in (
+                "submit-paused",
+                "stop-paused",
+                "expired",
+                "secret",
+                "key",
+                "interrupt",
+                "new-grant",
+            ):
+                with self.subTest(reason=reason):
+                    turn = str(uuid4())
+                    text = {"secret": self.token, "key": "anp_" + secrets.token_urlsafe(18)}.get(
+                        reason, "test question"
+                    )
+                    self.policy["prompt_sync"] = reason != "submit-paused"
+                    self.submit_input(text, turn_id=turn)
+                    self.policy["prompt_sync"] = reason != "stop-paused"
+                    if reason == "expired":
+                        with common.mobile_db() as db:
+                            db.execute("UPDATE prompt_turns SET stamp=0")
+                    if reason == "interrupt":
+                        event = dict(self.hook, hook_event_name="Interrupt", turn_id=turn)
+                        hook.deliver(event, "Interrupt")
+                        self.assertEqual(self.messages[-1]["state"], "interrupted")
+                    if reason == "new-grant":
+                        self.enable()
+                        self.assertIn("电脑提示词关闭", self.mobile("list"))
+                        self.prompts_on()
+                    hook.deliver(dict(self.hook, turn_id=turn), "Stop")
+                    self.assertNotIn("desktop_prompt", self.messages[-1])
+                    self.assertNotIn(text, str(self.messages))
+            row = next(iter(common.bindings(self.cfg).values()))
+            with common.mobile_db() as db:
+                db.execute(
+                    "INSERT INTO runs VALUES(?,?,?,?)",
+                    (str(uuid4()), row["session"], self.next, int(time.time())),
+                )
+            self.submit_input("from phone", turn_id=self.next)
+            self.assertEqual(self.messages[-1]["action"], "policy")
+            hook.deliver(dict(self.hook, turn_id=self.next), "Stop")
+            self.assertNotIn("from phone", str(self.messages))
+            self.submit_input("must clear", turn_id=str(uuid4()))
+            self.mobile("disable")
+            with common.mobile_db() as db:
+                self.assertFalse(db.execute("SELECT 1 FROM prompt_turns").fetchone())
+
+    def test_prompt_legacy_policy_and_local_revoke_while_sending(self):
+        self.enable()
+        self.prompts_on()
+
+        def legacy(url, path, token, payload):
+            if payload.get("action") == "policy" and "source" in payload:
+                return 422, {}
+            return self.api(url, path, token, payload)
+
+        with patch.object(hook, "api", legacy):
+            self.submit_input("old server")
+            hook.deliver(self.hook, "Stop")
+            self.assertNotIn("prompt_allowed", self.messages[-1])
+            self.assertNotIn("desktop_prompt", self.messages[-1])
+            self.assertTrue(self.messages[-1]["can_reply"])
+        self.policy.update(supports_prompts=True, prompt_sync=True)
+        with patch.object(hook, "api", self.api):
+            self.submit_input("invalidated", turn_id=self.next)
+            original = hook.attach_text
+
+            def revoke(*args):
+                self.mobile("prompts", "off")
+                return original(*args)
+
+            with patch.object(hook, "attach_text", revoke):
+                hook.deliver(dict(self.hook, turn_id=self.next), "Stop")
+            self.assertFalse(self.messages[-1]["prompt_allowed"])
+            self.assertNotIn("desktop_prompt", self.messages[-1])
+
+    def test_reconfigure_drops_old_prompt_grants_and_cache(self):
+        self.policy.update(supports_prompts=True, prompt_sync=True)
+        self.enable()
+        self.prompts_on()
+        with patch.object(hook, "api", self.api):
+            self.submit_input("old account only")
+        with (
+            patch("builtins.input", side_effect=["YES", self.url, "school"]),
+            patch.object(
+                manage.getpass, "getpass", return_value="an_agent_" + secrets.token_urlsafe(32)
+            ),
+            patch.object(manage, "api", side_effect=[(200, {"version": "0.6.0"}), (404, {})]),
+        ):
+            manage.configure()
+        with common.mobile_db() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM prompt_turns").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM prompt_grants").fetchone())
+        self.store()
+        self.assertIn("电脑提示词关闭", self.mobile("list"))
 
     def test_v04_migration_confirmation_and_project_isolation(self):
         self.enable(steer=True)
@@ -529,6 +686,8 @@ class MobileTests(unittest.TestCase):
             [sys.executable, "-IB", ROOT / "server/admin.py", "init"], env=env, text=True
         )
         tokens = dict(re.findall(r"(phone|agent) = (\S+)", raw))
+        self.token = tokens["agent"]
+        self.store()
         srv = subprocess.Popen(
             [
                 sys.executable,
@@ -571,13 +730,49 @@ class MobileTests(unittest.TestCase):
 
     def trigger(self, **kwargs):
         result = subprocess.run(
-            [sys.executable, "-ISB", CLIENT / "agentnote_hook.py", "Stop"],
+            [
+                sys.executable,
+                "-ISB",
+                CLIENT / "agentnote_hook.py",
+                kwargs.get("hook_event_name", "Stop"),
+            ],
             input=json.dumps({**self.hook, **kwargs}).encode(),
             capture_output=True,
             check=True,
             timeout=8,
         )
         self.assertEqual((result.stdout, result.stderr), (b"{}\n", b""))
+
+    def test_prompts_real_hook_and_phone_pause(self):
+        phone = self.server()
+        self.enable()
+        self.prompts_on()
+        self.trigger(hook_event_name="UserPromptSubmit", prompt="桌面的第一条输入")
+        self.trigger()
+
+        def conversation():
+            (item,) = phone.get("/api/inbox?catalog=1").raise_for_status().json()["catalog"]
+            return item
+
+        item = conversation()
+        self.assertTrue(item["prompt_allowed"])
+        self.assertNotIn("桌面的第一条输入", str(item))
+        q = dict(chat=1, session=item["session"], device=item["device"], project=item["project"])
+
+        def chat():
+            return phone.get("/api/inbox", params=q).raise_for_status().json()["items"]
+
+        self.assertEqual(chat()[0]["desktop_prompt"], "桌面的第一条输入")
+        phone.post(
+            "/api/preferences", json=dict(action="organize", id=item["id"], prompt_sync=False)
+        ).raise_for_status()
+        self.trigger(hook_event_name="UserPromptSubmit", turn_id=self.next, prompt="暂停后不应上传")
+        self.assertEqual(conversation()["task"], "running")
+        self.assertEqual(len(chat()), 1)
+        self.trigger(turn_id=self.next)
+        self.assertEqual(conversation()["task"], "completed")
+        self.assertNotIn("暂停后不应上传", str(chat()))
+        self.assertEqual(len(chat()), 2)
 
     def test_roundtrip(self):
         self.roundtrip(False)

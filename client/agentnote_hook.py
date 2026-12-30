@@ -1,8 +1,9 @@
-"""Forward generic events or the final answer for a locally authorized project only."""
+"""Forward only the events and text explicitly permitted by the local project grant."""
 
 import hashlib
 import hmac
 import json
+import re
 import signal
 import sys
 import time
@@ -19,11 +20,22 @@ from agentnote_common import (
     keep_alive,
     mobile_db,
     permission_mode,
+    profile_id,
+    project_row,
     remember_turn,
     session_key,
 )
 
 LIMIT = 1024 * 1024
+PROMPT_EVENTS = ("UserPromptSubmit", "Interrupt")
+PROMPT_LIMIT = 4000
+# Skip the entire prompt if it contains an AgentNote credential or a recognizable
+# API key. Pattern matching does not make arbitrary prompts safe to share.
+PRIVATE_VALUE = re.compile(
+    r"(?:anp_[a-z0-9_-]{24}|an_(?:agent|phone|pair|invite)_[a-z0-9_-]{22,}"
+    r"|sk-[a-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|Bearer\s+\S{12,})",
+    re.I,
+)
 MESSAGES = {
     "Stop": ("stop", "Codex 回合结束", "本轮已结束，详情请查看原 Codex 会话。"),
     "PermissionRequest": (
@@ -62,11 +74,112 @@ def content_policy(cfg, project, *, job_id=None):
     if inherited and job_id:
         request["job_id"] = job_id
     result = post(cfg, request)
+    return allowed(project, result, job_id)
+
+
+def allowed(project, result, job_id=None):
     sync = result.get("sync") is True
-    compatible = not inherited or (
+    compatible = permission_mode(project) != "inherit" or (
         result.get("supports_inherit") is True and (not job_id or result.get("job_valid") is True)
     )
     return sync, sync and bool(project["reply"]) and result.get("reply") is True and compatible
+
+
+def desktop_policy(cfg, project):
+    request = dict(action="policy", project=project["project"])
+    code, policy = api(cfg[0], "/api/messages", cfg[1], dict(request, source=cfg[2]))
+    if code == 422:
+        # v0.4/v0.5 reject extra fields. Never send prompts to those servers.
+        return {**post(cfg, request), "supports_prompts": False}
+    if code != 200:
+        raise AgentNoteError(f"AgentNote 请求失败，HTTP {code}。")
+    return policy
+
+
+def finish_prompt(project, session, turn):
+    """Consume at most once. A marker rejects late asynchronous submit events."""
+    epoch = project["epoch"]
+    if not epoch:
+        return
+    with mobile_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM prompt_grants WHERE epoch=?", (epoch,)).fetchone():
+            return
+        key = (epoch, session, turn)
+        saved = db.execute(
+            """SELECT prompt,truncated FROM prompt_turns WHERE epoch=? AND session=? AND turn=?
+               AND prompt IS NOT NULL AND stamp>?""",
+            (*key, int(time.time()) - 3600),
+        ).fetchone()
+        db.execute(
+            "INSERT OR REPLACE INTO prompt_turns VALUES(?,?,?,?,NULL,NULL)",
+            (*key, int(time.time())),
+        )
+        return saved
+
+
+def activity(cfg, project, event):
+    # Both optional events run in the background. They never expose a prompt,
+    # local path or Codex identifier on the activity channel.
+    thread, turn = event.get("session_id"), event.get("turn_id")
+    if not project or not canonical_id(thread) or not canonical_id(turn):
+        return
+    started = int(time.time())
+    session = session_key(project["scope"], thread)
+    cancelled = event["hook_event_name"] == "Interrupt"
+    if cancelled:
+        finish_prompt(project, session, turn)
+    with keep_alive(cfg[0]):
+        policy = desktop_policy(cfg, project)
+        if policy.get("sync") is not True or policy.get("supports_prompts") is not True:
+            return
+        with mobile_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            # A phone turn can reach the daemon just before the bridge receives
+            # its new turn id. Ignore that window rather than mislabel phone input.
+            if db.execute(
+                """SELECT 1 FROM runs WHERE session=?
+                   AND (turn=? OR (turn IS NULL AND started>=?))""",
+                (session, turn, started - 120),
+            ).fetchone():
+                return
+            active = project_row(db, profile_id(cfg), project["cwd"])
+            if configuration() != cfg or active != project:
+                return
+            if project["epoch"] and not cancelled and policy.get("prompt_sync") is True:
+                text = event.get("prompt")
+                if (
+                    isinstance(text, str)
+                    and text[:PROMPT_LIMIT].strip()
+                    and not PRIVATE_VALUE.search(text)
+                ):
+                    result = db.execute(
+                        "INSERT OR IGNORE INTO prompt_turns VALUES(?,?,?,?,?,?)",
+                        (
+                            project["epoch"],
+                            session,
+                            turn,
+                            started,
+                            text[:PROMPT_LIMIT],
+                            len(text) > PROMPT_LIMIT,
+                        ),
+                    )
+                    if not result.rowcount:
+                        return
+        mid = event_id(dict(event, hook_event_name="Stop"), cfg[1], cfg[2])
+        post(
+            cfg,
+            dict(
+                action="activity",
+                id=mid,
+                project=project["project"],
+                session=session,
+                source=cfg[2],
+                prompt_allowed=bool(project["epoch"]),
+                started_at=started,
+                state="interrupted" if cancelled else "running",
+            ),
+        )
 
 
 def attach_text(cfg, data, text, deadline=None):
@@ -85,7 +198,8 @@ def attach_text(cfg, data, text, deadline=None):
             if i:
                 data["chunks"] = i
             else:
-                data["full_text"] = full[:5000]
+                # A 4,000-character prompt may also consume up to 24 KiB.
+                data["full_text"] = full[:800] if "desktop_prompt" in data else full[:5000]
             return
         # Even pathological control characters (six escaped bytes each) fit.
         chunk = dict(
@@ -119,9 +233,16 @@ def send_turn(cfg, project, thread, turn, mid, text, job_id=None):
 
 def _send_turn(cfg, project, thread, turn, mid, text, job_id):
     cutoff = None if job_id else time.monotonic() + 3.5
-    sync, reply = content_policy(cfg, project)
     category, title, body = MESSAGES["Stop"]
     session = session_key(project["scope"], thread)
+    if job_id:
+        sync, reply = content_policy(cfg, project)
+    else:
+        try:
+            policy = desktop_policy(cfg, project)
+        finally:
+            saved = finish_prompt(project, session, turn)
+        sync, reply = allowed(project, policy)
     payload = dict(
         id=mid,
         kind="notify",
@@ -135,6 +256,18 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
     )
     if job_id:
         payload["job_id"] = job_id
+    elif policy.get("supports_prompts") is True:
+        payload["prompt_allowed"] = bool(project["epoch"])
+        if (
+            sync
+            and saved
+            and policy.get("prompt_sync") is True
+            and isinstance(text, str)
+            and text.strip()
+        ):
+            payload.update(
+                desktop_prompt=saved["prompt"], prompt_truncated=bool(saved["truncated"])
+            )
     if sync and isinstance(text, str) and text.strip():
         payload["can_reply"] = reply
         if reply and permission_mode(project) == "inherit":
@@ -145,6 +278,11 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
     active = grant(cfg, project["cwd"])
     if configuration() != cfg or active is None or active["scope"] != project["scope"]:
         raise AgentNoteError("项目授权或账户发生变化。")
+    if not job_id and active["epoch"] != project["epoch"]:
+        payload.pop("desktop_prompt", None)
+        payload.pop("prompt_truncated", None)
+        if "prompt_allowed" in payload:
+            payload["prompt_allowed"] = bool(active["epoch"])
     # Invalidate the previous association even if the most recent turn was not shared.
     delivery = notify(cfg, payload)
     remember_turn(
@@ -159,7 +297,7 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
 
 def deliver(event, expected, testing=False):
     if (
-        expected not in MESSAGES
+        (expected not in MESSAGES and expected not in PROMPT_EVENTS)
         or event.get("hook_event_name") != expected
         or event.get("stop_hook_active")
         or event.get("agent_id")
@@ -174,11 +312,13 @@ def deliver(event, expected, testing=False):
             return
     cfg = configuration()
     _, token, source = cfg
+    project = None if testing else grant(cfg, event.get("cwd"))
+    if expected in PROMPT_EVENTS:
+        return activity(cfg, project, event)
     category, title, body = MESSAGES[expected]
     if testing:
         title, body = "测试 · " + title, "模拟事件，仅用于检查手机通知设置，没有实际审批请求。"
     mid = event_id(event, token, source)
-    project = None if testing else grant(cfg, event.get("cwd"))
     extra = {}
     if project is not None:
         thread, turn = event.get("session_id"), event.get("turn_id")
@@ -220,7 +360,7 @@ def deadline(*_):
 def main():
     try:
         signal.signal(signal.SIGALRM, deadline)
-        signal.alarm(6)
+        signal.alarm(2 if sys.argv[1:] == ["Interrupt"] else 6)
         raw = sys.stdin.buffer.read(LIMIT + 1)
         if len(raw) <= LIMIT and len(sys.argv) == 2:
             deliver(json.loads(raw), sys.argv[1])
@@ -228,7 +368,7 @@ def main():
         pass
     finally:
         signal.alarm(0)
-    # {} is neutral for both Codex events, regardless of network or input.
+    # {} is neutral for Codex events, regardless of network or input.
     print("{}")
 
 

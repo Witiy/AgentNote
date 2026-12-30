@@ -41,7 +41,7 @@ from agentnote_common import (
     session_key,
     validate,
 )
-from agentnote_hook import content_policy, deliver, post, send_turn
+from agentnote_hook import PROMPT_EVENTS, content_policy, deliver, post, send_turn
 
 HERE = Path(__file__).resolve().parent
 CODEX = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
@@ -111,13 +111,16 @@ def configure(pair=False):
     require(
         code == 200
         and isinstance(version, str)
-        and re.fullmatch(r"0\.(?:2|[345]\.(?:0|[1-9][0-9]{0,5}))", version),
-        f"需要兼容的 AgentNote 服务（0.2、0.3.x、0.4.x 或 0.5.x），HTTP {code}。",
+        and re.fullmatch(r"0\.(?:2|[3456]\.(?:0|[1-9][0-9]{0,5}))", version),
+        f"需要兼容的 AgentNote 服务（0.2、0.3.x、0.4.x、0.5.x 或 0.6.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
-            require(version.startswith(("0.4.", "0.5.")), "配对需要 0.4.x 或 0.5.x 服务。")
+            require(
+                version.startswith(("0.4.", "0.5.", "0.6.")),
+                "配对需要 0.4.x、0.5.x 或 0.6.x 服务。",
+            )
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
             code, response = api(url, "/api/messages", secret, {"action": "exchange"})
@@ -132,14 +135,23 @@ def configure(pair=False):
             token = getpass.getpass(f"将验证 {url}，输入发送端令牌（隐藏）  ").strip()
     cfg = dict(url=url, source=source, token=token)
     try:
-        validate(cfg)
+        profile = profile_id(validate(cfg))
     except ValueError:
         raise AgentNoteError("检查设备简称及 an_agent_ 开头的发送端令牌。") from None
     # A new random question id should be authenticated but absent.
     code, _ = api(url, "/api/questions/" + str(uuid4()), token)
     require(code == 404, f"发送端检查失败，HTTP {code}。请检查令牌和出口 IP。")
-    require(read(dest) == old, "配置已被其他程序修改，请重试。")
-    atomic(dest, encode(cfg))
+    with mobile_db() as db:
+        if db is not None:
+            # Switching accounts must also invalidate pending prompt hooks.
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """DELETE FROM prompt_grants
+                   WHERE scope IN (SELECT scope FROM projects WHERE profile<>?)""",
+                (profile,),
+            )
+        require(read(dest) == old, "配置已被其他程序修改，请重试。")
+        atomic(dest, encode(cfg))
     print("已通过连接与鉴权检查，配置保存在", dest)
 
 
@@ -180,7 +192,8 @@ def register():
 
 def group(event):
     cmd = shlex.join([sys.executable, "-I", "-S", "-B", str(HERE / "agentnote_hook.py"), event])
-    return {"hooks": [{"type": "command", "command": cmd, "async": True, "timeout": 7}]}
+    timeout = 3 if event == "Interrupt" else 7
+    return {"hooks": [{"type": "command", "command": cmd, "async": True, "timeout": timeout}]}
 
 
 def unique(pairs):
@@ -205,12 +218,21 @@ def digest(data):
 
 def hooks(action):
     directory(CODEX)
+    optional = action in ("prompts", "prompts-rollback")
+    events = PROMPT_EVENTS if optional else tuple(EVENTS.values())
+    extra_backup = CODEX / "agentnote-prompts.backup.json"
+    path = extra_backup if optional else BACKUP
     fd = os.open(CODEX / ".agentnote-hooks.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+b") as fp:
         fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
         raw = read(HOOKS)
-        backup = read(BACKUP)
-        if action == "rollback":
+        backup = read(path)
+        if not optional and read(extra_backup) is not None:
+            if action == "install" and all(group(e) in parse(raw)["hooks"][e] for e in events):
+                print("原有两条 Hook 已安装。")
+                return
+            raise AgentNoteError("请先执行 hooks prompts-rollback 还原附加 Hook。")
+        if action in ("rollback", "prompts-rollback"):
             if backup is None:
                 print("无需回滚。")
                 return
@@ -229,22 +251,36 @@ def hooks(action):
                     HOOKS.unlink()
                 else:
                     atomic(HOOKS, before, mode)
-            BACKUP.unlink()
+            path.unlink()
             print("已恢复升级前的 Hook 文件。请重启 Codex CLI。")
+            if optional:
+                print("目录授权仍保留。如需撤销并清除暂存，请在项目目录运行 mobile prompts off。")
             return
 
         configuration()
         obj = parse(raw)
         entries = obj["hooks"]
+        if optional:
+            require(
+                any(
+                    isinstance(h, dict) and h.get("command") == group("Stop")["hooks"][0]["command"]
+                    for g in entries["Stop"]
+                    if isinstance(g, dict) and isinstance(g.get("hooks"), list)
+                    for h in g.get("hooks", [])
+                ),
+                "请先安装原有 Stop 和 PermissionRequest 两条 Hook。",
+            )
+        for event in events:
+            require(isinstance(entries.setdefault(event, []), list), "原有事件组结构异常。")
         if backup is not None:
             require(
                 json.loads(backup)["after"] == digest(raw)
-                and all(group(e) in entries[e] for e in EVENTS.values()),
-                "有未还原的备份或已有改动，请核对后执行 hooks rollback。",
+                and all(group(e) in entries[e] for e in events),
+                "有未还原的备份或已有改动，请核对 hooks.json 和对应备份。",
             )
-            print("两条 Hook 已安装。")
+            print("已安装", "、".join(events))
             return
-        for event in EVENTS.values():
+        for event in events:
             require(
                 "agentnote_hook.py" not in json.dumps(entries[event]).lower(),
                 "检测到已有 AgentNote Hook，未重复添加。",
@@ -258,17 +294,19 @@ def hooks(action):
             "mode": 0o600 if raw is None else stat.S_IMODE(HOOKS.stat().st_mode),
         }
         require(read(HOOKS) == raw, "hooks.json 已变化，请重试。")
-        atomic(BACKUP, encode(info))
+        atomic(path, encode(info))
         require(read(HOOKS) == raw, "hooks.json 已变化，未写入。")
         atomic(HOOKS, after)
-        print("已保留原配置，备份路径", BACKUP)
-        print("请重启 Codex CLI，在 /hooks 中核对并信任两条 agentnote_hook.py 命令。")
+        print("已保留原配置，备份路径", path)
+        print("请重启 Codex CLI，在 /hooks 中核对并信任", "、".join(events))
+        if optional:
+            print("仅为已授权项目报告任务状态。电脑提示词还需在具体目录运行 mobile prompts on。")
 
 
 def project_list(db, profile):
     for row in db.execute(
-        """SELECT p.*, i.project_key FROM projects p LEFT JOIN inherited_grants i
-           USING(scope) WHERE profile=? ORDER BY project""",
+        """SELECT p.*, i.project_key, g.epoch FROM projects p LEFT JOIN inherited_grants i
+           USING(scope) LEFT JOIN prompt_grants g USING(scope) WHERE profile=? ORDER BY project""",
         (profile,),
     ):
         mode = "仅全文"
@@ -276,14 +314,43 @@ def project_list(db, profile):
             mode = "继承电脑权限" if permission_mode(row) == "inherit" else "只读追问"
         if row["steer"]:
             mode += "，可追加"
+        mode += "，电脑提示词已授权" if row["epoch"] else "，电脑提示词关闭"
         print(row["project"], mode, row["cwd"])
 
 
-def require_private_terminal():
-    require(
-        sys.stdin.isatty() and sys.stdout.isatty(),
-        "请直接在交互终端中确认并查看项目验证码，不要重定向或记录输出。",
-    )
+def prompt_permission(cfg, row, enabled):
+    require(row is not None, "请先在当前项目执行 mobile enable 授权同步。")
+    if bool(row["epoch"]) == enabled:
+        print("电脑提示词已授权。" if enabled else "电脑提示词已关闭。")
+        return
+    if enabled:
+        require_private_terminal("请在交互终端核对并授权同步电脑提示词。")
+        print(f"项目「{row['project']}」仅限 {row['cwd']}，同步目标 {cfg[0]}。")
+        print("后续电脑输入将暂存在本机，与同轮回答一并同步，最多 4000 字。")
+        print("服务器管理员及可读此收件箱的设备能查看，请勿输入密钥或敏感内容。")
+        if input("确认授权请输入 PROMPTS  ") != "PROMPTS":
+            print("已取消，未修改授权。")
+            return
+    with mobile_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        require(
+            configuration() == cfg and project_row(db, profile_id(cfg), row["cwd"]) == row,
+            "项目或账户已更改，请核对后重试。",
+        )
+        if enabled:
+            db.execute("INSERT INTO prompt_grants VALUES(?,?)", (row["scope"], uuid4().hex))
+        else:
+            db.execute("DELETE FROM prompt_grants WHERE scope=?", (row["scope"],))
+    if enabled:
+        print("已授权。请确保 hooks prompts 已安装、已信任，并且手机未暂停同步。")
+    else:
+        print("已关闭本机提示词同步并清除暂存。已上传内容不受影响。")
+
+
+def require_private_terminal(
+    reason="请直接在交互终端中确认并查看项目验证码，不要重定向或记录输出。",
+):
+    require(sys.stdin.isatty() and sys.stdout.isatty(), reason)
 
 
 def mobile_project(args):
@@ -298,6 +365,8 @@ def mobile_project(args):
             db.execute("DELETE FROM projects WHERE profile=? AND cwd=?", (profile, cwd))
             print("已关闭此目录的授权。已开始的任务请在原 Codex 检查。")
             return
+    if args.operation == "prompts":
+        return prompt_permission(cfg, old, args.mode == "on")
     if args.operation == "enable":
         name = args.project.strip()
         require(
@@ -341,6 +410,8 @@ def mobile_project(args):
         print("允许向手机发起的进行中轮次追加输入。")
     if old:
         print("切换或重新授权会使旧绑定和验证码失效。请等当前任务结束后再操作。")
+        if old["epoch"]:
+            print("将同时关闭本机提示词同步，如需继续，请重新运行 mobile prompts on。")
     if not (args.operation == "permissions" and not inherit):
         confirm = "INHERIT" if inherit else "ENABLE"
         if input(f"确认授权请输入 {confirm}  ") != confirm:
@@ -625,7 +696,7 @@ class LocalCodex:
 
     def initialize(self):
         self.call(
-            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.5.0")
+            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.6.0")
         )
         self.write({"method": "initialized"})
 
@@ -756,7 +827,7 @@ def bridge(once=False, check=False):
     if check:
         code, data = api(cfg[0], "/api/version")
         require(
-            code == 200 and str(data.get("version", "")).startswith(("0.4.", "0.5.")),
+            code == 200 and str(data.get("version", "")).startswith(("0.4.", "0.5.", "0.6.")),
             "请检查云端版本与 HTTPS。",
         )
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
@@ -787,7 +858,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     for cmd in ("configure", "pair", "register", "status"):
         commands.add_parser(cmd)
-    commands.add_parser("hooks").add_argument("action", choices=["install", "rollback"])
+    commands.add_parser("hooks").add_argument(
+        "action", choices=["install", "rollback", "prompts", "prompts-rollback"]
+    )
     commands.add_parser("test").add_argument("kind", choices=list(EVENTS))
     mobile = commands.add_parser("mobile", help="当前目录的手机同步授权")
     operation = mobile.add_subparsers(dest="operation", required=True)
@@ -800,6 +873,8 @@ def main():
     )
     permissions = operation.add_parser("permissions", help="切换当前已授权项目的续聊权限")
     permissions.add_argument("mode", choices=["readonly", "inherit"])
+    prompts = operation.add_parser("prompts", help="当前项目是否同步电脑端提示词")
+    prompts.add_argument("mode", choices=["on", "off"])
     operation.add_parser("key", help="查看当前项目的手机验证码")
     operation.add_parser("disable")
     operation.add_parser("list")
@@ -823,8 +898,8 @@ def main():
         configuration()
         print("发送端配置可读，MCP 已注册 =", registered())
         entries = parse(read(HOOKS))["hooks"]
-        for event in EVENTS.values():
-            print(event, "配置数 =", entries[event].count(group(event)))
+        for event in (*EVENTS.values(), *PROMPT_EVENTS):
+            print(event, "配置数 =", entries.get(event, []).count(group(event)))
         print("仅核对本机文件，信任和启用状态请在 /hooks 查看。")
     else:
         event = EVENTS[args.kind]

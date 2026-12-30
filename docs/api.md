@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.5.0"}`。v0.5 兼容 v0.2 至 v0.4 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.6.0"}`。v0.6 兼容 v0.2 至 v0.5 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -78,6 +78,29 @@
 | GET `/api/preferences?mobile=1` | 会话偏好。POST 到原偏好接口时增加 `action=mobile`，传回含 revision 的整份设置。与六类通知的保存版本独立 |
 | GET `/api/inbox` | 默认未归档，传 `archived=1` 查看已归档，或按 `device` 和 `session` 一同筛选历史。每次最多 200 条。传 `id` 仅取该项及 `full_text` |
 | POST `/api/preferences` | 传 `action=mark`、消息 `id`、`read` 和／或 `archived` 更新标记 |
+
+### v0.6 设备、项目与对话
+
+以下查询都使用手机令牌，只能读取当前账户保留期内的消息。旧版 `GET /api/inbox` 和 `?id=消息编号` 继续可用。
+
+- `GET /api/inbox?catalog=1` 保留原有 `items` 和元数据，额外返回按最近活动降序排列的 `catalog`。目录覆盖保留期内带有 `session` 的会话，不受收件箱 200 条消息的限制。全部消息都已归档的会话从目录隐藏。没有会话代号的普通通知仍在收件箱。
+- 每个目录项按 `device`、`project`、`session` 识别，原始发送令牌（`device=owner`）额外按 `source` 区分电脑。展示名称 `device_name` 取设备当前配对名，未配对或已解绑时使用消息来源 `source`。同名设备不能合并。项目缺失时 `project` 为空字符串。
+- `id` 是最新消息编号，`title` 优先使用自定义名称，默认取保留期内首轮回答的摘要首行。`body` 预览最近消息或手机输入，`created_at` 取最近活动时间。`count` 统计最终回答数，`unread` 仅统计未归档的未读消息。`permission_mode` 和 `state` 对应最近一轮回答的权限与主追问状态，未追问时 `state` 为 null。目录项不含全文和签名。
+- `GET /api/inbox?chat=1&device=...&project=...&session=...` 需要同时传入上述三个标识，使用 URL 参数编码。`device=owner` 时请加 `source`，缺少来源且匹配多个对话时返回 409。顶层 `conversation` 返回该对话当前的目录项，记录已清空时为 null。`items` 按消息入库顺序从新到旧排列，包含已归档上下文、每轮可用的 `full_text` 以及手机输入 `followup` 和 `followup.steers`。同一会话中的权限提醒等消息保留原类别。没有上传的电脑端提示词无法从此接口还原。
+- 顶层 `cutoff` 是保留期起点的 Unix 秒数，刷新时客户端丢弃早于或等于该时间的已缓存记录。每页最多 20 条，`full_text` 合计最多 120,000 字符。若顶层 `has_more` 为 true，保留当前查询参数并加上 `before`，值为本页最后一条消息的 `id`。下一页不重复该条消息。游标不属于本对话或已过保留期时返回 404，请重新加载最新一页。单独查询不改变已读标记。手机界面在消息进入视野后使用 `action=mark`。
+
+### v0.6 对话管理与任务状态
+
+- 手机向 `POST /api/preferences` 提交 `{"action":"organize","id":"目录项的消息 UUID","title":"新名称"}`。服务器根据实际消息确定账户内的设备、项目和对话。消息已清理或不属于当前账户时返回 404。
+- 每次只改一项。可选字段为 `title`（去掉首尾空白后最多 48 个可打印字符，空字符串恢复默认）、`pinned`（对话置顶）、`project_pinned`（项目置顶）、`prompt_sync`（允许接收本机已授权的电脑输入）。后三项为布尔值。项目设置仅适用于同一台电脑的这个项目。目录项和 `conversation` 都包含这些布尔值、`custom_title`（默认空字符串）以及本机最近上报的 `prompt_allowed`（默认 false）。客户端可按置顶标记分组展示。
+- `task` 是最近任务的显示状态。手机追问依次为 `queued`、`received`、`running`，终态为 `completed`、`failed` 或 `expired`。电脑端开始和中断分别显示 `running` 和 `failed`，收到最终回答显示 `completed`。等待权限审批显示 `approval`。运行或审批超过 10 分钟没有新状态则显示 `unknown`，请在电脑端核对。显示状态不改变原有追问的有效期，也不会自动重试或批准操作。
+- 电脑端可向 `POST /api/messages` 提交 `action=activity`，包含该轮最终回答的 UUID v4 `id`、`project`、`session`、`source`、`prompt_allowed`、`state`（`running` 或 `interrupted`），可携带 Unix 秒数 `started_at`，不接受提示词。仅更新已有对话的活动记录，不生成消息或新的回复目标。首次同步消息前不会出现临时目录项。电脑端运行或等待审批期间不能新建竞争的追问，已在运行的手机任务仍按原有规则处理补充说明。
+
+### v0.6 电脑端输入同步
+
+- 发送端查询 `action=policy` 时增加 `source`，服务端会额外返回 `supports_prompts=true` 与 `prompt_sync`。后者要求全文同步开启且手机没有暂停该项目。手机的项目开关默认允许接收，但电脑本机默认关闭发送，手机无法代替本机授权。未收到服务器明确支持时不发送电脑输入。
+- 电脑本机发起的 `stop` 消息可报告 `prompt_allowed`。仅在本机授权、服务器允许且同时同步回答正文时附带 `desktop_prompt`（1 至 4,000 字符），可用布尔值 `prompt_truncated` 标记截断。手机发起的 `job_id` 回合不接收这些字段。服务端写入前再次检查同步开关，暂停期间丢弃在途输入。
+- 电脑输入仅随聊天详情 `items` 返回，不进入推送、摘要、目录、普通收件箱或单条详情。未同步时 `desktop_prompt` 为 null。暂停不删除历史，恢复也不补传过去的输入。输入随对应回答过期，重命名和置顶随对应历史清空。为避免自动恢复上传，服务端保留暂停设置，仅使用账户、设备、来源和项目组合的哈希值标识该范围。
 
 ### 会话往返
 

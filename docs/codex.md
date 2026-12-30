@@ -4,7 +4,9 @@
 
 已经注册旧客户端时，请先按[迁移指南](upgrade.md)确认原安装。下列步骤用于新安装。
 
-**v0.5 手机续聊。** 在确认 Stop Hook 后，按[手机续聊指南](mobile-client.md)选择只同步全文、只读追问或继承当前 Codex 会话权限。同学邀请或为新机器单独发放令牌时，按[设备配对](sharing.md)将 `configure` 换成 `pair`。
+**v0.6 手机续聊。** 在确认 Stop Hook 后，按[手机续聊指南](mobile-client.md)选择只同步全文、只读追问或继承当前 Codex 会话权限。同学邀请或为新机器单独发放令牌时，按[设备配对](sharing.md)将 `configure` 换成 `pair`。
+
+电脑端任务开始和中断可按需[单独启用附加 Hook](mobile-client.md)。同步电脑输入还需在具体项目目录授权。已安装附加 Hook 时，先用 `hooks prompts-rollback` 还原这两项，再回滚普通提醒 Hook。
 
 ## 1. 准备
 

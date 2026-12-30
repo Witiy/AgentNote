@@ -13,6 +13,7 @@ Flag = Annotated[bool, Field(strict=True)]
 PermissionMode = Literal["readonly", "inherit"]
 KeyID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{24}$")]
 Proof = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Source = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
 MAX_TEXT = 120_000
 
 
@@ -23,7 +24,7 @@ class Strict(BaseModel):
 class Message(Strict):
     id: UUID4
     kind: Literal["notify", "ask"]
-    source: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
+    source: Source
     title: Short
     body: Text
     options: list[Short] = Field(default_factory=list, max_length=6)
@@ -38,6 +39,9 @@ class Message(Strict):
     job_id: UUID4 | None = None
     permission_mode: PermissionMode = "readonly"
     key_id: KeyID | None = None
+    prompt_allowed: Flag | None = None
+    desktop_prompt: str | None = Field(default=None, min_length=1, max_length=4000)
+    prompt_truncated: Flag | None = None
 
     @model_validator(mode="after")
     def validate_message(self):
@@ -55,6 +59,17 @@ class Message(Strict):
             raise ValueError("继承权限需要可回复的正文及项目验证码标识")
         if self.permission_mode != "inherit" and "key_id" in self.model_fields_set:
             raise ValueError("只读消息不接收验证码标识")
+        if {"prompt_allowed", "desktop_prompt", "prompt_truncated"} & self.model_fields_set:
+            if self.category != "stop" or self.job_id or not self.session or not self.project:
+                raise ValueError("仅桌面端有项目和会话的回合可上报输入设置")
+            if self.desktop_prompt is not None and not (
+                self.prompt_allowed
+                and (self.full_text or self.chunks)
+                and self.desktop_prompt.strip()
+            ):
+                raise ValueError("同步电脑输入需要本机授权和回答正文")
+            if self.prompt_truncated is not None and not self.desktop_prompt:
+                raise ValueError("截断标记需要输入正文")
         if self.full_text or self.chunks or self.job_id or self.can_reply:
             if self.category != "stop" or not self.session or not self.project:
                 raise ValueError("仅有确切来源的最终答复可关联会话")
@@ -106,8 +121,38 @@ class Receipt(Strict):
 
 class Policy(Strict):
     action: Literal["policy"]
+    source: Source | None = None
     project: Project
     job_id: UUID4 | None = None
+
+
+class Activity(Strict):
+    action: Literal["activity"]
+    id: UUID4
+    project: Project
+    session: Session
+    source: Source
+    prompt_allowed: Flag
+    state: Literal["running", "interrupted"]
+    started_at: int | None = Field(default=None, ge=0, lt=2**53, strict=True)
+
+
+class Organize(Strict):
+    action: Literal["organize"]
+    id: UUID4
+    title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=48)] | None = None
+    pinned: Flag | None = None
+    project_pinned: Flag | None = None
+    prompt_sync: Flag | None = None
+
+    @model_validator(mode="after")
+    def one_change(self):
+        fields = self.model_fields_set - {"id", "action"}
+        if len(fields) != 1 or getattr(self, next(iter(fields))) is None:
+            raise ValueError("每次仅更新一项")
+        if self.title and not self.title.isprintable():
+            raise ValueError("对话标题需要可打印字符")
+        return self
 
 
 class Rule(Strict):

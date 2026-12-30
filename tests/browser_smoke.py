@@ -316,6 +316,323 @@ def permission_smoke(page):
     assert not errors, errors
 
 
+def post_api(http, origin, path, token, **data):
+    req = Request(
+        origin + "/api/" + path,
+        data=json.dumps(data).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
+    )
+    with http.open(req, timeout=5) as response:
+        return json.load(response)
+
+
+def check_widths(page):
+    for width in (320, 390, 760, 390):
+        page.set_viewport_size(dict(width=width, height=844))
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def directory_smoke(page, origin, tokens, http):
+    """Two senders can have both the same project label and the same session ID."""
+    code = post_api(
+        http, origin, "preferences", tokens["phone"], action="pair", role="agent", name="Laptop"
+    )["code"]
+    laptop = post_api(http, origin, "messages", code, action="exchange")["token"]
+    session = "z" * 24
+
+    def publish(sender, project, sid, title, body):
+        return post_api(
+            http,
+            origin,
+            "messages",
+            sender,
+            id=str(uuid4()),
+            kind="notify",
+            category="stop",
+            source="Workstation",
+            project=project,
+            session=sid,
+            title="Codex 已回复",
+            body=title,
+            full_text=body,
+            can_reply=True,
+        )["id"]
+
+    # Stress the actual per-page text limit without exceeding the per-message wire limit.
+    ids = [
+        publish(laptop, "演示项目", session, f"记录 {i}", f"记录 {i}\n\n" + "work " * 5400)
+        for i in range(6)
+    ]
+    publish(tokens["agent"], "演示项目", session, "工作站检查", "工作站检查正文")
+    publish(tokens["agent"], "演示项目", "y" * 24, "另一会话", "另一会话正文")
+    target = publish(tokens["agent"], "另一项目", "x" * 24, "最新结果", "最新结果正文")
+    errors = []
+    page.set_default_timeout(8000)
+    page.on("pageerror", lambda err: errors.append(err))
+    page.add_init_script(MOCK_BROWSER)
+    page.goto(origin)
+    page.fill("#token", tokens["phone"])
+    page.click("#loginSubmit")
+    page.wait_for_selector("#directory #deviceRows .device-row")
+    assert page.locator("#deviceRows .device-row").count() == 2
+    assert page.locator("#recentRows .session-row").count() > 0
+    assert not page.locator("#cards article:visible").count()
+    check_widths(page)
+    page.click("#searchToggle")
+    page.fill("#search", "另一会话")
+    page.wait_for_selector('#sessionRows .session-row:has-text("另一会话")')
+    assert page.locator("#sessionRows .session-row").count() == 1
+    page.fill("#search", "not-a-matching-conversation")
+    page.wait_for_selector("#dirEmpty")
+    assert not page.locator("#directory .session-row:visible").count()
+    page.click("#searchClose")
+    page.locator("#deviceRows .device-row", has_text="Laptop").click()
+    page.wait_for_selector("#projectRows .project-row")
+    assert page.locator("#projectRows .project-row").count() == 1
+    page.click("#projectRows .project-row")
+    page.wait_for_selector("#sessionRows .session-row")
+    assert page.locator("#sessionRows .session-row").count() == 1
+    page.click("#sessionRows .session-row")
+    page.wait_for_selector("#older")
+    assert 0 < page.locator("article.turn").count() < len(ids)
+    assert "工作站检查" not in page.inner_text("#cards")
+    page.click("#threadTitle")
+    assert page.is_visible("#threadNumber")
+    assert session[-6:] in page.inner_text("#threadNumber")
+    check_widths(page)
+    page.click("#threadTitle")
+    assert page.is_hidden("#threadNumber")
+    page.fill("#composer textarea", "笔记本的草稿")
+    page.click("#older")
+    page.wait_for_selector(f'article.turn[data-id="{ids[0]}"]')
+    assert page.locator("article.turn").evaluate_all("xs=>xs.map(x=>x.dataset.id)") == ids
+    assert page.is_hidden("#older")
+    with page.expect_response(lambda r: "chat=1" in r.url):
+        page.click("#chatRefresh")
+    assert page.locator("article.turn").evaluate_all("xs=>xs.map(x=>x.dataset.id)") == ids
+    assert page.input_value("#composer textarea") == "笔记本的草稿"
+    assert page.locator("#composer form.continue").count() == 1
+    page.click("#exitThread")
+    page.wait_for_selector("#sessionRows .session-row")
+    page.click("#dirBack")
+    page.wait_for_selector("#projectRows .project-row")
+    page.click("#dirBack")
+    page.locator("#deviceRows .device-row", has_text="Workstation").click()
+    page.wait_for_selector("#projectRows .project-row")
+    assert page.locator("#projectRows .project-row").count() == 2
+    page.locator("#projectRows .project-row", has_text="演示项目").click()
+    page.wait_for_selector("#sessionRows .session-row")
+    assert page.locator("#sessionRows .session-row").count() == 2
+    page.locator("#sessionRows .session-row", has_text="工作站检查").click()
+    page.wait_for_selector("#composer textarea")
+    assert "工作站检查正文" in page.inner_text("#cards")
+    assert page.locator("article.turn").count() == 1
+    assert page.input_value("#composer textarea") == ""
+    # A fresh desktop answer must not silently move a half-written reply to a new turn.
+    page.fill("#composer textarea", "只适用于旧回复")
+    newer = publish(tokens["agent"], "演示项目", session, "结果更新", "更新后的正文")
+    page.click("#chatRefresh")
+    page.wait_for_selector(f'article.turn[data-id="{newer}"]')
+    assert page.input_value("#composer textarea") == ""
+    assert "只适用于旧回复" in page.inner_text("#cards")
+    assert page.locator("#composer form.continue:visible").count() == 1
+    page.click("#exitThread")
+    page.wait_for_selector("#sessionRows .session-row")
+    page.click("#dirBack")
+    page.wait_for_selector("#projectRows .project-row")
+    page.click("#dirBack")
+    page.locator("#recentRows .session-row", has_text="最新结果").click()
+    page.wait_for_selector(f'article.turn[data-id="{target}"]')
+    page.fill("#composer textarea", "继续处理")
+    with page.expect_response("**/api/questions/" + target + "/reply") as response:
+        page.click("#composer .solid")
+    assert response.value.ok
+    page.wait_for_selector('#cards .user-message:has-text("继续处理")')
+    page.wait_for_selector('#threadBar .task-status[data-state="queued"]')
+    assert not page.locator("#composer form.continue:visible").count()
+    job = post_api(http, origin, "messages", tokens["agent"], action="claim", sessions=["x" * 24])[
+        "job"
+    ]
+    assert job["parent_id"] == target and job["text"] == "继续处理"
+    assert job["permission_mode"] == "readonly"
+    page.click("#chatRefresh")
+    page.wait_for_selector('#threadBar .task-status[data-state="received"]')
+    post_api(
+        http,
+        origin,
+        "messages",
+        tokens["agent"],
+        action="receipt",
+        id=job["id"],
+        status="failed",
+        error="任务已取消",
+    )
+    page.click("#chatRefresh")
+    page.wait_for_selector('#threadBar .task-status[data-state="failed"]')
+    assert "任务已取消" in page.inner_text("#cards")
+    page.click("#exitThread")
+    page.wait_for_selector("#deviceRows .device-row")
+    page.click("#openInbox")
+    page.wait_for_selector("#tabs")
+    page.click("#openDirectory")
+    page.wait_for_selector("#deviceRows .device-row")
+    # A push for a standalone notice must leave the directory and load its fresh card.
+    notice = post_api(
+        http,
+        origin,
+        "messages",
+        tokens["agent"],
+        id=str(uuid4()),
+        kind="notify",
+        source="Workstation",
+        title="独立提醒",
+        body="无需进入对话。",
+    )
+    page.evaluate("id => window.openNotice({data:{reload:true,id}})", notice["id"])
+    page.wait_for_selector(f'article.focused[data-id="{notice["id"]}"]')
+    assert page.is_hidden("#directory")
+    assert not errors, errors
+
+
+def organization_smoke(page, origin, tokens, http):
+    """Exercise the phone controls and desktop events against the real API."""
+
+    def send(**data):
+        return post_api(http, origin, "messages", tokens["agent"], **data)
+
+    def manage(group, name):
+        page.locator(f"#{group} .dir-item", has_text=name).locator(".more").click()
+        page.wait_for_selector("#manageDialog")
+
+    def apply(selector, **change):
+        # The sheet closes before the refreshed directory or conversation arrives.
+        with (
+            page.expect_response(
+                lambda r: (
+                    urlsplit(r.url).path == "/api/preferences"
+                    and r.request.method == "POST"
+                    and r.request.post_data_json.get("action") == "organize"
+                )
+            ) as result,
+            page.expect_response(lambda r: urlsplit(r.url).path == "/api/inbox") as refreshed,
+        ):
+            page.click(selector)
+        assert result.value.ok and refreshed.value.ok
+        refreshed.value.finished()
+        payload = result.value.request.post_data_json
+        assert payload == dict(action="organize", id=payload["id"], **change)
+        page.wait_for_selector("#manageDialog", state="hidden")
+
+    def refresh(state):
+        page.click("#chatRefresh")
+        page.wait_for_selector(f'#threadBar .task-status[data-state="{state}"]')
+
+    project = "资料整理"
+    scope = dict(project=project, source="Workstation", session="z" * 24)
+    answer = dict(kind="notify", category="stop", title="回合结束", can_reply=True)
+    prompt = "桌面输入 <img src=x onerror=alert(1)>\n**保留原文**"
+    send(
+        **scope,
+        **answer,
+        id=str(uuid4()),
+        body="第一轮",
+        full_text="**已整理**",
+        prompt_allowed=True,
+        desktop_prompt=prompt,
+        prompt_truncated=False,
+    )
+    send(
+        **answer,
+        source=scope["source"],
+        project="未授权",
+        session="y" * 24,
+        id=str(uuid4()),
+        body="普通会话",
+        full_text="没有电脑输入。",
+    )
+
+    errors = []
+    page.on("pageerror", lambda err: errors.append(err))
+    page.on("dialog", lambda dialog: dialog.accept())
+    page.set_default_timeout(8000)
+    page.goto(origin)
+    page.fill("#token", tokens["phone"])
+    page.check("#remember")
+    page.click("#loginSubmit")
+    page.wait_for_selector('#recentRows .session-row .task-status[data-state="completed"]')
+    assert "桌面输入" not in page.inner_text("#directory")
+    page.click("#deviceRows .device-row")
+    manage("projectRows", "未授权")
+    page.wait_for_selector("#promptSetup")
+    assert page.is_hidden("#promptToggle") or page.is_disabled("#promptToggle")
+    page.click("#closeManage")
+    manage("projectRows", project)
+    check_widths(page)
+    apply("#pinToggle", project_pinned=True)
+    page.wait_for_selector("#projectRows .dir-item.pinned")
+    assert project in page.locator("#projectRows .project-row").first.inner_text()
+    for value in (False, True):
+        manage("projectRows", project)
+        assert page.get_attribute("#promptToggle", "aria-checked") == str(not value).lower()
+        apply("#promptToggle", prompt_sync=value)
+        policy = send(action="policy", project=project, source=scope["source"])
+        assert policy["prompt_sync"] is value
+
+    page.locator("#projectRows .project-row", has_text=project).click()
+    manage("sessionRows", "第一轮")
+    page.fill("#renameTitle", "   ")
+    page.click("#saveTitle")
+    page.wait_for_selector("#organizeError")
+    title = "项目周报 · 初稿"
+    page.fill("#renameTitle", title)
+    apply("#saveTitle", title=title)
+    manage("sessionRows", title)
+    apply("#pinToggle", pinned=True)
+    page.wait_for_selector("#sessionRows .dir-item.pinned")
+    page.reload()
+    page.wait_for_selector("#pinnedRows .project-row")
+    page.wait_for_selector("#pinnedRows .session-row")
+    assert title in page.inner_text("#pinnedRows")
+    assert title not in page.inner_text("#recentRows")
+    page.click("#pinnedRows .session-row")
+    page.wait_for_selector("#cards .desktop-prompt")
+    assert title == page.inner_text("#threadName")
+    timeline = page.locator("#cards .desktop-prompt, #cards .agent-text").all_text_contents()
+    assert len(timeline) == 2 and prompt in timeline[0] and "已整理" in timeline[1]
+    assert not page.locator(".desktop-prompt img, .desktop-prompt strong").count()
+    check_widths(page)
+
+    turn = str(uuid4())
+    send(**scope, action="activity", id=turn, state="running", prompt_allowed=True)
+    refresh("running")
+    assert page.is_hidden("#composer textarea") or page.is_disabled("#composer textarea")
+    send(
+        **scope,
+        id=str(uuid4()),
+        kind="notify",
+        category="permission",
+        title="需要权限",
+        body="请在设备上确认。",
+    )
+    refresh("approval")
+    send(**scope, **answer, id=turn, body="完成", full_text="第二轮结果", prompt_allowed=True)
+    refresh("completed")
+    assert title == page.inner_text("#threadName")
+    assert page.locator("#cards .desktop-prompt").count() == 1
+    assert page.locator("#composer form.continue").count() == 1
+    page.click("#threadMore")
+    apply("#resetTitle", title="")
+    page.wait_for_selector('#threadName:has-text("第一轮")')
+    page.click("#threadMore")
+    apply("#pinToggle", pinned=False)
+    page.click("#exitThread")
+    page.wait_for_selector('#recentRows .session-row:has-text("第一轮")')
+    manage("pinnedRows", project)
+    apply("#pinToggle", project_pinned=False)
+    page.wait_for_selector("#pinnedRows .dir-item", state="hidden")
+    assert not errors, errors
+
+
 def conversation_smoke(page, origin, tokens, http):
     def check_proof(job, action, running_id=""):
         payload = json.dumps(
@@ -334,23 +651,16 @@ def conversation_smoke(page, origin, tokens, http):
         assert job["proof"] == hmac.new(CODE.encode(), payload.encode(), "sha256").hexdigest()
 
     def send(**data):
-        req = Request(
-            origin + "/api/messages",
-            data=json.dumps(data).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": "Bearer " + tokens["agent"],
-            },
-        )
-        with http.open(req, timeout=5) as response:
-            return json.load(response)
+        return post_api(http, origin, "messages", tokens["agent"], **data)
 
     def post(project, session, **kwargs):
         text = (
             "## 测试报告\n共通过 **10 项** 检查。\n"
             "| 项目 | 结果 |\n| --- | --- |\n| 页面 | 通过 |\n"
             "\x60\x60\x60text\n" + "unbroken" * 180 + "\n\x60\x60\x60\n"
-            "<img src=x onerror=alert(1)>"
+            "<img src=x onerror=alert(1)>\n"
+            "### 后续\n1. **第一项**\n2. 第二项\n   - 子项\n\n---\n\n> 提醒\n> 第二行\n\n"
+            "| 项目 | 结果 |\n| :--- | ---: |\n| A\\|B | 12 |"
         )
         return send(
             id=str(uuid4()),
@@ -366,11 +676,6 @@ def conversation_smoke(page, origin, tokens, http):
             **kwargs,
         )
 
-    def check_widths():
-        for width in (320, 390, 760, 390):
-            page.set_viewport_size(dict(width=width, height=844))
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-
     sid = "a" * 24
     post("Project A", "b" * 24)
     start = post("Project B", sid, **INHERIT)
@@ -383,7 +688,9 @@ def conversation_smoke(page, origin, tokens, http):
     page.fill("#token", tokens["phone"])
     page.check("#remember")
     page.click("#loginSubmit")
-    page.wait_for_selector("#quickState")
+    page.wait_for_selector("#directory")
+    page.click("#openInbox")
+    page.wait_for_selector("#tabs")
     assert page.inner_text(".permission-mode.readonly") == "只读"
     page.select_option("#project", "Project B")
     assert page.locator("article:visible").count() == 1
@@ -391,16 +698,16 @@ def conversation_smoke(page, origin, tokens, http):
     page.click("article:visible .expand")
     page.wait_for_selector(".markdown code")
     assert page.locator(".markdown img").count() == 0
-    assert page.locator(".markdown table tbody tr").count() == 1
+    assert page.locator(".markdown table tbody tr").count() == 2
     assert len(page.inner_text(".markdown code")) > 1000
-    check_widths()
+    check_widths(page)
     page.click("article:visible .respond")
     text = '我的问题 "1"\n继续 👍'
     page.fill("article:visible textarea", text)
     assert "审批" in page.inner_text("article:visible .permission-note")
     assert page.inner_text("article:visible .continue .solid") == "按电脑权限发送"
-    check_widths()
-    with page.expect_response(lambda r: r.url == origin + "/api/inbox"):
+    check_widths(page)
+    with page.expect_response(lambda r: urlsplit(r.url).path == "/api/inbox"):
         page.click("#refresh")
     assert page.input_value("article:visible textarea") == text
     code = page.locator("article:visible .project-verify input")
@@ -430,30 +737,49 @@ def conversation_smoke(page, origin, tokens, http):
     check_proof(job, "continue")
     send(action="receipt", id=job["id"], status="running", steerable=True)
     page.reload()
+    page.wait_for_selector("#openInbox")
+    if page.is_visible("#directory"):
+        page.click("#openInbox")
     page.wait_for_selector(".receipt.running")
     page.select_option("#project", "Project B")
-    page.click("article:visible .respond")
-    page.fill("article:visible textarea", "补充要求")
-    assert page.inner_text("article:visible .continue .solid") == "按电脑权限补充"
-    page.wait_for_selector("article:visible .continue .solid:enabled")
-    assert page.is_hidden("article:visible .project-verify")
-    page.click("article:visible .continue .solid")
-    page.wait_for_selector(".receipt.queued")
+    page.click("article:visible .history")
+    page.wait_for_selector("#composer .continue textarea")
+    page.wait_for_selector('#threadBar .task-status[data-state="running"]')
+    page.fill("#composer textarea", "补充要求")
+    assert page.inner_text("#composer .continue .solid") == "按电脑权限补充"
+    page.wait_for_selector("#composer .continue .solid:enabled")
+    assert page.is_hidden("#composer .project-verify")
+    page.click("#composer .continue .solid")
+    page.wait_for_selector('#cards .user-message:has-text("补充要求")')
     steer = send(action="claim", sessions=[sid], running_id=job["id"])["job"]
     assert steer["text"] == "补充要求" and steer["permission_mode"] == "inherit"
     check_proof(steer, "steer", job["id"])
     send(action="receipt", id=steer["id"], status="completed")
-    post("Project B", sid, job_id=job["id"], **INHERIT)
-    page.click("#refresh")
-    page.wait_for_selector(".next-turn")
-    page.locator("article:visible .history").first.click()
-    page.wait_for_selector("#exitThread")
-    page.wait_for_selector("article .next-turn")
-    assert page.locator("article:visible").count() == 2
-    assert page.locator("article:visible .permission-mode.inherit").count() == 2
-    assert page.locator("article:visible .respond").count() == 1
+    result = post("Project B", sid, job_id=job["id"], **INHERIT)
+    page.click("#chatRefresh")
+    page.wait_for_selector(f'article.turn[data-id="{result["id"]}"]')
+    assert page.locator("article.turn").evaluate_all("xs=>xs.map(x=>x.dataset.id)") == [
+        start["id"],
+        result["id"],
+    ]
+    timeline = page.locator("#cards .agent-text, #cards .user-message").all_text_contents()
+    assert len(timeline) == 4
+    assert "测试报告" in timeline[0] and text in timeline[1]
+    assert "补充要求" in timeline[2] and "测试报告" in timeline[3]
+    assert page.locator("#threadBar .permission-mode.inherit").count() == 1
+    assert page.locator("#composer .continue:visible").count() == 1
+    assert page.is_hidden("#composer .project-verify")
+    latest = page.locator("article.turn .agent-text .markdown").last
+    assert latest.locator("ol > li").count() == 2
+    assert latest.locator("ol ul li").count() == 1
+    assert latest.locator("hr").count() == 1
+    assert latest.locator("table").last.locator("tbody td").first.inner_text() == "A|B"
+    assert latest.locator(".code-block .copy").count() == 1
+    assert not latest.locator("img").count()
+    check_widths(page)
     page.click("#exitThread")
     page.wait_for_selector("article.focused")
+    page.wait_for_selector("article .next-turn")
     page.locator("article:visible .archive").first.click()
     page.wait_for_selector('#message:has-text("已移至归档")')
     page.click("#archived")
@@ -470,7 +796,7 @@ def conversation_smoke(page, origin, tokens, http):
     page.locator(".rule select").first.select_option("push")
     page.click("#saveMobile")
     page.wait_for_selector('#message:has-text("已保存会话设置")')
-    check_widths()
+    check_widths(page)
     page.click("#account summary")
     page.wait_for_selector("#accountData .account-name")
     page.fill('input[placeholder="新用户名称"]', "Guest")
@@ -478,13 +804,17 @@ def conversation_smoke(page, origin, tokens, http):
     page.wait_for_selector("#codeResult")
     code = page.locator("#codeResult pre").text_content()
     assert code.startswith("an_invite_")
-    check_widths()
+    check_widths(page)
     page.click("#logout")
     page.wait_for_selector("#intro")
     assert page.evaluate("keyTransaction(store => store.count())") == 0
     page.fill("#token", code)
     page.click("#loginSubmit")
     page.click("#continueLogin")
+    page.wait_for_selector("#openInbox")
+    if page.is_visible("#directory"):
+        assert not page.locator("#directory .session-row").count()
+        page.click("#openInbox")
     page.wait_for_selector("#empty")
     assert not page.locator("article").count()
     page.click("#settings")
@@ -498,7 +828,7 @@ def conversation_smoke(page, origin, tokens, http):
     assert not errors, errors
 
 
-def loopback(page):
+def loopback(page, check=None):
     http = build_opener(ProxyHandler({}))
     with TemporaryDirectory() as tmp, socket.socket() as sock:
         env = dict(
@@ -546,7 +876,7 @@ def loopback(page):
                 time.sleep(0.1)
             else:
                 raise RuntimeError("Loopback service unavailable")
-            conversation_smoke(page, origin, tokens, http)
+            (check or conversation_smoke)(page, origin, tokens, http)
         finally:
             proc.terminate()
             proc.wait(timeout=10)
@@ -573,9 +903,12 @@ def main():
             if args.conversations or all(
                 importlib.util.find_spec(name) for name in ("fastapi", "uvicorn", "pywebpush")
             ):
+                loopback(context.new_page(), directory_smoke)
+                loopback(context.new_page(), organization_smoke)
                 loopback(context.new_page())
                 print(
-                    "PASS loopback full text, conversation, steering, archive, invites and pairing"
+                    "PASS loopback directory, pins, rename, prompt sync, status, chat, pagination, "
+                    "full text, steering, archive, invites and pairing"
                 )
         finally:
             browser.close()

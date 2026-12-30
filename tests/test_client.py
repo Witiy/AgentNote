@@ -127,6 +127,33 @@ class ClientTests(unittest.TestCase):
             )
             self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"{}\n", b""))
 
+    def test_optional_prompt_hooks_restore_existing_install(self):
+        with self.assertRaises(common.AgentNoteError):
+            manage.hooks("prompts")
+        manage.hooks("install")
+        previous = manage.HOOKS.read_bytes()
+        saved = manage.BACKUP.read_bytes()
+        for _ in range(2):
+            manage.hooks("prompts")
+            manage.hooks("install")
+            entries = manage.parse(manage.HOOKS.read_bytes())["hooks"]
+            for event in (*manage.EVENTS.values(), *manage.PROMPT_EVENTS):
+                self.assertEqual(entries[event], [manage.group(event)])
+                self.assertTrue(entries[event][0]["hooks"][0]["async"])
+            self.assertEqual(entries["Interrupt"][0]["hooks"][0]["timeout"], 3)
+            self.assertEqual(manage.BACKUP.read_bytes(), saved)
+        with self.assertRaises(common.AgentNoteError):
+            manage.hooks("rollback")
+        raw = manage.HOOKS.read_bytes()
+        manage.HOOKS.write_bytes(raw + b" ")
+        with self.assertRaises(common.AgentNoteError):
+            manage.hooks("prompts-rollback")
+        manage.HOOKS.write_bytes(raw)
+        manage.hooks("prompts-rollback")
+        self.assertEqual(previous, manage.HOOKS.read_bytes())
+        manage.hooks("rollback")
+        self.assertFalse(manage.HOOKS.exists())
+
     def test_fixed_notification_and_independent_approvals(self):
         sent = []
 

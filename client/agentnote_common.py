@@ -194,6 +194,7 @@ def mobile_db(create=False):
     try:
         with db:
             db.execute("PRAGMA foreign_keys = ON")
+            db.execute("PRAGMA secure_delete = ON")
             if create:
                 db.executescript("""
                     CREATE TABLE IF NOT EXISTS projects (
@@ -214,6 +215,19 @@ def mobile_db(create=False):
             db.execute("""CREATE TABLE IF NOT EXISTS inherited_grants (
                 scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
                 project_key TEXT NOT NULL)""")
+            # Prompt sharing is independent of write / reply permissions. An
+            # off-on cycle mints a new grant, so an in-flight hook cannot reuse it.
+            db.execute("""CREATE TABLE IF NOT EXISTS prompt_grants (
+                scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
+                epoch TEXT UNIQUE NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS prompt_turns (
+                epoch TEXT REFERENCES prompt_grants(epoch) ON DELETE CASCADE,
+                session TEXT, turn TEXT, stamp INTEGER NOT NULL,
+                prompt TEXT, truncated INTEGER, PRIMARY KEY(epoch,session,turn))""")
+            stale = (int(time.time()) - 3600,)
+            if db.execute("SELECT 1 FROM prompt_turns WHERE stamp<=? LIMIT 1", stale).fetchone():
+                db.execute("DELETE FROM prompt_turns WHERE stamp<=?", stale)
+                db.commit()
             yield db
     finally:
         db.close()
@@ -221,8 +235,9 @@ def mobile_db(create=False):
 
 def project_row(db, profile, cwd):
     return db.execute(
-        """SELECT p.*, i.project_key FROM projects p
-           LEFT JOIN inherited_grants i USING(scope) WHERE profile=? AND cwd=?""",
+        """SELECT p.*, i.project_key, g.epoch FROM projects p
+           LEFT JOIN inherited_grants i USING(scope)
+           LEFT JOIN prompt_grants g USING(scope) WHERE profile=? AND cwd=?""",
         (profile, cwd),
     ).fetchone()
 
