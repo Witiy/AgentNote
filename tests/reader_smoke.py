@@ -3,9 +3,14 @@
 import argparse
 import base64
 import hashlib
+import json
 import os
 import sys
+import threading
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -21,6 +26,58 @@ E --> F["分布"]
 E --> G["预测值"]
 style F fill:#d4edda
 style G fill:#fff3cd"""
+
+
+def restricted_gateway(case):
+    """Use a real, path-restricted loopback gateway for both Bridge and the browser."""
+    upstream = urlsplit(case.url)
+    actions, scripts = set(), set()
+
+    class Gateway(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if url.path.startswith("/api/") and url.path not in {
+                "/api/inbox",
+                "/api/messages",
+                "/api/preferences",
+                "/api/version",
+            }:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            conn = HTTPConnection("127.0.0.1", upstream.port, timeout=5)
+            try:
+                conn.request(self.command, self.path, body, dict(self.headers))
+                reply = conn.getresponse()
+                if reply.status == 200:
+                    if body:
+                        actions.add((url.path, json.loads(body).get("action")))
+                    if url.path == "/api/version":
+                        scripts.update(parse_qs(url.query).get("asset", []))
+                self.send_response_only(reply.status)
+                for name, value in reply.getheaders():
+                    if name.lower() not in {"connection", "transfer-encoding"}:
+                        self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(reply.read())
+            finally:
+                conn.close()
+
+        do_POST = do_GET
+
+    proxy = case.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Gateway))
+    worker = threading.Thread(target=proxy.serve_forever, daemon=True)
+    worker.start()
+    case.addCleanup(worker.join, 3)
+    case.addCleanup(proxy.shutdown)
+    case.url = f"http://127.0.0.1:{proxy.server_port}"
+    case.store()
+    return actions, scripts
 
 
 def documents(browser, example):
@@ -55,21 +112,45 @@ def documents(browser, example):
         page.close()
 
 
-def test_reader(page, case, plot, pdf, output, graph=FLOW):
+def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
     def snap(key):
         if output:
             output.mkdir(exist_ok=True, parents=True)
             page.screenshot(path=output / (key + ".png"))
             page.screenshot(path=output / (key + "-small.png"), scale="css")
 
+    def media_action(request):
+        if request.method != "POST":
+            return None
+        if request.url.endswith("/api/preferences"):
+            return request.post_data_json.get("action")
+        if request.url.endswith("/api/media"):
+            return "media_request"
+        if "/api/media/" in request.url:
+            return "media_cancel"
+        return None
+
     errors = []
     media = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
-    page.on("request", lambda r: media.append(r.url) if "/api/media" in r.url else None)
+    page.on(
+        "request", lambda r: media.append(r.url) if media_action(r) == "media_request" else None
+    )
     page.set_default_timeout(9500)
     page.add_init_script("""window.violations = [];
     document.addEventListener('securitypolicyviolation',e=>violations.push(e.violatedDirective))""")
     phone = case.server()
+    if restricted:
+        actions, scripts = restricted_gateway(case)
+    else:
+        # Keep exercising the original routes against a response with v0.8.1 capabilities.
+        def old_inbox(route):
+            response = route.fetch()
+            data = response.json()
+            data.pop("media_actions", None)
+            route.fulfill(response=response, json=data)
+
+        page.route("**/api/inbox*", old_inbox)
     case.enable(project="Demo", steer=True)
     case.mobile("media", "on", confirm="MEDIA")
     case.mobile("progress", "on", confirm="PROGRESS")
@@ -210,11 +291,10 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW):
     page.wait_for_selector(".media-viewer", state="detached")
     for index, kind in enumerate(("image", "pdf", "missing")):
         owner = page.locator(".attachment").nth(index)
-        with page.expect_response(
-            lambda r: r.url.endswith("/api/media") and r.request.method == "POST"
-        ) as request:
+        with page.expect_response(lambda r: media_action(r.request) == "media_request") as request:
             owner.locator("button").first.click()
-        assert request.value.ok, request.value.text()
+        assert request.value.ok, request.value.status
+        assert request.value.url.endswith("/api/preferences" if restricted else "/api/media")
         manage.media_once(case.cfg)
         if kind == "missing":
             owner.get_by_text("查看图片").wait_for()
@@ -264,17 +344,43 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW):
         page.keyboard.press("Escape")
         page.wait_for_selector(".media-viewer", state="detached")
     # Cancel before claim. A subsequent Bridge poll must not pick this up.
-    with page.expect_response(lambda r: r.url.endswith("/api/media")):
+    with page.expect_response(
+        lambda r: media_action(r.request) == "media_request" and r.ok
+    ) as pending:
         page.locator(".attachment").first.get_by_text("查看图片").click()
-    with page.expect_response(lambda r: "/api/media/" in r.url and r.request.method == "POST"):
+    with page.expect_response(lambda r: media_action(r.request) == "media_cancel" and r.ok):
         page.locator(".attachment").first.get_by_text("取消", exact=True).click()
     assert page.locator(".attachment").first.get_by_text("查看图片").is_visible()
+    assert phone.get("/api/media/" + pending.value.json()["id"]).status_code == 404
+    if restricted:
+        for action in ("media_request", "media_fetch", "media_cancel"):
+            assert ("/api/preferences", action) in actions
+        for action in ("media_claim", "media_upload"):
+            assert ("/api/messages", action) in actions
+        assert {"pdf.min.mjs", "pdf.worker.min.mjs"} <= scripts
+    # A real application denial must remain distinguishable from an empty gateway 403.
+    phone.post("/api/preferences", json={"action": "mobile", "sync": False}).raise_for_status()
+    image = page.locator(".attachment").first
+    with page.expect_response(
+        lambda r: (
+            media_action(r.request) == "media_request"
+            and r.status == 403
+            and r.headers.get("content-type", "").startswith("application/json")
+        )
+    ) as denied:
+        image.get_by_text("查看图片").click()
+    detail = denied.value.json()["detail"]
+    assert "全文同步已暂停" in detail
+    image.get_by_text(detail, exact=False).wait_for()
+    align(".markdown h4:nth-of-type(2)")
+    snap("paused")
     for width in (320, 375, 430):
         page.set_viewport_size(dict(width=width, height=750))
         assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
     assert not errors and not page.evaluate("violations"), (errors, page.evaluate("violations"))
     print(
-        "PASS live + completed progress, diagram, image, PDF, zoom, save, iOS handoff, missing file, narrow widths"
+        "PASS restricted gateway" if restricted else "PASS direct",
+        "progress, diagram, image, PDF, zoom, save, iOS handoff, missing file, cancel, denial, widths",
     )
 
 
@@ -293,24 +399,35 @@ def main():
             if args.webkit
             else chromium
         )
-        page = browser.new_page(
-            viewport={"width": 390, "height": 844},
-            device_scale_factor=3,
-            is_mobile=True,
-            has_touch=True,
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-            service_workers="block",
-        )
-        fixture = MobileTests("test_roundtrip")
         graph = args.diagram.read_text() if args.diagram else FLOW
         output = args.output.resolve() if args.output else None
         try:
-            fixture.setUp()
-            test_reader(page, fixture, plot, pdf, output, graph)
+            for restricted in (False, True):
+                page = browser.new_page(
+                    viewport={"width": 390, "height": 844},
+                    device_scale_factor=3,
+                    is_mobile=True,
+                    has_touch=True,
+                    locale="zh-CN",
+                    timezone_id="Asia/Shanghai",
+                    service_workers="block",
+                )
+                fixture = MobileTests("test_roundtrip")
+                try:
+                    fixture.setUp()
+                    test_reader(
+                        page,
+                        fixture,
+                        plot,
+                        pdf,
+                        output if restricted else None,
+                        graph,
+                        restricted=restricted,
+                    )
+                finally:
+                    page.close()
+                    fixture.doCleanups()
         finally:
-            page.close()
-            fixture.doCleanups()
             browser.close()
             if chromium != browser:
                 chromium.close()

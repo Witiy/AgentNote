@@ -115,6 +115,10 @@ class MediaRequest(Strict):
     ref: str = Field(min_length=1, max_length=1024)
 
 
+class MediaTicketID(Strict):
+    id: UUID4
+
+
 class MediaClaim(Strict):
     source: Source
 

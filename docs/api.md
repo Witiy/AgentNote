@@ -60,7 +60,7 @@
 | 状态码 | 建议 |
 | --- | --- |
 | 401 | 检查令牌和角色，切勿把两类令牌混用 |
-| 403 | 检查发送端出口地址、反向代理和入口路径限制 |
+| 403 | 根据附件响应的 `detail` 核对全文、回合结束及设备状态。空响应检查网关路径，发送端还需核对出口地址 |
 | 404 | 编号未知、记录已清理或从未创建 |
 | 409 | 检查编号复用、重复回复、设备上限或设置版本冲突 |
 | 410 | 问题已超过回复时限 |
@@ -181,6 +181,17 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 5. 发送端 `POST /api/media/revoke` 带 `source,project`，清除此范围的在途请求。每次操作均须使用原角色凭据。中转限额与过期时间见[安全说明](../SECURITY.md)。
 
 公开静态资源名称只允许 `pdf.min.mjs`、`pdf.worker.min.mjs` 和 `LICENSE`。这些资源不包含任何用户 PDF。
+
+### v0.8.2 网关兼容
+
+手机从收件箱列表或聊天页响应读取 `media_actions`。有文件授权的 Bridge 通过 `GET /api/version?media=1` 检查同名字段，正常缓存 5 分钟。常规 `GET /api/version` 响应保持不变。仅在明确返回 `true` 时使用下表中的路径，否则沿用上节接口。单次传输固定使用一种方式，不因拒绝或请求超时自动换路重发。
+
+| 调用方 | 路径 | JSON 中的 `action` 及其余字段 |
+| --- | --- | --- |
+| 手机 | POST `/api/preferences` | `media_request` 带 `mid,ref`，`media_fetch` 或 `media_cancel` 带 `id` |
+| 发送端 | POST `/api/messages` | `media_claim` 带 `source`，`media_upload` 带原分片或错误字段，`media_revoke` 带 `source,project` |
+
+原有角色、发送端来源限制、项目授权、分片上限和一次消费规则不变。两套路径共用请求编号、内存队列与上传限流。手机取回成功时直接返回二进制，等待中仍返回 202。阅读器代码由同源 `GET /api/version?pdfjs=5.6.205&asset=pdf.min.mjs` 等提供，限上述三个固定名称。
 
 ## 参考实现
 

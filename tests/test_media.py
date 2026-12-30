@@ -144,6 +144,59 @@ class MediaTransfer(unittest.TestCase):
         self.assertEqual(self.phone.get("/api/inbox").status_code, 200)
         self.assertFalse((self.case.home / "proxy.log").exists())
 
+    def test_gateway_actions_share_authorization_and_single_use(self):
+        self.enable()
+        self.deliver()
+        self.assertIs(self.phone.get("/api/inbox").json()["media_actions"], True)
+        self.assertIs(self.phone.get("/api/version?media=1").json()["media_actions"], True)
+
+        def phone(action, **fields):
+            return self.phone.post("/api/preferences", json=dict(action=action, **fields))
+
+        def bridge(action, **fields):
+            return self.phone.post(
+                "/api/messages", headers=self.agent, json=dict(action=action, **fields)
+            )
+
+        request = dict(mid=self.mid, ref="plot.png")
+        self.assertEqual(phone("media_request", **request, extra=True).status_code, 422)
+        self.assertEqual(phone("media_request", mid=self.mid, ref="other.png").status_code, 404)
+        self.assertEqual(phone("media_claim", source="school").status_code, 422)
+        self.assertEqual(bridge("media_request", **request).status_code, 422)
+        ticket = phone("media_request", **request).raise_for_status().json()["id"]
+        self.assertEqual(phone("media_fetch", id=ticket).status_code, 202)
+        self.assertEqual(phone("media_fetch", id=ticket, source="school").status_code, 422)
+        self.assertIsNone(bridge("media_claim", source="other").json()["job"])
+        self.assertEqual(bridge("media_claim", source="school").json()["job"]["id"], ticket)
+        part = dict(id=ticket, data=base64.b64encode(PNG).decode(), size=len(PNG), index=0)
+        self.assertEqual(bridge("media_upload", **part, error="transfer").status_code, 422)
+        bridge("media_upload", **part).raise_for_status()
+        result = phone("media_fetch", id=ticket).raise_for_status()
+        self.assertEqual(result.content, PNG)
+        self.assertEqual(result.headers["cache-control"], "no-store")
+        self.assertEqual(self.phone.get("/api/media/" + ticket).status_code, 404)
+        ticket = self.ticket().split("/")[-1]
+        phone("media_cancel", id=ticket).raise_for_status()
+        self.assertEqual(phone("media_fetch", id=ticket).status_code, 404)
+        ticket = phone("media_request", **request).json()["id"]
+        bridge("media_revoke", source="school", project="Study").raise_for_status()
+        self.assertEqual(phone("media_fetch", id=ticket).status_code, 404)
+        phone("mobile", sync=False).raise_for_status()
+        blocked = phone("media_request", **request)
+        self.assertEqual(blocked.status_code, 403)
+        self.assertIn("同步", blocked.json()["detail"])
+
+    def test_gateway_reader_modules_match_the_original_assets(self):
+        for asset in ("pdf.min.mjs", "pdf.worker.min.mjs", "LICENSE"):
+            original = self.phone.get("/api/pdfjs/5.6.205/" + asset).raise_for_status()
+            result = self.phone.get("/api/version?pdfjs=5.6.205&asset=" + asset)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.headers["content-type"], original.headers["content-type"])
+            self.assertEqual(result.headers["content-encoding"], "gzip")
+            self.assertEqual(result.content, original.content)
+        for query in ("pdfjs=5.6.205&asset=other", "pdfjs=latest&asset=pdf.min.mjs"):
+            self.assertEqual(self.phone.get("/api/version?" + query).status_code, 404)
+
     def test_followup_without_new_turn_on_preview(self):
         self.enable()
         self.deliver("initial")

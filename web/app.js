@@ -631,7 +631,7 @@ window.agentDiagram = (() => {
 
 // Attachment bytes never go to local storage, the service worker or a third party.
 // Keep at most one open inline document to bound decoded image and PDF memory.
-let reading = null, fullscreen = null;
+let reading = null, fullscreen = null, mediaActions = false;
 function mediaButton(symbol, label, run) {
   const control = button(label, 'plain media-action', run);
   control.prepend(icon(symbol));
@@ -757,13 +757,18 @@ function localReference(ref) {
 }
 async function fetchAttachment(mid, ref, file, state, status) {
   const start = performance.now();
-  const result = await api('media', { mid, ref });
+  // Choose one protocol for the entire transfer, including cancellation.
+  // A blocked or interrupted POST must never create a second ticket.
+  const result = state.actions
+    ? await api('preferences', { action: 'media_request', mid, ref })
+    : await api('media', { mid, ref });
   if (!/^[a-f0-9-]{36}$/.test(result.id)) throw new Error('id');
-  const path = 'media/' + result.id;
+  const path = state.actions ? 'preferences' : 'media/' + result.id;
   const auth = state.auth;
   let finished = false;
   state.cancel = () => {
-    if (!finished && auth === token) api(path, {}).catch(() => {});
+    if (!finished && auth === token)
+      api(path, state.actions ? { action: 'media_cancel', id: result.id } : {}).catch(() => {});
     finished = true;
   };
   if (reading !== state) {
@@ -773,8 +778,12 @@ async function fetchAttachment(mid, ref, file, state, status) {
   while (performance.now() - start < 110000) {
     await new Promise((done) => setTimeout(done, 2000));
     if (reading !== state || auth !== token) return;
+    const headers = { Authorization: 'Bearer ' + auth };
+    if (state.actions) headers['Content-Type'] = 'application/json';
     const response = await fetch('/api/' + path, {
-      headers: { Authorization: 'Bearer ' + auth },
+      method: state.actions ? 'POST' : 'GET',
+      body: state.actions ? JSON.stringify({ action: 'media_fetch', id: result.id }) : undefined,
+      headers,
       cache: 'no-store',
       redirect: 'error',
       signal: AbortSignal.timeout(30000),
@@ -792,7 +801,7 @@ async function fetchAttachment(mid, ref, file, state, status) {
     const data = await response.json().catch(() => null);
     if (response.status !== 202) {
       finished = [404, 409, 410].includes(response.status);
-      const hint = typeof data?.detail === 'string' ? data.detail : '读取失败，请检查项目文件授权。';
+      const hint = attachmentError(response.status, data) || '读取失败，请检查项目文件授权。';
       throw Object.assign(new Error(hint), { status: response.status });
     }
     if (data?.size) status.textContent = '正在接收 ' + byteSize(data.received) + ' / ' + byteSize(data.size);
@@ -800,9 +809,17 @@ async function fetchAttachment(mid, ref, file, state, status) {
   throw new Error('timeout');
 }
 
+function attachmentError(status, data) {
+  if (typeof data?.detail === 'string' && data.detail.trim()) return data.detail;
+  if (status === 403) return '附件请求被拒绝（403），请检查云端网关规则和两端版本。';
+  if (status === 404) return '未找到附件服务，请检查两端版本后刷新。';
+  return '';
+}
+
 async function loadPDF(file, state) {
-  const pdfjs = await import('/api/pdfjs/5.6.205/pdf.min.mjs');
-  pdfjs.GlobalWorkerOptions.workerSrc = '/api/pdfjs/5.6.205/pdf.worker.min.mjs';
+  const base = state.actions ? '/api/version?pdfjs=5.6.205&asset=' : '/api/pdfjs/5.6.205/';
+  const pdfjs = await import(base + 'pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.mjs';
   const data = new Uint8Array(await file.arrayBuffer());
   if (reading !== state) return;
   const task = pdfjs.getDocument({
@@ -848,7 +865,7 @@ function attachmentCard(mid, ref, label, file) {
   async function request() {
     releaseMedia();
     const state = {
-      auth: token, owner: panel, title: file.name,
+      auth: token, owner: panel, title: file.name, actions: mediaActions,
       close() {
         if (reading !== state) return;
         reading = null;
@@ -891,7 +908,6 @@ function attachmentCard(mid, ref, label, file) {
       }
       status.textContent = state.locked ? '暂不支持加密 PDF，请在电脑查看。' :
         received ? '预览失败，请检查文件是否完整或更换浏览器。' :
-        err.status === 404 ? '未找到附件，请核对授权并确认两端已升级到 v0.8。' :
         err.status ? err.message : '读取失败，请确认电脑在线并已开启项目文件授权。';
       panel.append(status);
       if (received && pdf)
@@ -1350,6 +1366,10 @@ async function api(path, data) {
   };
   if (path === 'test-push' && response.status === 404)
     instructions[404] = '服务器找不到本机订阅。请先取消本机订阅，再重新订阅。';
+  if (path === 'media' || data?.action === 'media_request') {
+    const hint = attachmentError(response.status, result);
+    if (hint && response.status !== 401) instructions[response.status] = hint;
+  }
   throw Object.assign(
     new Error(
       instructions[response.status] ||
@@ -3714,6 +3734,7 @@ async function sync() {
           : '?catalog=1';
     const result = await api('inbox' + query);
     if (key !== revision) return;
+    mediaActions = result.media_actions === true;
     taskClock = Number.isFinite(result.server_now)
       ? result.server_now - performance.now() / 1000
       : null;

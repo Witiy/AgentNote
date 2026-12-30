@@ -135,6 +135,23 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(external.get("/api/inbox", headers=self.phone).status_code, 403)
 
     def test_limits(self):
+        for path, credential, expected in (
+            ("/api/messages", self.agent["Authorization"], 422),
+            ("/api/messages", "Bearer an_pair_example", 401),
+            (PREFS, "Bearer an_invite_example", 401),
+        ):
+            self.assertEqual(
+                self.c.post(
+                    path,
+                    headers={
+                        **self.agent,
+                        "Authorization": credential,
+                        "Content-Type": "application/json",
+                    },
+                    content=b"",
+                ).status_code,
+                expected,
+            )
         self.assertEqual(
             self.c.post("/api/messages", headers=self.agent, json={"x": "a" * 32769}).status_code,
             413,

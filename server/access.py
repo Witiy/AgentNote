@@ -308,7 +308,14 @@ class Access:
                     raise HTTPException(403, "当前网络未获发送端权限。")
             # Up to 357 authenticated 23 KiB parts per 8 MiB attachment.
             # Do not exhaust heartbeat / approval budgets during a transfer.
-            if role == "agent" and request.scope["path"] == "/api/media/upload":
+            path = request.scope["path"]
+            upload = path == "/api/media/upload"
+            if role == "agent" and path == "/api/messages":
+                # FastAPI has parsed and cached the bounded JSON body. Only
+                # the upload action has the same budget as /api/media/upload.
+                body = await request.json() if await request.body() else None
+                upload = isinstance(body, dict) and body.get("action") == "media_upload"
+            if role == "agent" and upload:
                 self.limit("media-upload", peer, 720, 720)
             else:
                 self.limit("api", peer, 90, 180)
@@ -320,6 +327,7 @@ class Access:
                     request.method == "POST"
                     and request.scope["path"] == required
                     and not request.url.query
+                    and await request.body()
                     and await request.json() == {"action": "exchange"}
                 ):
                     self.limit("pair", peer, 8, 10)

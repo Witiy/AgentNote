@@ -282,8 +282,14 @@ def health():
 
 
 @app.get("/api/version")
-def version():
-    return {"version": VERSION}
+def version(media: bool = False, pdfjs: str | None = None, asset: str | None = None):
+    # Some in-place upgrades retain a proxy with an exact list of API paths.
+    # This public route can serve only the same bundled library as /api/pdfjs.
+    if pdfjs is not None or asset is not None:
+        if pdfjs != "5.6.205" or not asset or media:
+            raise HTTPException(404)
+        return pdf_asset(asset)
+    return {"version": VERSION, **({"media_actions": True} if media else {})}
 
 
 @app.get("/api/preferences", dependencies=PHONE)
@@ -340,6 +346,14 @@ def update_preferences(request: Request, data: dict):
     action = data.get("action")
     if action in ("invite", "pair", "user", "rename", "revoke"):
         return account_action(data)
+    # Dispatch before taking the preferences write lock. The relay owns its
+    # own authorization snapshot, in the order media_lock -> database.
+    if action in ("media_request", "media_fetch", "media_cancel"):
+        data.pop("action")
+        if action == "media_request":
+            return request_media(parse(wire.MediaRequest, data))
+        ticket = parse(wire.MediaTicketID, data).id
+        return fetch_media(ticket) if action == "media_fetch" else cancel_media(ticket)
     with connect(True) as db:
         uid = identity().uid
         if action == "mobile":
@@ -1507,6 +1521,7 @@ def inbox(
             "vapid_key": config["vapid_key"],
             "server_now": t,
             "version": VERSION,
+            "media_actions": True,
             "settings_revision": prefs.read(db).revision,
             "mobile": {"expanded": cfg.expanded, "reply": cfg.reply, "revision": cfg.revision},
         }
@@ -2831,6 +2846,14 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
         return request.state.exchange
     actor = identity()
     action = data.get("action")
+    if action in ("media_claim", "media_upload", "media_revoke"):
+        data.pop("action")
+        if action == "media_claim":
+            return claim_media(parse(wire.MediaClaim, data))
+        if action == "media_revoke":
+            return revoke_media(parse(wire.MediaRevoke, data))
+        model = wire.MediaError if "error" in data else wire.MediaUpload
+        return upload_media(parse(model, data))
     if action == "policy":
         query = parse(wire.Policy, data)
         with connect(write=query.job_id is not None) as db:
@@ -2915,7 +2938,7 @@ def test_push(data: Endpoint):
 
 # Public, immutable library code only. Documents use a separate authenticated endpoint.
 @app.get("/api/pdfjs/5.6.205/{asset}")
-async def pdf_asset(asset: str):
+def pdf_asset(asset: str):
     content = PDF_ASSETS.get(asset)
     if content is None:
         raise HTTPException(404)
@@ -2985,12 +3008,12 @@ def media_allowed(db, uid, mid, *, request=False):
     if not row or row["category"] != "stop" or not row["session"] or not row["has_full"]:
         raise HTTPException(404, "原回答已过期或未同步。")
     scope = project_scope(uid, row["device"], row["source"], row["project"])
-    if (
-        not cfg.allowed(row["project"])["sync"]
-        or cfg.override(prefs.read(db), row["project"]).levels.stop == "off"
-        or not device_enabled(uid, row["device"], db)
-    ):
-        raise HTTPException(403, "项目同步已暂停或电脑已解绑。")
+    if not device_enabled(uid, row["device"], db):
+        raise HTTPException(403, "原电脑已解绑，无法从此回答读取附件。")
+    if not cfg.allowed(row["project"])["sync"]:
+        raise HTTPException(403, "全文同步已暂停，请在「设置 → 会话与隐私」检查全局及项目设置。")
+    if cfg.override(prefs.read(db), row["project"]).levels.stop == "off":
+        raise HTTPException(403, "「回合结束」已关闭，请检查全局及项目通知设置。")
     return row, scope
 
 

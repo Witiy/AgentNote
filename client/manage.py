@@ -113,7 +113,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.8.1"
+CLIENT_VERSION = "0.8.2"
 
 
 def compatible_service(number, minimum=2):
@@ -472,9 +472,7 @@ def stop_media(cfg, row):
     # Local revocation has already committed. Purging outstanding, short-lived
     # tickets is best effort even when the relay is unreachable.
     try:
-        code, _ = api(
-            cfg[0], "/api/media/revoke", cfg[1], dict(source=cfg[2], project=row["project"])
-        )
+        code, _ = MediaRelay(cfg).post("revoke", dict(source=cfg[2], project=row["project"]))
         if code == 200:
             return
     except BRIDGE_ERRORS:
@@ -2021,6 +2019,36 @@ class MediaFailure(AgentNoteError):
     """Only fixed codes may cross the relay boundary."""
 
 
+class MediaRelay:
+    """Choose one authenticated route before claiming a ticket, never replay a POST."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.actions = False
+        self.probe_at = 0
+
+    def post(self, operation, payload):
+        url, token, _ = self.cfg
+        # Old IP gateways only forward the original sender endpoint. A newer
+        # server explicitly advertises the corresponding actions. Keep the
+        # selected route fixed throughout all lanes of one file transfer.
+        if operation != "upload" and time.monotonic() >= self.probe_at:
+            code, info = api(url, "/api/version?media=1")
+            self.actions = code == 200 and info.get("media_actions") is True
+            self.probe_at = time.monotonic() + 300
+        if self.actions:
+            path = "/api/messages"
+            payload = dict(payload, action="media_" + operation)
+        else:
+            path = "/api/media/" + operation
+        code, result = api(url, path, token, payload)
+        if operation == "claim" and code in (403, 404, 405, 422):
+            # Upgrade or rollback while Bridge is running. A denial still
+            # ends this poll and follows the regular error backoff.
+            self.probe_at = 0
+        return code, result
+
+
 def media_dimensions(data, extension):
     """Inspect raster dimensions without decoding pixels on the research server."""
     if extension == ".png":
@@ -2148,9 +2176,10 @@ def media_grant(cfg, job):
     return row
 
 
-def upload_media(cfg, job, grant_row, data):
+def upload_media(relay, job, grant_row, data):
     # Three bounded keep-alive lanes cover higher-latency links without blocking
     # receipt, history or approval traffic. Validate the epoch before every part.
+    cfg = relay.cfg
     lanes = min(3, (len(data) + MEDIA_CHUNK - 1) // MEDIA_CHUNK)
     stopped = threading.Event()
 
@@ -2171,7 +2200,7 @@ def upload_media(cfg, job, grant_row, data):
                         index=offset // MEDIA_CHUNK,
                         data=base64.b64encode(data[offset : offset + MEDIA_CHUNK]).decode("ascii"),
                     )
-                    code, result = api(cfg[0], "/api/media/upload", cfg[1], part)
+                    code, result = relay.post("upload", part)
                     if code != 200 or result.get("ok") is not True:
                         raise MediaFailure("transfer")
             except BRIDGE_ERRORS:
@@ -2182,7 +2211,7 @@ def upload_media(cfg, job, grant_row, data):
         list(pool.map(upload, range(lanes)))
 
 
-def media_once(cfg):
+def media_once(cfg, relay=None):
     with mobile_db() as db:
         if (
             db is None
@@ -2192,8 +2221,9 @@ def media_once(cfg):
             ).fetchone()
         ):
             return
-    require(configuration() == cfg, "账户已变化。")
-    code, result = api(cfg[0], "/api/media/claim", cfg[1], {"source": cfg[2]})
+    relay = relay or MediaRelay(cfg)
+    require(configuration() == cfg == relay.cfg, "账户已变化。")
+    code, result = relay.post("claim", {"source": cfg[2]})
     if code != 200:
         # A temporary rollback or an older server must not trigger rapid retry.
         return 120 if code in (404, 405) else 30
@@ -2206,18 +2236,19 @@ def media_once(cfg):
             data = media_file(row["cwd"], job["ref"])
         except (ValueError, OSError):
             raise MediaFailure("unavailable") from None
-        upload_media(cfg, job, row, data)
+        upload_media(relay, job, row, data)
     except BRIDGE_ERRORS as exc:
         error = exc.args[0] if isinstance(exc, MediaFailure) else "transfer"
-        api(cfg[0], "/api/media/upload", cfg[1], dict(id=job["id"], error=error))
+        relay.post("upload", dict(id=job["id"], error=error))
 
 
 def media_worker(cfg, watch):
+    relay = MediaRelay(cfg)
     while bridge_continue(watch):
         try:
             if configuration() != cfg:
                 return
-            delay = media_once(cfg)
+            delay = media_once(cfg, relay)
         except BRIDGE_ERRORS:
             delay = 30
         time.sleep(delay or 6)
