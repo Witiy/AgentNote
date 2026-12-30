@@ -64,6 +64,32 @@ class Creation(AccountFixture):
         )
         return self.post(AGENT, token or self.agent, dict(data, **extra), status)
 
+    def test_only_a_bound_verified_first_turn_allows_a_new_message(self):
+        self.create()
+        job = self.claim()
+        end = dict(action="receipt", id=job["id"], status="failed", terminal=True)
+        self.post(AGENT, self.agent, end, 409)
+        self.bind()
+        route = respond(job["parent_id"])
+        new = dict(action="continue", continue_after=job["id"], id=uid(), text="Another task")
+        self.post(route, self.phone, new, 409)
+        self.post(AGENT, self.agent, dict(action="receipt", id=job["id"], status="running"))
+        self.post(AGENT, self.agent, end)
+        self.assertTrue(self.get(chat=1, **self.thread)["items"][0]["followup"]["can_continue"])
+        self.post(route, self.phone, new)
+        self.assertIsNone(self.claim())
+        followup = self.post(AGENT, self.agent, dict(action="claim", sessions=[SESSION]))["job"]
+        self.assertEqual(followup["after_turn"], job["id"])
+        self.assertEqual(followup["mode"], "reply")
+        self.assertEqual(self.state()["session"], SESSION)
+        self.assertTrue(
+            self.post(
+                AGENT,
+                self.agent,
+                dict(action="policy", source="Lab", project="Study", job_id=new["id"]),
+            )["job_valid"]
+        )
+
     def test_parallel_first_message_and_first_result(self):
         with ThreadPoolExecutor(3) as pool:
             results = list(pool.map(lambda _: self.create(), range(3)))

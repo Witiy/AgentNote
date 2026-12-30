@@ -283,6 +283,32 @@ def workspace(page, output):
     assert page.input_value("#startModel") == "gpt-5.2"
     assert page.is_disabled("#historyBottom .solid")
     snap("compose")
+    # A removed model or effort must not turn into a silently accepted default,
+    # even after editing the draft and returning to it later.
+    page.click("#historyClose")
+    available = fixture.create["models"]
+    fixture.create["models"] = []
+    page.evaluate("sync()")
+    for _ in range(2):
+        page.click("#newChat")
+        page.wait_for_selector("#historyError:has-text('重新选择')")
+        page.fill("#project-code-new", CODE)
+        page.fill("#startText", prompt + " ")
+        assert page.is_disabled("#historyBottom .solid")
+        page.click("#historyClose")
+    fixture.create["models"] = [dict(model="gpt-5.2", efforts=["medium"])]
+    page.evaluate("sync()")
+    page.click("#newChat")
+    page.fill("#project-code-new", CODE)
+    assert page.is_disabled("#historyBottom .solid")
+    page.select_option("#startEffort", "")
+    assert page.is_enabled("#historyBottom .solid")
+    page.click("#historyClose")
+    fixture.create["models"] = available
+    page.evaluate("sync()")
+    page.click("#newChat")
+    page.select_option("#startEffort", "high")
+    page.fill("#startText", prompt)
     page.fill("#project-code-new", "anp_" + "a" * 24)
     page.click("#historyBottom .solid")
     page.wait_for_selector("#historyError")
@@ -401,20 +427,43 @@ def reconnect(page, output):
         req = route.request
         url = urlsplit(req.url)
         if url.path == "/api/inbox":
-            data = dict(version="0.9.1", server_now=SECONDS, bridges=bridges)
+            data = dict(
+                version="0.9.1", server_now=SECONDS, bridges=bridges, history_projects=[row]
+            )
             if "chat=1" in req.url:
                 data.update(items=[item], conversation=row)
             else:
                 data.update(items=fixture.items, catalog=fixture.catalog)
             return route.fulfill(json=data)
+        if url.path == "/api/preferences" and req.method == "POST":
+            query = req.post_data_json
+            if query["action"] == "history_request":
+                assert query["kind"] == "recover" and query["recover_id"] == item["followup"]["id"]
+                return route.fulfill(json=dict(id="verify"))
+            assert query == dict(action="history_status", id="verify")
+            item["followup"].update(can_continue=True)
+            return route.fulfill(
+                json=dict(
+                    id="verify",
+                    kind="recover",
+                    status="failed",
+                    error="本轮已中断，没有完整回答。",
+                    can_continue=True,
+                )
+            )
         if url.path == "/api/questions/done/reply":
             requests.append(req.post_data_json)
             if len(requests) == 1:
                 return route.abort()
             row.update(task="queued", not_submitted=False)
+            previous = [item["followup"]] if "continue_after" in requests[-1] else []
             item.update(
                 followup=dict(
-                    id=requests[-1]["id"], text=step["text"], created_at=SECONDS, status="queued"
+                    id=requests[-1]["id"],
+                    text=requests[-1]["text"],
+                    created_at=SECONDS,
+                    status="queued",
+                    previous=previous,
                 )
             )
             return route.fulfill(json={"ok": True, "status": "queued"})
@@ -503,6 +552,80 @@ def reconnect(page, output):
     page.wait_for_selector("#threadTask:has-text('排队中')")
     assert requests == [command, command]
     assert not page.locator(".retry-turn,.recover-turn").count()
+    if output:
+        page.wait_for_selector("#message", state="hidden")
+
+    # A failure without explicit evidence must stay read-only until the computer
+    # confirms that the exact original turn has terminated.
+    row.update(task="failed", duration_seconds=480)
+    failed = item["followup"]
+    failed.update(
+        status="failed",
+        recoverable=True,
+        created_at=SECONDS - 480,
+        error="本轮已中断，没有完整回答。",
+        steers=[
+            dict(
+                id=str(uuid4()),
+                status="completed",
+                text="请使用横向版式。",
+                created_at=SECONDS - 410,
+            )
+        ],
+    )
+    page.evaluate("sync()")
+    assert not page.locator("#composer textarea").count()
+    page.click("#composer .recover-turn")
+    page.click("#historyBottom .solid")
+    page.wait_for_selector("#historyBottom .solid:has-text('返回对话')")
+    assert page.is_hidden("#historyError") and "没有重发" in page.inner_text("#historyContent")
+    if output:
+        page.screenshot(path=output / "v092-recovery.png", scale="css")
+    page.click("#historyBottom .solid")
+    assert not page.input_value("#composer textarea") and page.is_disabled("#composer .solid")
+    assert "部分执行" in page.inner_text("#composer")
+    if output:
+        page.wait_for_function("innerHeight + scrollY >= document.documentElement.scrollHeight - 1")
+        page.screenshot(path=output / "v092-continue.png", scale="css")
+    check_widths(page)
+    page.get_by_text("编辑重发", exact=True).click()
+    assert page.input_value("#composer textarea") == failed["text"] and len(requests) == 2
+    prompt = "先检查已导出的页面，只补齐未完成的部分。"
+    page.fill("#composer textarea", prompt)
+    assert page.is_disabled("#composer .continue-hint button")
+    page.click("#composer .solid")
+    page.wait_for_selector(".user-status.queued")
+    new = requests[-1]
+    assert new["continue_after"] == failed["id"] and new["id"] != failed["id"]
+    assert new["action"] == "continue" and new["text"] == prompt and "retry_of" not in new
+    payload = [
+        "agentnote.inherit.v1",
+        "continue",
+        new["id"],
+        item["id"],
+        row["session"],
+        "",
+        prompt,
+        failed["id"],
+    ]
+    msg = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    assert new["proof"] == hmac.new(CODE.encode(), msg, "sha256").hexdigest()
+    assert page.locator(".user-message:not(.desktop-prompt) > div").all_text_contents() == [
+        failed["text"],
+        failed["steers"][0]["text"],
+        prompt,
+    ]
+    row.update(task="completed")
+    item["followup"].update(status="completed")
+    page.evaluate("sync()")
+    assert "过滤" in page.inner_text("#composer")
+    item.update(stop_disabled=True)
+    page.evaluate("sync()")
+    assert "回合结束" in page.inner_text("#composer")
+    page.click("#exitThread")
+    page.click("#openInbox")
+    page.click("#all")
+    assert page.locator("article[data-id='done'] .response").count() == 3
     assert not errors, errors
 
 
@@ -584,6 +707,10 @@ def retry_loopback(page, origin, tokens, http):
     )
     presence = dict(source="电脑", node="b" * 12, daemon=False, sessions={session: "unknown"})
     assert send(action="claim", sessions=[], presence=presence)["job"] is None
+    history = dict(
+        action="history_claim", source="电脑", projects=[dict(project="资料整理", prompts=False)]
+    )
+    assert send(**history)["job"] is None
     page.goto(origin + "/#" + mid)
     page.wait_for_selector("#threadBridge:has-text('按需启动')")
     text = "请列出目录内的文件名。"
@@ -604,19 +731,48 @@ def retry_loopback(page, origin, tokens, http):
         not_submitted=True,
     )
     page.click("#chatRefresh")
-    page.wait_for_selector("#composer .retry-turn")
+    page.wait_for_selector("#composer .continue-hint")
     assert page.inner_text("#threadTask") == "未提交"
-    page.click("#composer .retry-turn")
-    assert page.is_hidden("#historyContent .project-verify")
+    assert not page.input_value("#composer textarea")
+    page.get_by_text("编辑重发", exact=True).click()
+    assert page.input_value("#composer textarea") == text
     assert send(action="claim", sessions=[session])["job"] is None
-    page.click("#historyBottom .solid")
+    page.click("#composer .solid")
     page.wait_for_selector(".user-status.queued")
+    assert page.locator(".user-message").all_text_contents() == [text, text]
     retry = send(action="claim", sessions=[session])["job"]
     assert retry["id"] != job["id"] and retry["parent_id"] == mid and retry["text"] == text
+    send(action="receipt", id=retry["id"], status="running")
     send(action="receipt", id=retry["id"], status="failed", error="未确认提交。")
     page.click("#chatRefresh")
     page.wait_for_selector("#composer .recover-turn")
     assert not page.locator(".retry-turn").count()
+    page.click("#composer .recover-turn")
+    with page.expect_response(
+        lambda r: (
+            r.url.endswith("/preferences")
+            and r.request.post_data_json.get("action") == "history_request"
+        )
+    ):
+        page.click("#historyBottom .solid")
+    recovery = send(**history)["job"]
+    assert recovery["recover_id"] == retry["id"] and recovery["verify_terminal"]
+    send(
+        action="history_finish",
+        id=recovery["id"],
+        status="failed",
+        error="not_completed",
+        terminal=True,
+    )
+    page.get_by_role("button", name="返回对话").click()
+    assert not page.input_value("#composer textarea")
+    assert send(action="claim", sessions=[session])["job"] is None
+    page.fill("#composer textarea", "只需要列出 PDF。")
+    page.click("#composer .solid")
+    page.wait_for_selector(".user-status.queued")
+    next_job = send(action="claim", sessions=[session])["job"]
+    assert next_job["continue_after"] == retry["id"] and next_job["text"] == "只需要列出 PDF。"
+    assert page.locator(".user-message").all_text_contents() == [text, text, next_job["text"]]
 
 
 def main():

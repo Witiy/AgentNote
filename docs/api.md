@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.9.1"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.9.2"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -240,6 +240,16 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 电脑发送 `action=receipt, status=failed, not_submitted=true` 需要仍处于 `received` 的普通追问，不能用于新建首轮、追加或已经上报运行的任务。旧服务器返回 422 时可降级为普通失败回执。新服务对旧失败采用保守默认值。回执仅声明失败阶段，不提交或重发模型输入。
 
 手机在 `followup.not_submitted=true` 且 `followup.retryable=true` 时可供用户确认重试。向原父消息的回复接口提交 `action=continue`，保留原文和权限，另传 `retry_of` 为该条失败追问的编号，`id` 取新的 UUID v4。继承模式按新编号重新计算既有格式签名。重复确认同一次传输须复用新编号。服务端在事务内核对最新原回答、设备、权限、失败阶段及原文，保留旧编号摘要防止重复使用。状态不明时沿用 `recoverable` 的只读核对流程。
+
+## v0.9.2 失败后继续与过期核对
+
+沿用原有手机和电脑接口，字段按能力逐步使用。
+
+- 手机只在 `followup.can_continue=true` 时可显式从失败或过期消息继续。向原父消息发 `action=continue`，`id` 用新的 UUID v4，`continue_after` 指向当前失败或过期的追问，正文允许改写。不能与 `retry_of` 或 `running_id` 同用。继承签名保留原七项，再追加第八项 `continue_after`。同一请求重试沿用同一编号。此前的消息按时间顺序返回在 `followup.previous`，各自带 `steers`。
+- `claim` 仅在需要时给出 `continue_after` 或 `after_turn`。后者是已核实中断的手机请求编号，电脑必须从本机定位真实回合。仅在确认该回合仍是原会话最新的失败或中断回合后允许继续。收到后先检查 `policy`，提交前再次核对 `source`、`job_id` 和 `job_valid`，包括只读和追加。
+- 电脑对已运行的追问发 `receipt` 时，`status=failed, terminal=true` 表示已核实失败或中断。不得同时设置 `not_submitted`。仅对 `history_claim` 中带 `verify_terminal=true` 的 `recover` 请求，可在重新核实后发送 `history_finish`，字段为 `status=failed, error=not_completed, terminal=true`。没有完整回答时不创建回复。`history_status` 可能给出 `can_continue=true`，手机刷新并核对最新消息后再显示输入框。旧错误文字不改变状态。
+- 未领取 15 分钟的普通追问标为未提交。领取超过 5 分钟未确认启动的任务，`heartbeat` 探测可额外返回 `expired` 编号列表。电脑核对原任务后，可在领取后 24 小时内以 `receipt` 的 `status=running, verified_start=true` 恢复跟踪。该操作不会领取任务或启动新回合。
+- 关闭回合结束通知时，卡片可带 `stop_disabled=true`，`policy` 不再允许追问或同步输入。恢复通知后未领取的旧任务不会重新派发。已过时的结束通知回执可带 `stale=true`，电脑忽略其绑定变更。已确认中断的回合不会被更早的审批通知阻塞，新的审批请求仍有效。
 
 ## 参考实现
 

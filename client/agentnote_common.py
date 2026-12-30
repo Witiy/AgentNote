@@ -273,6 +273,19 @@ def mobile_db(create=False):
                 id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
                 scope TEXT NOT NULL REFERENCES projects(scope) ON DELETE CASCADE,
                 parent TEXT NOT NULL)""")
+            # Pending fingerprints are never usable by media requests. Only the
+            # matching delivery receipt can promote them, under the original grant.
+            db.execute("""CREATE TABLE IF NOT EXISTS pending_media (
+                id TEXT REFERENCES tracking(id) ON DELETE CASCADE,
+                media_epoch TEXT REFERENCES media_grants(media_epoch) ON DELETE CASCADE,
+                mid TEXT NOT NULL, session TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                stamp INTEGER NOT NULL, PRIMARY KEY(id,fingerprint))""")
+            # A pre-v0.9.2 cloud does not mark a repeated, superseded Stop stale.
+            db.execute("""CREATE TABLE IF NOT EXISTS delivered_turns (
+                scope TEXT REFERENCES projects(scope) ON DELETE CASCADE,
+                session TEXT NOT NULL, mid TEXT NOT NULL, stamp INTEGER NOT NULL,
+                PRIMARY KEY(scope,session,mid))""")
+            db.execute("CREATE INDEX IF NOT EXISTS delivered_age ON delivered_turns(stamp)")
             # Only the exact existing binding may advance after an explicit
             # recovery. Revoking history cancels any outstanding receipt.
             db.execute("""CREATE TABLE IF NOT EXISTS recovery_receipts (
@@ -359,24 +372,53 @@ def session_key(scope, thread):
     return hmac.digest(scope.encode("ascii"), thread.encode("ascii"), "sha256").hex()
 
 
-def remember_turn(project, mid, thread, turn, *, replyable):
+def remember_turn(project, mid, thread, turn, *, replyable, job_id=None):
+    """Atomically accept a fresh Stop and confirm its pending link fingerprints."""
     key = session_key(project["scope"], thread)
     now = int(time.time())
     with mobile_db() as db:
         if db is None:
-            return
+            return False
         db.execute("DELETE FROM bindings WHERE updated<?", (now - 30 * 86400,))
+        db.execute("DELETE FROM delivered_turns WHERE stamp<?", (now - 31 * 86400,))
+        # Also remember bindings made by an older client before this upgrade.
+        db.execute(
+            """INSERT OR IGNORE INTO delivered_turns
+               SELECT scope,session,mid,updated FROM bindings WHERE session=?""",
+            (key,),
+        )
+        if db.execute(
+            "SELECT 1 FROM delivered_turns WHERE scope=? AND session=? AND mid=?",
+            (project["scope"], key, mid),
+        ).fetchone():
+            return False
+        if job_id:
+            if not db.execute(
+                """SELECT 1 FROM tracking t JOIN bindings b ON b.scope=t.scope AND b.mid=t.parent
+                   JOIN runs r ON r.id=t.id AND r.session=b.session
+                   WHERE t.id=? AND b.session=? AND r.turn=?""",
+                (job_id, key, turn),
+            ).fetchone():
+                return False
+            db.execute("DELETE FROM media_refs WHERE stamp<=?", (now - 30 * 86400,))
+            db.execute(
+                """INSERT OR IGNORE INTO media_refs
+                   SELECT media_epoch,mid,session,fingerprint,stamp FROM pending_media
+                   WHERE id=? AND session=? AND mid=? AND stamp>?""",
+                (job_id, key, mid, now - 30 * 86400),
+            )
         db.execute("DELETE FROM resume_checks WHERE session=? AND parent<>?", (key, mid))
         db.execute("DELETE FROM resume_checks WHERE session NOT IN (SELECT session FROM bindings)")
         db.execute("DELETE FROM runs WHERE started<?", (now - 31 * 86400,))
         if not replyable:
             db.execute("DELETE FROM bindings WHERE session=?", (key,))
-            return
+            return True
         db.execute(
             """INSERT OR REPLACE INTO bindings(session,scope,thread,turn,mid,updated)
                    VALUES(?,?,?,?,?,?)""",
             (key, project["scope"], thread, turn, mid, now),
         )
+        return True
 
 
 def bindings(cfg, *, session=None):

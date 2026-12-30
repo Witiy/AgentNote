@@ -216,3 +216,16 @@ class HistoryRecovery(unittest.TestCase):
         self.turn["items"][0]["clientId"] = uid()
         self.assertNotIn("past_reply_id", self.fx.request_job(past_replies=[self.rid])[1])
         self.assertEqual(self.bound(), latest)
+
+    def test_verified_interruption_reports_only_terminal_state_and_keeps_binding(self):
+        self.fx.job["verify_terminal"] = True
+        self.fx.thread["status"] = dict(type="idle")
+        for state in ("failed", "interrupted"):
+            self.fx.thread["status"] = dict(type="systemError" if state == "failed" else "idle")
+            self.turn["status"] = state
+            self.recover("not_completed")
+            self.assertTrue(self.fx.messages[-1]["terminal"])
+            self.assertEqual(self.bound(), self.parent)
+        self.turn["items"][0]["clientId"] = uid()
+        self.recover("mismatch")
+        self.assertNotIn("terminal", self.fx.messages[-1])

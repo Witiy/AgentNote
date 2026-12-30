@@ -1854,6 +1854,24 @@ main:has(#inbox.chatting:not([hidden])) {
 .user-status.expired {
   color: #9d4228;
 }
+.continue-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 0 5px 0 12px;
+  border-radius: 12px;
+  color: #77521c;
+  background: #fffaed;
+  font-size: 13px;
+}
+.continue-hint button {
+  flex-shrink: 0;
+  min-height: 44px;
+  padding: 0 8px;
+  font-size: 14px;
+}
 .chat-notice {
   color: #77521c;
   background: #fffaed;
@@ -1934,7 +1952,7 @@ main:has(#inbox.chatting:not([hidden])) {
 #composer .project-verify[hidden] + .permission-note {
   display: none;
 }
-body:has(#inbox.chatting:not([hidden]) #composer :is(.recover-turn, .retry-turn)) #message {
+body:has(#inbox.chatting:not([hidden]) #composer) #message {
   bottom: var(--compose-height, calc(112px + env(safe-area-inset-bottom)));
 }
 #composer :is(.recover-turn, .retry-turn) {

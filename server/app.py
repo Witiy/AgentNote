@@ -142,6 +142,10 @@ def setup(db):
                     "progress TEXT",
                     "not_submitted INTEGER NOT NULL DEFAULT 0",
                     "retry_of TEXT",
+                    "continue_after TEXT",
+                    "after_turn TEXT",
+                    "terminal INTEGER NOT NULL DEFAULT 0",
+                    "claim_expired INTEGER NOT NULL DEFAULT 0",
                 ),
             ),
             ("an_activity", ("last_heartbeat INTEGER", "approval_at INTEGER", "progress TEXT")),
@@ -159,6 +163,12 @@ def setup(db):
             for field in fields:
                 if field.split()[0] not in columns:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
+            # Older servers closed filtered Stop deliveries as completed
+            # without a result. Offer verification, never a blind retry.
+            if table == "an_jobs" and {"error", "result_id"} <= columns:
+                db.execute("""UPDATE an_jobs SET status='failed'
+                    WHERE mode='reply' AND status='completed' AND result_id IS NULL
+                      AND error='本轮结果被通知设置过滤。'""")
         db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS an_history_phone_answer
                       ON an_history_turns(uid,past_reply_id) WHERE past_reply_id IS NOT NULL""")
         # A rolled-back service reuses activity rows and closes jobs without
@@ -190,6 +200,8 @@ def expire(db, uid, t):
     # Never re-lease a claimed turn. A lost acknowledgement may mean it already ran.
     db.execute(
         """UPDATE an_jobs SET status='expired',steerable=0,progress=NULL,
+      not_submitted=(status='queued' AND mode='reply'),
+      claim_expired=(status='received' AND mode='reply'),
       error=CASE WHEN status='queued' THEN '设备未及时领取，消息已过期。'
         ELSE '回执超时，请在原会话核对，未自动重发。' END
       WHERE uid=? AND ((status='queued' AND created_at<=?) OR
@@ -319,21 +331,33 @@ def preferences(account: bool = False, mobile: bool = False):
         return prefs.read(db).export(now())
 
 
+def accepts_reply(cfg, policy, project):
+    return cfg.allowed(project)["reply"] and cfg.override(policy, project).levels.stop != "off"
+
+
+def cancel_blocked_replies(db, uid, cfg, policy):
+    # Only unclaimed follow-ups are known not to have been submitted.
+    # A subsequent change to the settings must not release a queued turn.
+    for (project,) in db.execute(
+        "SELECT DISTINCT project FROM an_jobs WHERE uid=? AND status='queued'", (uid,)
+    ).fetchall():
+        if not accepts_reply(cfg, policy, project):
+            db.execute(
+                """UPDATE an_jobs SET status='expired',updated=?,error='已关闭手机续聊或回合结束通知。',
+                   not_submitted=(mode='reply' AND NOT EXISTS (
+                     SELECT 1 FROM an_creates c WHERE c.uid=an_jobs.uid AND c.id=an_jobs.id))
+                   WHERE uid=? AND project=? AND status='queued'""",
+                (now(), uid, project),
+            )
+
+
 def save_mobile(db, new, uid):
     current = mobile_settings(db, uid)
     if current.revision != new.revision:
         raise HTTPException(409, "会话设置已被更改，请刷新后重试。")
     cfg = wire.Mobile(**new.model_dump(exclude={"action", "revision"}), revision=new.revision + 1)
     db.execute("INSERT OR REPLACE INTO an_mobile VALUES(?,?)", (uid, cfg.model_dump_json()))
-    for row in db.execute(
-        "SELECT DISTINCT project FROM an_jobs WHERE uid=? AND status='queued'", (uid,)
-    ).fetchall():
-        if not cfg.allowed(row[0])["reply"]:
-            db.execute(
-                """UPDATE an_jobs SET status='failed',error='已关闭手机续聊'
-               WHERE uid=? AND project=? AND status='queued'""",
-                (uid, row[0]),
-            )
+    cancel_blocked_replies(db, uid, cfg, prefs.read(db))
     revoke_blocked_inputs(db, uid, cfg)
     cancel_blocked_creates(db, uid)
     cancel_blocked_history(db, uid)
@@ -402,7 +426,9 @@ def update_preferences(request: Request, data: dict):
         result = prefs.write(db, settings, t)
         if result is None:
             raise HTTPException(409, "设置已在其他设备上更新，请重新加载后再保存。")
-        revoke_blocked_inputs(db, uid, mobile_settings(db, uid))
+        cfg = mobile_settings(db, uid)
+        cancel_blocked_replies(db, uid, cfg, result)
+        revoke_blocked_inputs(db, uid, cfg)
         cancel_blocked_creates(db, uid)
         cancel_blocked_history(db, uid)
         return result.export(t)
@@ -461,6 +487,8 @@ def latest_targets(db, uid, mids, *, idle=False):
     # turn when the desktop reported Activity or a pending permission decision.
     busy = ""
     if idle:
+        # A verified terminal event covers only permission requests already
+        # present at that instant. Sequences distinguish same-second arrivals.
         busy = """AND NOT EXISTS (
           SELECT 1 FROM an_activity a
           WHERE a.uid=n.uid AND a.device=n.device AND a.origin=CASE WHEN n.device='owner' THEN m.source ELSE '' END
@@ -471,7 +499,15 @@ def latest_targets(db, uid, mids, *, idle=False):
           JOIN messages alert ON alert.id=next.mid
           WHERE next.uid=n.uid AND next.device=n.device AND next.session=n.session
             AND next.project=n.project AND (n.device!='owner' OR alert.source=m.source)
-            AND next.seq>n.seq AND d.category='permission' AND d.first_at>?)"""
+            AND next.seq>n.seq AND d.category='permission' AND d.first_at>?
+            AND NOT EXISTS (
+              SELECT 1 FROM an_activity a
+              WHERE a.uid=n.uid AND a.device=n.device AND a.origin=CASE WHEN n.device='owner' THEN m.source ELSE '' END
+                AND a.project=n.project AND a.session=n.session AND a.state='interrupted'
+                AND a.after_seq>=next.seq)
+            AND NOT EXISTS (
+              SELECT 1 FROM an_jobs j WHERE j.uid=n.uid AND j.mid=n.mid
+                AND j.mode IN ('reply','prior') AND j.terminal>0 AND j.terminal>=next.seq))"""
     return {
         row[0]
         for row in db.execute(
@@ -523,8 +559,21 @@ def recoverable(job):
         and not job["result_id"]
         and (
             job["status"] == "failed"
-            or (job["status"] == "expired" and job["started_at"] is not None)
+            or (
+                job["status"] == "expired"
+                and (job["started_at"] is not None or job["claim_expired"])
+            )
         )
+    )
+
+
+def may_continue(job):
+    # Never infer submission state from a timeout, translated error or legacy row.
+    return (
+        job["status"] in ("failed", "expired")
+        and (job["not_submitted"] or job["terminal"])
+        and not job["result_id"]
+        and not job["history_result_id"]
     )
 
 
@@ -534,13 +583,15 @@ def followups(db, uid, mids):
     marks = ",".join("?" for _ in mids)
     jobs = db.execute(
         f"""SELECT mid,id,mode,status,text,error,created_at,result_id,steerable,
-             updated,started_at,last_heartbeat,approval_at,not_submitted,phone,
+             updated,started_at,last_heartbeat,approval_at,not_submitted,phone,terminal,claim_expired,after_turn,
              (SELECT h.mid FROM an_history_turns h WHERE h.uid=an_jobs.uid
               AND h.past_reply_id=an_jobs.id AND h.imported>?) AS history_result_id
          FROM an_jobs WHERE uid=? AND mid IN ({marks}) ORDER BY rowid""",
         (now() - HISTORY_TTL, uid, *mids),
     )
     result = {}
+    previous = {}
+    current = {}
     t = now()
     for row in jobs:
         job = dict(row)
@@ -548,7 +599,12 @@ def followups(db, uid, mids):
         updated = job.pop("updated")
         phone = job.pop("phone")
         job["not_submitted"] = bool(job["not_submitted"])
-        if job["mode"] == "reply":
+        can_recover = recoverable(job)
+        can_continue = may_continue(job)
+        job.pop("terminal")
+        job.pop("claim_expired")
+        anchored = bool(job.pop("after_turn"))
+        if job["mode"] in ("reply", "prior"):
             job["task"] = job["status"]
             if job["status"] == "running":
                 job["task"] = run_status(t, updated, job["last_heartbeat"], job["approval_at"])
@@ -558,9 +614,22 @@ def followups(db, uid, mids):
                 if job["status"] in ("completed", "failed")
                 else None
             )
-            result[mid] = dict(job, steers=[], recoverable=recoverable(job), phone=phone)
-        elif mid in result:
-            result[mid]["steers"].append(job)
+            job["steers"] = []
+            current[mid] = job
+            if job["mode"] == "prior":
+                previous.setdefault(mid, []).append(job)
+                continue
+            job.update(
+                recoverable=can_recover,
+                phone=phone,
+                can_continue=can_continue,
+                retryable=not anchored,
+            )
+            if mid in previous:
+                job["previous"] = previous[mid]
+            result[mid] = job
+        elif mid in current:
+            current[mid]["steers"].append(job)
     return result
 
 
@@ -606,10 +675,12 @@ def card(row, job, can_reply, detail):
 def cards(db, rows, cfg, uid, detail=False):
     # Batch the page, including mobile prompts. Do not fetch long answers for the inbox.
     jobs = followups(db, uid, [r["id"] for r in rows if r["session"]])
+    policy = prefs.read(db)
+    projects = {r["project"] for r in rows if r["session"]}
+    disabled = {p for p in projects if cfg.override(policy, p).levels.stop == "off"}
+    enabled = {p for p in projects - disabled if cfg.allowed(p)["reply"]}
     candidates = [
-        r["id"]
-        for r in rows
-        if r["can_reply"] and r["id"] not in jobs and cfg.allowed(r["project"])["reply"]
+        r["id"] for r in rows if r["can_reply"] and r["id"] not in jobs and r["project"] in enabled
     ]
     targets = latest_targets(db, uid, candidates, idle=True)
     failed = [mid for mid, job in jobs.items() if job["recoverable"] or job["not_submitted"]]
@@ -620,26 +691,34 @@ def cards(db, rows, cfg, uid, detail=False):
         if mid in jobs:
             job = jobs[mid]
             phone = job.pop("phone")
+            if row["project"] not in enabled:
+                job["steerable"] = False
             allowed = (
                 mid in eligible
                 and row["can_reply"]
                 and row["device"] in active
                 and phone in active
-                and cfg.allowed(row["project"])["reply"]
+                and row["project"] in enabled
             )
             job["recoverable"] = bool(allowed and job["recoverable"])
+            job["can_continue"] = bool(allowed and job["can_continue"])
             job["retryable"] = bool(
                 allowed
+                and job["retryable"]
                 and job["not_submitted"]
                 and job["status"] == "failed"
                 and not row["mobile_start"]
                 and not job["result_id"]
                 and not job["history_result_id"]
             )
-    return [
+    result = [
         card(r, jobs.get(r["id"]), r["id"] in targets and r["device"] in active, detail)
         for r in rows
     ]
+    for item in result:
+        if item["category"] == "stop" and item["project"] in disabled:
+            item["stop_disabled"] = True
+    return result
 
 
 def project_scope(uid, device, source, project):
@@ -671,23 +750,16 @@ def live_enabled(db, cfg, scope):
 
 
 def revoke_inputs(db, scope):
-    # Keep the turn marker but erase the text. Resuming during this turn
-    # must not restore it from the eventual, separately authorized Stop.
+    # Record the veto even if the 10-minute preview has already expired.
+    # Only an exact match may suppress the prompt on the eventual Stop.
     db.execute(
-        """UPDATE an_activity SET desktop_prompt=NULL,prompt_truncated=NULL
-        WHERE uid=? AND device=? AND origin=? AND project=? AND desktop_prompt IS NOT NULL""",
+        """UPDATE an_activity SET input_mid=mid,desktop_prompt=NULL,prompt_truncated=NULL
+        WHERE uid=? AND device=? AND origin=? AND project=? AND state='running'""",
         scope,
     )
 
 
 def revoke_blocked_inputs(db, uid, cfg):
-    for row in db.execute(
-        """SELECT DISTINCT uid,device,origin,project FROM an_activity
-        WHERE uid=? AND desktop_prompt IS NOT NULL""",
-        (uid,),
-    ).fetchall():
-        if not live_enabled(db, cfg, tuple(row)):
-            revoke_inputs(db, tuple(row))
     # A phone can pause sharing at any time, even before the first update.
     for scope in db.execute(
         """SELECT uid,device,origin,project FROM an_activity WHERE uid=? AND state='running'
@@ -697,6 +769,7 @@ def revoke_blocked_inputs(db, uid, cfg):
         (uid, uid),
     ).fetchall():
         if not live_enabled(db, cfg, tuple(scope)):
+            revoke_inputs(db, tuple(scope))
             block_progress(db, tuple(scope))
         elif not cfg.allowed(scope[3])["reply"]:
             block_progress(db, tuple(scope), phone_only=True)
@@ -792,27 +865,26 @@ def activity(db, actor, data):
     mid = str(data.id)
     scope = project_scope(uid, actor.device, data.source, data.project)
     started = data.started_at if data.started_at is not None else t
+    # Never manufacture an active turn from an old terminal event. An exact
+    # interrupt can still close a long turn after sharing was switched off.
+    closing = (
+        data.state == "interrupted"
+        and db.execute(
+            f"SELECT 1 FROM an_activity WHERE {CHAT_KEY} AND mid=? AND state='running'",
+            (*scope, data.session, mid),
+        ).fetchone()
+    )
     # The asynchronous submit hook can arrive after Stop or after a mobile
     # job was claimed. It must never create a message or a reply binding.
     if (
-        not cfg.allowed(data.project)["sync"]
+        (not closing and not cfg.allowed(data.project)["sync"])
         or lookup(db, mid)
         or erased(db, uid, actor.device, mid)
         or prefs.suppressed(mid, t)
         or started > t + 60
+        or (started <= t - 600 and not closing)
     ):
         return {"ok": True}
-    if started <= t - 600:
-        # An interrupt may carry the original start of a long turn. Do not
-        # let an old or unmatched event insert a fresh activity marker.
-        if (
-            data.state != "interrupted"
-            or not db.execute(
-                f"SELECT 1 FROM an_activity WHERE {CHAT_KEY} AND mid=? AND state='running'",
-                (*scope, data.session, mid),
-            ).fetchone()
-        ):
-            return {"ok": True}
     latest_row = db.execute(
         """SELECT n.seq,m.created_at FROM an_notes n JOIN messages m ON m.id=n.mid
            WHERE n.uid=? AND n.device=? AND (?='' OR m.source=?)
@@ -829,14 +901,20 @@ def activity(db, actor, data):
         ),
     ).fetchone()
     preview = data.desktop_prompt if data.desktop_prompt and live_enabled(db, cfg, scope) else None
-    if latest_row and latest_row["created_at"] > started and data.state == "running":
+    if latest_row and latest_row["created_at"] > started and not closing:
         return {"ok": True}
-    if not latest_row and cfg.override(prefs.read(db), data.project).levels.stop == "off":
+    if (
+        not closing
+        and not latest_row
+        and cfg.override(prefs.read(db), data.project).levels.stop == "off"
+    ):
         return {"ok": True}
     # Keep timing even when the user has not shared their prompt. A first
     # turn without text stays hidden until a verified heartbeat arrives.
     # A negative marker also hides an interrupt received before submission.
     after_seq = latest_row["seq"] if latest_row else (0 if preview else -1)
+    if data.state == "interrupted" and not closing:
+        after_seq = -1
     if db.execute(
         """SELECT 1 FROM an_jobs j JOIN messages original ON original.id=j.mid
         WHERE j.uid=? AND j.device=? AND j.project=? AND j.session=?
@@ -968,11 +1046,16 @@ def task_status(row, t):
     last_message = row.pop("last_message")
     updated = row.pop("job_updated")
     not_submitted = row.pop("job_not_submitted")
+    terminal = row.pop("job_terminal")
     job_start, job_beat, job_wait = (row.pop("job_" + k) for k in ("start", "beat", "wait"))
     start, beat, wait = (row.pop("act_" + k) for k in ("start", "beat", "wait"))
     row["approval_at"] = None
     # Preserve an outstanding permission event across upgrades and rollback.
     # Once a heartbeat has reported the actual phase it is authoritative.
+    if category == "permission" and (
+        (terminal and terminal >= seq) or (activity == "interrupted" and after_seq >= seq)
+    ):
+        category = "stop"
     if category == "permission":
         if job_beat is None and updated is not None and last_message >= updated:
             job_wait = last_message
@@ -985,11 +1068,15 @@ def task_status(row, t):
             return run_status(t, updated, job_beat, job_wait)
         if state in ("completed", "failed"):
             row["duration_seconds"] = elapsed(job_start, updated)
-        if category != "permission" or updated >= last_message:
+        if (
+            category != "permission"
+            or updated > last_message
+            or (updated == last_message and state not in ("failed", "expired"))
+        ):
             if state == "failed" and not_submitted:
                 row["not_submitted"] = True
             return state
-    elif activity:
+    elif activity and not (activity == "interrupted" and category == "permission"):
         row.update(started_at=start, last_heartbeat=beat, duration_seconds=None)
         if activity == "interrupted":
             row["duration_seconds"] = elapsed(start, stamp)
@@ -1093,6 +1180,9 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
           c.unread,c.turns+coalesce(b.added,0) AS count,j.status AS state,coalesce(stop.permission_mode,'readonly') AS permission_mode,
           n.seq AS last_seq,d.category AS latest_category,m.created_at AS last_message,j.updated AS job_updated,
           j.not_submitted AS job_not_submitted,j.id AS job_id,
+          CASE WHEN d.category='permission' THEN (
+            SELECT max(jt.terminal) FROM an_jobs jt WHERE jt.uid=:uid AND jt.mid=stop.mid
+              AND jt.mode IN ('reply','prior')) END AS job_terminal,
           saved.mid AS saved_reply,
           n.started_at,n.last_heartbeat,n.duration_seconds,
           j.started_at AS job_start,j.last_heartbeat AS job_beat,j.approval_at AS job_wait,
@@ -1527,10 +1617,11 @@ def bridge_status(db, uid, t, cfg, entries, *, chat):
     # Only return opaque session IDs present on this page. In particular,
     # clearing the inbox must not expose a list of still-bound local sessions.
     visible = {}
+    policy = prefs.read(db)
     for entry in entries:
         scope = project_scope(uid, entry["device"], entry["source"], None)[:3]
         sessions = visible.setdefault(scope, set())
-        if cfg.allowed(entry["project"])["reply"]:
+        if accepts_reply(cfg, policy, entry["project"]):
             sessions.add(entry["session"])
     active = enabled_devices(uid, db)
     result = []
@@ -1704,7 +1795,7 @@ def heartbeat(db, actor, data):
     cfg = mobile_settings(db, uid)
     policy = prefs.read(db)
     devices = enabled_devices(uid, db)
-    active, received, results = [], [], {}
+    active, received, expired, results = [], [], [], {}
     progress_received = []
     if not data.probe and not data.progress_only:
         # The original submission stamp, never the heartbeat, controls preview expiry.
@@ -1729,7 +1820,7 @@ def heartbeat(db, actor, data):
                 continue
             key = (uid, actor.device, mid)
             row = db.execute(
-                """SELECT j.status,j.updated,j.last_heartbeat,j.approval_at,j.phone,j.result_id,j.mid,j.progress
+                """SELECT j.status,j.updated,j.last_heartbeat,j.approval_at,j.phone,j.result_id,j.mid,j.progress,j.claim_expired
                    FROM an_jobs j JOIN messages m ON m.id=j.mid
                    WHERE j.uid=? AND j.device=? AND j.id=? AND j.mode='reply'
                    AND j.project=? AND j.session=? AND (j.device!='owner' OR m.source=?)
@@ -1756,6 +1847,17 @@ def heartbeat(db, actor, data):
                 continue
             if row["status"] == "received" and data.probe and row["updated"] > t - 300:
                 received.append(mid)
+                continue
+            if (
+                data.probe
+                and row["updated"] > t - RUN_IDLE_LIMIT
+                and (
+                    row["status"] == "received"
+                    or (row["status"] == "expired" and row["claim_expired"])
+                )
+                and accepts_reply(cfg, policy, task.project)
+            ):
+                expired.append(mid)
                 continue
             if (
                 row["status"] != "running"
@@ -1789,7 +1891,10 @@ def heartbeat(db, actor, data):
                 (t, approval, *key),
             )
     if data.probe:
-        return dict(active=active, received=received, result_ids=results)
+        result = dict(active=active, received=received, result_ids=results)
+        if expired:
+            result["expired"] = expired
+        return result
     if any(task.progress for task in data.tasks):
         return dict(active=active, progress_received=progress_received)
     return dict(active=active)
@@ -1827,9 +1932,9 @@ def job_valid(db, actor, request, cfg):
     if (
         job["status"] != "received"
         or bool(job["proof"]) != inherited
-        or (not inherited and (not request.source or job["mode"] != "reply"))
+        or (not inherited and not request.source)
         or job["project"] != request.project
-        or not cfg.allowed(request.project)["reply"]
+        or not accepts_reply(cfg, prefs.read(db), request.project)
         or not device_enabled(actor.uid, job["phone"], db)
     ):
         return False
@@ -1838,7 +1943,7 @@ def job_valid(db, actor, request, cfg):
         if (
             not can_steer(parent, t)
             or parent["mid"] != job["mid"]
-            or parent["permission_mode"] != "inherit"
+            or parent["permission_mode"] != job["permission_mode"]
             or not device_enabled(actor.uid, parent["phone"], db)
         ):
             return False
@@ -1874,6 +1979,7 @@ def replace_unsubmitted(db, uid, previous, row, data):
         or previous["id"] != str(data.retry_of)
         or previous["status"] != "failed"
         or not previous["not_submitted"]
+        or previous["after_turn"]
         or previous["started_at"] is not None
         or previous["result_id"]
         or previous["text"] != data.text
@@ -1905,11 +2011,13 @@ def enqueue(db, row, data, actor, t):
     jid = str(data.id)
     running = str(data.running_id) if data.running_id else None
     retry_of = str(data.retry_of) if data.retry_of else None
+    after = str(data.continue_after) if data.continue_after else None
+    after_turn = None
     if (mode == "steer") != bool(running):
         raise HTTPException(422, "请核对要补充的轮次。")
     if row["permission_mode"] != data.permission_mode:
         raise HTTPException(409, "权限模式不匹配，请刷新收件箱并核对原消息。")
-    if create_row(db, uid, jid) or (mode == "reply" and row["mobile_start"]):
+    if create_row(db, uid, jid) or (mode == "reply" and row["mobile_start"] and not after):
         raise HTTPException(409, "不能将新建请求重复用于续聊。")
     if request_retired(db, uid, jid):
         raise HTTPException(409, "追问编号已失效，请核对本轮最新状态。")
@@ -1921,6 +2029,7 @@ def enqueue(db, row, data, actor, t):
             or existing["mode"] != mode
             or existing["running_id"] != running
             or existing["retry_of"] != retry_of
+            or existing["continue_after"] != after
             or existing["permission_mode"] != data.permission_mode
             or existing["proof"] != data.proof
         ):
@@ -1929,7 +2038,7 @@ def enqueue(db, row, data, actor, t):
     cfg = mobile_settings(db, uid)
     if (
         not row["can_reply"]
-        or not cfg.allowed(row["project"])["reply"]
+        or not accepts_reply(cfg, prefs.read(db), row["project"])
         or not device_enabled(uid, row["device"], db)
         or not latest(db, uid, row, idle=mode == "reply")
         or row["created_at"] <= t - cfg.retention * 86400
@@ -1941,6 +2050,29 @@ def enqueue(db, row, data, actor, t):
     ).fetchone()
     if retry_of:
         replace_unsubmitted(db, uid, previous, row, data)
+    elif after:
+        if (
+            not previous
+            or previous["id"] != after
+            or previous["device"] != row["device"]
+            or previous["session"] != row["session"]
+            or previous["project"] != row["project"]
+            or previous["permission_mode"] != data.permission_mode
+            or (data.permission_mode == "inherit" and previous["proof"] == data.proof)
+            or not device_enabled(uid, previous["phone"], db)
+            or not (previous["terminal"] or previous["not_submitted"])
+            or previous["status"] not in ("failed", "expired")
+            or previous["result_id"]
+            or db.execute(
+                "SELECT 1 FROM an_history_turns WHERE uid=? AND past_reply_id=? AND imported>?",
+                (uid, after, t - HISTORY_TTL),
+            ).fetchone()
+        ):
+            raise HTTPException(409, "本轮状态已变化或尚未核实，请刷新后核对。")
+        after_turn = after if previous["terminal"] else previous["after_turn"]
+        # Keep the original question, its outcome and steers, but release the
+        # unique reply slot only in the same transaction as the new request.
+        db.execute("UPDATE an_jobs SET mode='prior',proof=NULL WHERE uid=? AND id=?", (uid, after))
     elif mode == "reply" and previous:
         raise HTTPException(409, "已经发出追问，请查看回复状态。")
     if mode == "steer":
@@ -1960,8 +2092,8 @@ def enqueue(db, row, data, actor, t):
             raise HTTPException(429, "每轮最多补充八次。")
     db.execute(
         """INSERT INTO an_jobs(uid,id,device,mid,session,project,mode,running_id,text,
-         created_at,status,updated,phone,permission_mode,proof,retry_of)
-         VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)""",
+         created_at,status,updated,phone,permission_mode,proof,retry_of,continue_after,after_turn)
+         VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
         (
             uid,
             jid,
@@ -1978,6 +2110,8 @@ def enqueue(db, row, data, actor, t):
             row["permission_mode"],
             data.proof,
             retry_of,
+            after,
+            after_turn,
         ),
     )
     db.execute("UPDATE an_notes SET seen=1 WHERE uid=? AND mid=?", (uid, mid))
@@ -2024,7 +2158,7 @@ def claim(db, actor, data):
             or (row["permission_mode"] == "inherit" and not (row["proof"] and note["key_id"]))
             or note["created_at"] <= t - cfg.retention * 86400
             or not latest(db, uid, note, idle=not running)
-            or not cfg.allowed(row["project"])["reply"]
+            or not accepts_reply(cfg, prefs.read(db), row["project"])
         ):
             finish(db, uid, row["id"], "failed", "原会话已更新或续聊已关闭。")
             continue
@@ -2043,6 +2177,7 @@ def claim(db, actor, data):
                 "permission_mode": row["permission_mode"],
                 "proof": row["proof"],
                 "running_id": row["running_id"],
+                **{k: row[k] for k in ("continue_after", "after_turn") if row[k]},
                 "progress_sync": row["mode"] == "reply"
                 and live_enabled(
                     db, cfg, project_scope(uid, actor.device, note["source"], row["project"])
@@ -2052,12 +2187,25 @@ def claim(db, actor, data):
     return {"job": None}
 
 
+def mark_terminal(db, uid, jid):
+    # Only permission notices through this sequence can belong to the ended turn.
+    db.execute(
+        """UPDATE an_jobs SET terminal=max(1,coalesce((SELECT max(seq) FROM an_notes WHERE uid=?),1))
+           WHERE uid=? AND id=?""",
+        (uid, uid, jid),
+    )
+
+
 def receipt(db, actor, data):
     t = now()
     expire(db, actor.uid, t)
     if data.status == "failed":
         start = create_row(db, actor.uid, data.id)
-        if data.not_submitted and start and start["device"] == actor.device:
+        if (
+            start
+            and (data.not_submitted or (data.terminal and start["status"] != "bound"))
+            and start["device"] == actor.device
+        ):
             raise HTTPException(409, "新建请求不能重试为追问。")
         if start and start["status"] in ("received", "failed") and start["device"] == actor.device:
             if start["status"] == "received":
@@ -2069,12 +2217,34 @@ def receipt(db, actor, data):
             return {"ok": True}
     row = job_for(db, actor, data.id)
     if row["status"] == data.status:
+        if data.terminal and not row["terminal"]:
+            raise HTTPException(409, "已有失败回执，请通过原电脑核对。")
         if data.not_submitted and not row["not_submitted"]:
             raise HTTPException(409, "已有失败回执，不能更改提交状态。")
         return {"ok": True}
-    if row["status"] not in ("received", "running"):
+    if data.verified_start:
+        parent = lookup(db, row["mid"])
+        cfg = mobile_settings(db, actor.uid)
+        if (
+            row["status"] != "expired"
+            or not row["claim_expired"]
+            or row["mode"] != "reply"
+            or row["updated"] <= t - RUN_IDLE_LIMIT
+            or not parent
+            or not parent["can_reply"]
+            or parent["created_at"] <= t - cfg.retention * 86400
+            or not device_enabled(actor.uid, row["phone"], db)
+            or not accepts_reply(cfg, prefs.read(db), row["project"])
+            or not latest(db, actor.uid, parent)
+        ):
+            raise HTTPException(409, "无法核对过期回执。")
+    elif row["status"] not in ("received", "running"):
         raise HTTPException(409, "当前追问无法更新。")
     if data.status == "failed":
+        if data.terminal:
+            if row["status"] != "running" or row["mode"] != "reply" or not row["started_at"]:
+                raise HTTPException(409, "仅运行中的原回合可确认结束。")
+            mark_terminal(db, actor.uid, row["id"])
         if data.not_submitted:
             if (
                 row["status"] != "received"
@@ -2090,8 +2260,8 @@ def receipt(db, actor, data):
         finish(db, actor.uid, row["id"], "failed", data.error or "未得到答复，请查看原会话。")
     elif data.status == "running" and row["mode"] == "reply":
         db.execute(
-            "UPDATE an_jobs SET status='running',updated=?,started_at=?,steerable=? WHERE uid=? AND id=?",
-            (t, t, data.steerable, actor.uid, row["id"]),
+            "UPDATE an_jobs SET status='running',claim_expired=0,updated=?,started_at=?,steerable=? WHERE uid=? AND id=?",
+            (t, row["updated"] if data.verified_start else t, data.steerable, actor.uid, row["id"]),
         )
     elif data.status == "completed" and row["mode"] == "steer":
         finish(db, actor.uid, row["id"], "completed")
@@ -2212,10 +2382,6 @@ def expire_creates(db, uid, t):
     )
 
 
-def accepts_create(cfg, policy, project):
-    return cfg.allowed(project)["reply"] and cfg.override(policy, project).levels.stop != "off"
-
-
 def create_projects(db, uid, cfg, t):
     policy = prefs.read(db)
     enabled = enabled_devices(uid, db)
@@ -2237,7 +2403,7 @@ def create_projects(db, uid, cfg, t):
         name = row["name"] or row["origin"]
         models = json.loads(row["models"])
         for project, grant in json.loads(row["grants"]).items():
-            if accepts_create(cfg, policy, project):
+            if accepts_reply(cfg, policy, project):
                 catalog.append(
                     dict(
                         **grant,
@@ -2255,7 +2421,7 @@ def create_projects(db, uid, cfg, t):
 
 def create_grant(db, cfg, scope, t):
     uid, device, _, project = scope
-    if not device_enabled(uid, device, db) or not accepts_create(cfg, prefs.read(db), project):
+    if not device_enabled(uid, device, db) or not accepts_reply(cfg, prefs.read(db), project):
         return None, []
     source = db.execute(
         f"SELECT grants,models FROM an_create_sources WHERE {CREATE_SOURCE} AND stamp>?",
@@ -2327,7 +2493,7 @@ def cancel_blocked_creates(db, uid):
     cfg = mobile_settings(db, uid)
     policy = prefs.read(db)
     for row in active_creates(db, uid):
-        if not accepts_create(cfg, policy, row["project"]):
+        if not accepts_reply(cfg, policy, row["project"]):
             cancel_creation(db, row)
 
 
@@ -2427,7 +2593,7 @@ def claim_create(db, actor, data):
         if (
             not matches_grant(grants.get(row["project"]), models, row)
             or row["phone"] not in enabled
-            or not accepts_create(cfg, policy, row["project"])
+            or not accepts_reply(cfg, policy, row["project"])
         ):
             cancel_creation(db, row)
         elif job is None and row["status"] == "queued":
@@ -2627,7 +2793,7 @@ def recovery_target(db, scope, session, recover_id):
         or parent["permission_mode"] != job["permission_mode"]
         or (job["permission_mode"] == "inherit" and not (parent["key_id"] and job["proof"]))
         or parent["created_at"] <= now() - cfg.retention * 86400
-        or not cfg.allowed(project)["reply"]
+        or not accepts_reply(cfg, prefs.read(db), project)
         or not device_enabled(uid, job["phone"], db)
     ):
         raise HTTPException(409, "原记录已失效或续聊已关闭，请在原电脑核对。")
@@ -2743,6 +2909,17 @@ def history_status(db, uid, data):
     if not job:
         raise HTTPException(404, "请求已过期，请重新查找。")
     result = {k: job[k] for k in ("id", "kind", "status", "count", "error")}
+    if job["kind"] == "recover" and job["status"] == "failed":
+        row = db.execute(
+            "SELECT mid FROM an_jobs WHERE uid=? AND id=? AND mode='reply' AND terminal>0",
+            (uid, job["recover_id"]),
+        ).fetchone()
+        if (
+            row
+            and (parent := lookup(db, row["mid"]))
+            and cards(db, [parent], mobile_settings(db, uid), uid)[0]["followup"]["can_continue"]
+        ):
+            result["can_continue"] = True
     if job["kind"] == "recover" and job["status"] == "completed":
         row = db.execute(
             "SELECT result_id FROM an_jobs WHERE uid=? AND id=? AND status='completed'",
@@ -2857,6 +3034,7 @@ def claim_history(db, actor, data):
         payload.pop("limit")
         payload.update(
             recover_parent=parent["id"],
+            verify_terminal=True,
             permission_mode=parent["permission_mode"],
             key_id=parent["key_id"],
         )
@@ -3138,6 +3316,11 @@ def submit_history(db, actor, data):
     if permission is None or (job["prompts"] and not permission):
         raise HTTPException(409, "项目授权或同步设置已更改。")
     if isinstance(data, wire.HistoryFinish):
+        if data.terminal:
+            if job["kind"] != "recover":
+                raise HTTPException(409, "普通历史同步不能更改续聊状态。")
+            recovery_target(db, history_scope(job), job["session"], job["recover_id"])
+            mark_terminal(db, uid, job["recover_id"])
         if data.status == "completed" and job["kind"] == "recover":
             raise HTTPException(409, "未收到核实过的原回答。")
         if (
@@ -3207,6 +3390,23 @@ def submit_history(db, actor, data):
     return {"ok": True}
 
 
+SUPERSEDED_REPLY = "原对话已有更新，可同步历史查看旧回答。"
+
+
+def supersede_replies(db, scope, session, t):
+    # Bridge stops tracking an obsolete binding and may never publish a
+    # final receipt. Do not leave its old running job blocking the new one.
+    uid, device, origin, project = scope
+    for (jid,) in db.execute(
+        """SELECT j.id FROM an_jobs j JOIN messages m ON m.id=j.mid
+           WHERE j.uid=? AND j.device=? AND j.project=? AND j.session=?
+           AND (j.device!='owner' OR m.source=?) AND j.mode='reply'
+           AND j.status IN ('received','running')""",
+        (uid, device, project, session, origin),
+    ).fetchall():
+        finish(db, uid, jid, "failed", SUPERSEDED_REPLY, t=t)
+
+
 def publish(db, actor, msg, tasks, *, recovered=False):
     uid = actor.uid
     mid = str(msg.id)
@@ -3225,21 +3425,27 @@ def publish(db, actor, msg, tasks, *, recovered=False):
             "request_hash"
         ] != fingerprint:
             raise HTTPException(409, "编号已被使用。")
-        return view(previous)
+        result = view(previous)
+        if (
+            category == "stop"
+            and msg.session
+            and (not latest(db, uid, previous) or (msg.can_reply and not previous["can_reply"]))
+        ):
+            # A delayed Hook retry must not replace a newer local binding.
+            result["stale"] = True
+        return result
     if erased(db, uid, actor.device, mid) or (alias and erased(db, uid, actor.device, alias)):
         return prefs.remember(mid, "off", t)
     retry = prefs.suppressed(mid, t)
-    if retry:
+    # Only an explicit, revalidated recovery can supersede a filtered Stop
+    # receipt. Erased IDs above remain blocked even on that path.
+    if retry and not (recovered and retry["delivery"] == "off"):
         return retry
     parent = None
     start = beat = progress = None
     if msg.job_id:
         job = job_for(db, actor, msg.job_id)
-        if (
-            (not recoverable(job) if recovered else job["status"] not in ("received", "running"))
-            or job["mode"] != "reply"
-            or (job["session"], job["project"]) != (msg.session, msg.project)
-        ):
+        if job["mode"] != "reply" or (job["session"], job["project"]) != (msg.session, msg.project):
             raise HTTPException(409, "会话或轮次不匹配。")
         parent = job["mid"]
         if (
@@ -3249,6 +3455,21 @@ def publish(db, actor, msg, tasks, *, recovered=False):
             ).fetchone()
         ):
             raise HTTPException(409, "会话来源不匹配。")
+        active = job["status"] in ("received", "running")
+        if (
+            not recovered
+            and (active or job["status"] == "failed")
+            and not latest_targets(db, uid, [parent])
+        ):
+            # This also handles old running jobs left by a previous version.
+            if active:
+                finish(db, uid, str(msg.job_id), "failed", SUPERSEDED_REPLY, t=t)
+            db.execute(
+                "DELETE FROM an_chunks WHERE uid=? AND device=? AND mid=?", (uid, actor.device, mid)
+            )
+            return dict(prefs.remember(mid, "off", t), stale=True)
+        if not (recoverable(job) if recovered else active):
+            raise HTTPException(409, "会话或轮次不匹配。")
         if not recovered:
             start, beat = job["started_at"], job["last_heartbeat"]
             if (
@@ -3286,7 +3507,14 @@ def publish(db, actor, msg, tasks, *, recovered=False):
             start, beat, revoked, progress = current
     if mode == "off":
         if msg.job_id:
-            finish(db, uid, str(msg.job_id), "completed", "本轮结果被通知设置过滤。", t=t)
+            finish(
+                db,
+                uid,
+                str(msg.job_id),
+                "failed",
+                "本轮结果被过滤。请开启回合结束通知后找回答案。",
+                t=t,
+            )
         db.execute(
             "DELETE FROM an_chunks WHERE uid=? AND device=? AND mid=?", (uid, actor.device, mid)
         )
@@ -3387,6 +3615,8 @@ def publish(db, actor, msg, tasks, *, recovered=False):
                 "UPDATE an_jobs SET started_at=NULL WHERE uid=? AND id=?", (uid, str(msg.job_id))
             )
         finish(db, uid, str(msg.job_id), "completed", result_id=mid, t=t)
+    elif category == "stop" and msg.session and msg.project:
+        supersede_replies(db, scope, msg.session, t)
     if category == "permission" and msg.session and msg.project:
         # A verified running heartbeat can clear this later, including in the
         # same second. A simple liveness update preserves the pending decision.
@@ -3425,16 +3655,18 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
         with connect(write=query.job_id is not None) as db:
             cfg = mobile_settings(db, actor.uid)
             result = {**cfg.allowed(query.project), "supports_inherit": True}
+            result["reply"] = accepts_reply(cfg, prefs.read(db), query.project)
             if query.source is not None:
                 scope = project_scope(actor.uid, actor.device, query.source, query.project)
+                sharing = live_enabled(db, cfg, scope)
                 result.update(
                     supports_heartbeat=True,
                     supports_progress=True,
-                    progress_sync=live_enabled(db, cfg, scope),
+                    progress_sync=sharing,
                     supports_prompts=True,
-                    prompt_sync=result["sync"] and not paused(db, scope),
+                    prompt_sync=sharing,
                     supports_live_prompts=True,
-                    live_prompt_sync=live_enabled(db, cfg, scope),
+                    live_prompt_sync=sharing,
                 )
             if query.job_id is not None:
                 result["job_valid"] = job_valid(db, actor, query, cfg)

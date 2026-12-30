@@ -56,10 +56,12 @@ from agentnote_hook import (
     PROMPT_EVENTS,
     PROMPT_LIMIT,
     allowed,
+    clear_observation,
     content_policy,
     deliver,
     desktop_policy,
     event_id,
+    finish_prompt,
     media_epoch,
     post,
     send_turn,
@@ -115,7 +117,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.9.1"
+CLIENT_VERSION = "0.9.2"
 
 
 def compatible_service(number, minimum=2):
@@ -981,6 +983,12 @@ def verify_permission(row, job, mode, running_id):
         job.get("permission_mode", "readonly") == local,
         "项目权限已更改，请在电脑发起新一轮，再从最新回复继续。",
     )
+    after = job.get("continue_after")
+    if after is not None:
+        require(
+            mode == "reply" and valid_job_id({"id": after}) and after != job["id"],
+            "继续对话的消息编号不匹配。",
+        )
     proof = job.get("proof")
     if local == "readonly":
         require(proof is None, "只读项目不接受继承请求。")
@@ -1000,6 +1008,8 @@ def verify_permission(row, job, mode, running_id):
         running_id or "",
         job["text"],
     ]
+    if after is not None:
+        fields.append(after)
     verify_signature(row, proof, fields)
 
 
@@ -1163,13 +1173,13 @@ def report_failure(cfg, job, exc):
     )
     print(reason, file=sys.stderr)
     if isinstance(job, dict) and valid_job_id(job):
-        if isinstance(exc, BeforeSubmitError):
+        if isinstance(exc, (BeforeSubmitError, VerifiedEnd)):
             payload = dict(
                 action="receipt",
                 id=job["id"],
                 status="failed",
                 error=reason[:160],
-                not_submitted=True,
+                **({"terminal": True} if isinstance(exc, VerifiedEnd) else {"not_submitted": True}),
             )
             code, result = api(cfg[0], "/api/messages", cfg[1], payload)
             if code != 422:
@@ -1306,6 +1316,7 @@ class LocalCodex:
         self.events = deque(maxlen=64)
         self.progress = None
         self.resumed_access = None
+        self.failed_turn = None
 
     def write(self, message):
         self.conn.send(json.dumps(message, ensure_ascii=False))
@@ -1362,7 +1373,7 @@ class LocalCodex:
                 return response["result"]
         raise AgentNoteError("未确认 Codex 响应，请在原终端核对。")
 
-    def check_thread(self, thread, row, *, allow_saved=False):
+    def check_thread(self, thread, row, *, allow_saved=False, verified_failure=False):
         require(
             thread["id"] == self.thread
             and not any(
@@ -1397,6 +1408,17 @@ class LocalCodex:
             if "waitingOnApproval" in (status.get("activeFlags") or []):
                 raise AgentNoteError("原会话正在等待审批，请先在电脑处理。")
             raise AgentNoteError("原会话正在执行任务，请等完成后从最新回答继续。")
+        # A loaded Codex 0.180 thread can remain in systemError after a
+        # failed turn. Only this exact local failed turn may be continued.
+        if status["type"] == "systemError" and not status.get("activeFlags"):
+            if not verified_failure and self.failed_turn:
+                tid, rid = self.failed_turn
+                latest = self.latest_turn("summary")
+                verified_failure = latest.get("status") == "failed" and confirmed_end(
+                    latest, tid, rid
+                )
+            if verified_failure:
+                return False
         require(status["type"] == "idle", "无法确认原会话空闲，请在电脑检查 Codex 状态。")
         return False
 
@@ -1471,6 +1493,13 @@ class LocalCodex:
         )
 
     def check_latest(self, row):
+        if self.failed_turn:
+            tid, rid = self.failed_turn
+            require(
+                confirmed_end(self.latest_turn("summary"), tid, rid),
+                "原回合状态已变化，请在电脑核对最新对话。",
+            )
+            return
         latest = self.latest_turn("notLoaded")
         require(
             latest["id"] == row["turn"] and latest["status"] == "completed",
@@ -1596,6 +1625,21 @@ class LocalCodex:
             raise TurnEnded("此轮没有可同步的最终答复，请在原终端核对。")
         return answer
 
+    def ending(self, cfg, row, job, turn):
+        # Check the latest turn, including its first user message, before
+        # granting a new composer. A generic error never proves termination.
+        verify_tracking(cfg, row)
+        info = self.call("thread/read", threadId=self.thread, includeTurns=False)["thread"]
+        state = (info.get("status") or {}).get("type")
+        if state in ("idle", "systemError") or (state == "notLoaded" and resume_allowed(row)):
+            latest = self.latest_turn("summary")
+            if confirmed_end(latest, turn, job["id"]) and terminal_thread_matches(info, latest):
+                self.check_thread(
+                    info, row, allow_saved=True, verified_failure=latest["status"] == "failed"
+                )
+                return VerifiedEnd("电脑已确认本轮中断或失败。可发新消息，原问题不会重发。")
+        return TurnEnded("Codex 回合已中断或失败，请在原终端核对。")
+
     def wait(self, cfg, row, job, turn, *, recovering=False):
         # The original socket receives completion notifications. After a
         # restart we only poll the exact local turn, without a second resume.
@@ -1611,7 +1655,7 @@ class LocalCodex:
                     answer = data
                 else:
                     if data != "completed":
-                        raise TurnEnded("Codex 回合已中断或失败，请在原终端核对。")
+                        raise self.ending(cfg, row, job, turn)
                     if self.progress is not None:
                         self.progress.flush(turn, final=True)
                     if isinstance(answer, str) and answer.strip():
@@ -1628,7 +1672,7 @@ class LocalCodex:
                 if latest["status"] == "completed":
                     return self.final_text(turn)
                 if latest["status"] in ("failed", "interrupted"):
-                    raise TurnEnded("Codex 回合已中断或失败，请在原终端核对。")
+                    raise self.ending(cfg, row, job, turn)
                 require(state, "暂未确认回合运行状态。")
                 if now >= beat:
                     result = heartbeat(cfg, [task_ref(row, job["id"], "reply", state)])
@@ -1675,6 +1719,28 @@ BRIDGE_ERRORS = (
 
 class TurnEnded(AgentNoteError):
     """A definite terminal outcome, as opposed to an unavailable transport."""
+
+
+class VerifiedEnd(TurnEnded):
+    """The exact latest local turn was interrupted or failed."""
+
+
+def terminal_thread_matches(info, turn):
+    status = info.get("status") or {}
+    return not status.get("activeFlags") and (
+        status.get("type") in ("idle", "notLoaded")
+        or (status.get("type") == "systemError" and turn.get("status") == "failed")
+    )
+
+
+def confirmed_end(turn, tid, rid):
+    items = turn.get("items") or []
+    return (
+        turn.get("id") == tid
+        and turn.get("status") in ("failed", "interrupted")
+        and any(item.get("type") == "userMessage" for item in items)
+        and first_input_matches(items, rid)
+    )
 
 
 def task_ref(row, mid, kind, state=None):
@@ -1874,6 +1940,23 @@ def run_job(cfg, job, expected):
         try:
             conn = stack.enter_context(task_daemon())
             agent = LocalCodex(conn, row["thread"])
+            if (rid := job.get("after_turn")) is not None:
+                # The server knows a phone request UUID, never a Codex turn ID.
+                require(
+                    job.get("continue_after") and valid_job_id({"id": rid}),
+                    "无法核实上一次追问编号。",
+                )
+                with mobile_db() as db:
+                    run = db.execute(
+                        """SELECT turn FROM runs WHERE id=? AND session=?
+                           AND NOT EXISTS (SELECT 1 FROM tracking WHERE id=runs.id)""",
+                        (rid, row["session"]),
+                    ).fetchone()
+                require(
+                    run and canonical_id(run["turn"]) and run["turn"] != row["turn"],
+                    "此电脑没有匹配的原回合记录，请核对原节点。",
+                )
+                agent.failed_turn = (run["turn"], rid)
             agent.attach(
                 row, before_resume=lambda cold: guard_resume(cfg, job, row, expected, cold)
             )
@@ -1962,12 +2045,13 @@ def recover_job(cfg, job, row):
     require(row["session"] == session_key(row["scope"], row["thread"]), "会话绑定异常。")
     probe = heartbeat(cfg, [task_ref(row, jid, "reply")], probe=True)
     turn = job["turn"]
-    if jid not in probe["active"] and jid not in probe.get("received", []):
+    expired = jid in probe.get("expired", [])
+    if not expired and jid not in probe["active"] and jid not in probe.get("received", []):
         # The final POST may have committed just before the connection died.
         result = probe.get("result_ids", {}).get(jid)
         if turn and result == stop_id(cfg, row["thread"], turn):
             verify_tracking(cfg, row)
-            remember_turn(row, result, row["thread"], turn, replyable=True)
+            remember_turn(row, result, row["thread"], turn, replyable=True, job_id=jid)
         release_tracking(jid)
         return
     with task_daemon() as conn:
@@ -1978,20 +2062,27 @@ def recover_job(cfg, job, row):
             # Only an exact local request ID can close the submission/ACK gap.
             # Never infer ownership from prompt contents or timestamps.
             candidate = agent.latest_turn("summary")
-            require(
-                candidate["id"] == latest["id"]
-                and any(
-                    item.get("type") == "userMessage" and item.get("clientId") == jid
-                    for item in candidate["items"]
-                ),
-                "尚未确认原追问，未重复提交。",
-            )
+            if candidate["id"] != latest["id"] or not first_input_matches(
+                candidate.get("items") or [], jid, require_id=True
+            ):
+                if expired:
+                    release_tracking(jid)
+                    return
+                raise AgentNoteError("尚未确认原追问，未重复提交。")
             turn = latest["id"]
             track_turn(job, turn)
         if latest["id"] != turn:
+            if expired:
+                # The cloud already closed this claim. Sending a failure for
+                # an unverified expired turn would be rejected on every poll.
+                release_tracking(jid)
+                return
             raise TurnEnded("原会话已进入新回合，无法继续同步旧回合。")
-        if jid in probe.get("received", []):
-            receipt(cfg, job, "running", steerable=bool(row["steer"]))
+        if expired or jid in probe.get("received", []):
+            verify_tracking(cfg, row)
+            # Old servers reject unknown receipt fields and never offer expired jobs.
+            extra = {"verified_start": True} if expired else {}
+            receipt(cfg, job, "running", steerable=bool(row["steer"]), **extra)
         text = agent.wait(cfg, row, job, turn, recovering=True)
     finish_tracked(cfg, row, job, turn, text)
 
@@ -2077,6 +2168,7 @@ def observe_desktop(cfg, *, refresh=True, sent=None):
     if not rows:
         return
     observations = []
+    ended = []
     with daemon() as conn:
         agent = LocalCodex(conn, None)
         agent.initialize()
@@ -2088,18 +2180,12 @@ def observe_desktop(cfg, *, refresh=True, sent=None):
                 latest, state = agent.snapshot(row)
             except BRIDGE_ERRORS:
                 continue
-            if latest["id"] != row["turn"] or latest["status"] in (
-                "completed",
-                "failed",
-                "interrupted",
-            ):
+            if latest["id"] == row["turn"] and latest["status"] in ("failed", "interrupted"):
+                ended.append(row)
+            elif latest["id"] != row["turn"] or latest["status"] == "completed":
                 # An asynchronous submit hook can arrive before the turn is visible.
                 if time.time() - row["started"] > HEARTBEAT:
-                    with mobile_db() as db:
-                        db.execute(
-                            "DELETE FROM desktop_runs WHERE session=? AND turn=?",
-                            (row["session"], row["turn"]),
-                        )
+                    clear_observation(row["session"], row["turn"])
             elif state:
                 current = grant(cfg, row["cwd"])
                 if current and current["scope"] == row["scope"]:
@@ -2140,6 +2226,30 @@ def observe_desktop(cfg, *, refresh=True, sent=None):
                     db.execute(
                         "DELETE FROM progress_runs WHERE id=? AND kind='desktop'", (task["id"],)
                     )
+    # Interrupt hooks may never run after a daemon failure. Close only the
+    # exact observed activity. Keep it for retry if the cloud is unavailable.
+    for row in ended:
+        require(configuration() == cfg, "配置已变化。")
+        current = grant(cfg, row["cwd"])
+        if not current or current["scope"] != row["scope"]:
+            continue
+        result = post(
+            cfg,
+            dict(
+                action="activity",
+                id=row["mid"],
+                source=cfg[2],
+                project=row["project"],
+                session=row["session"],
+                prompt_allowed=bool(current["epoch"]),
+                started_at=row["started"],
+                state="interrupted",
+            ),
+        )
+        if result.get("ok") is True:
+            clear_observation(row["session"], row["turn"])
+            finish_prompt(current, row["session"], row["turn"])
+            sent.pop(row["mid"], None)
 
 
 def stop_id(cfg, thread, turn):
@@ -2313,10 +2423,10 @@ def saved_thread(agent, row, wanted):
     return info
 
 
-def first_input_matches(items, rid):
+def first_input_matches(items, rid, *, require_id=False):
     # A later userMessage can represent a steer. Never match on that alone.
     first = next((item for item in items if item.get("type") == "userMessage"), {})
-    return first.get("clientId") in (None, rid)
+    return first.get("clientId") == rid or (not require_id and first.get("clientId") is None)
 
 
 def linked_replies(job):
@@ -2421,14 +2531,16 @@ def recovery_run(cfg, row, job):
     return old, run
 
 
-def recovery_turn(agent, tid, view):
+def recovery_turn(agent, tid, view, *, verify_terminal=False):
     with history_step("turns"):
         turn = agent.latest_turn(view)
     if turn["id"] != tid:
         raise HistoryError("newer_turn")
     if turn["status"] == "inProgress":
         raise HistoryError("not_ready")
-    if turn["status"] != "completed":
+    if turn["status"] != "completed" and not (
+        verify_terminal and turn["status"] in ("failed", "interrupted")
+    ):
         raise HistoryError("not_completed")
     return turn
 
@@ -2549,11 +2661,28 @@ class HistoryUpload:
             raise HistoryError("mismatch")
         agent.thread = old["thread"]
         # A summary of just one turn avoids earlier images, logs and file contents.
-        turn = recovery_turn(agent, run["turn"], "summary")
+        turn = recovery_turn(
+            agent, run["turn"], "summary", verify_terminal=job.get("verify_terminal") is True
+        )
         if (info.get("status") or {}).get("type") == "active":
             raise HistoryError("not_ready")
         if not first_input_matches(turn["items"], rid):
             raise HistoryError("mismatch")
+        if turn["status"] != "completed":
+            if not terminal_thread_matches(info, turn):
+                raise HistoryError("not_ready")
+            if not confirmed_end(turn, run["turn"], rid):
+                raise HistoryError("mismatch")
+            self.check_at = 0
+            self.check()
+            current, record = recovery_run(cfg, row, job)
+            if old != current or record["turn"] != run["turn"]:
+                raise HistoryError("changed")
+            latest = recovery_turn(agent, run["turn"], "notLoaded", verify_terminal=True)
+            if latest["status"] != turn["status"]:
+                raise HistoryError("changed")
+            self.send("history_finish", status="failed", error="not_completed", terminal=True)
+            return
         answer = history_text(turn["items"], False)
         if not answer:
             raise HistoryError("no_answer")

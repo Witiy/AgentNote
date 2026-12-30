@@ -1,6 +1,9 @@
 """Long phone tasks, recovery and desktop activity with the real HTTP service."""
 
+import contextlib
 import json
+import os
+import sqlite3
 import threading
 import unittest
 from types import SimpleNamespace
@@ -86,6 +89,94 @@ class Tracking(unittest.TestCase):
             manage.BridgeWorkers(self.cfg).poll(once=True)
         self.assertEqual(len(self.starts()), 1)
 
+    def test_verified_end_preserves_original_and_continues_once_in_place(self):
+        self.verified_continuation("interrupted")
+
+    def test_loaded_system_error_requires_verified_failed_turn(self):
+        agent = manage.LocalCodex(None, self.row["thread"])
+        info = dict(id=self.row["thread"], cwd=self.row["cwd"], status=dict(type="systemError"))
+        with self.assertRaises(common.AgentNoteError):
+            agent.check_thread(info, self.row)
+        agent.failed_turn = (self.turn, self.jid)
+        with (
+            patch.object(
+                agent,
+                "latest_turn",
+                return_value=dict(
+                    id=str(uuid4()),
+                    status="failed",
+                    items=[dict(type="userMessage", clientId=self.jid)],
+                ),
+            ),
+            self.assertRaises(common.AgentNoteError),
+        ):
+            agent.check_thread(info, self.row)
+        self.verified_continuation("failed")
+
+    def verified_continuation(self, status):
+        self.interrupt()
+        request = dict(
+            self.case.event, id=str(uuid4()), text="What was finished?", continue_after=self.jid
+        )
+        new_turn = str(uuid4())
+        real_rpc = manage.LocalCodex.call
+
+        def rpc(peer, method, **params):
+            if method == "thread/turns/list":
+                return dict(
+                    data=[
+                        dict(
+                            id=self.turn,
+                            status=status,
+                            items=[dict(type="userMessage", clientId=self.jid)],
+                        )
+                    ]
+                )
+            reply = real_rpc(peer, method, **params)
+            if status == "failed" and method in ("thread/read", "thread/resume"):
+                reply["thread"]["status"] = dict(type="systemError")
+            return reply
+
+        with patch.object(manage.LocalCodex, "call", autospec=True, side_effect=rpc):
+            manage.BridgeWorkers(self.cfg).poll(once=True)
+            self.assertFalse(manage.pending_tasks(self.cfg))
+            failed = self.item()["items"][0]["followup"]
+            self.assertTrue(failed["can_continue"])
+            self.assertEqual(len(self.starts()), 1)
+            for _ in range(2):
+                self.phone.post(
+                    "/api/questions/" + self.row["mid"] + "/reply", json=request
+                ).raise_for_status()
+            with patch.dict("os.environ", TEST_NEXT=new_turn):
+                manage.BridgeWorkers(self.cfg).poll(once=True)
+        starts = self.starts()
+        self.assertEqual(
+            [s["params"]["clientUserMessageId"] for s in starts], [self.jid, request["id"]]
+        )
+        self.assertEqual(starts[-1]["params"]["input"][0]["text"], request["text"])
+        self.assertTrue(all(s["params"]["threadId"] == self.row["thread"] for s in starts))
+        self.assertEqual(common.bindings(self.cfg)[self.row["session"]]["turn"], new_turn)
+        self.assertEqual(self.item()["items"][-1]["followup"]["previous"][0]["id"], self.jid)
+
+    def test_terminal_anchor_must_be_latest_and_match_first_user_message(self):
+        agent = manage.LocalCodex(None, self.row["thread"])
+        agent.failed_turn = (self.turn, self.jid)
+        original = dict(
+            id=self.turn, status="failed", items=[dict(type="userMessage", clientId=self.jid)]
+        )
+        for change in (
+            dict(id=str(uuid4())),
+            dict(status="completed"),
+            dict(status="inProgress"),
+            dict(items=[]),
+            dict(items=[dict(type="userMessage", clientId=str(uuid4())), *original["items"]]),
+        ):
+            with (
+                patch.object(agent, "latest_turn", return_value=dict(original, **change)),
+                self.assertRaises(common.AgentNoteError),
+            ):
+                agent.check_latest(self.row)
+
     def test_reconnect_does_not_repeat_prompt(self):
         self.interrupt()
         self.resume()
@@ -108,6 +199,105 @@ class Tracking(unittest.TestCase):
         self.resume()
         self.assertEqual(len(self.item()["items"]), 2)
         self.assertFalse(manage.pending_tasks(self.cfg))
+
+    def expire_receipt(self):
+        with (
+            contextlib.closing(sqlite3.connect(self.case.home / "data/messages.sqlite3")) as db,
+            db,
+        ):
+            db.execute("UPDATE an_jobs SET updated=updated-310,created_at=created_at-310")
+        self.assertEqual(self.item()["items"][0]["followup"]["status"], "expired")
+
+    def lose_running_receipt(self):
+        self.queue()
+        with patch.object(manage, "receipt", side_effect=ConnectionError()):
+            manage.BridgeWorkers(self.cfg).poll(once=True)
+        (task,) = manage.pending_tasks(self.cfg)
+        self.assertEqual(task["turn"], self.turn)
+        self.expire_receipt()
+
+    def test_lost_running_receipt_after_claim_timeout(self):
+        self.lose_running_receipt()
+        self.resume()
+        current, prior = self.item()["items"]
+        self.assertEqual(prior["followup"]["status"], "completed")
+        self.assertEqual(current["body"], "recovered answer")
+        self.assertFalse(manage.pending_tasks(self.cfg))
+
+    def test_expired_receipt_cannot_adopt_a_different_turn_or_block_the_session(self):
+        self.lose_running_receipt()
+        self.turn = str(uuid4())
+        self.resume()
+        self.assertFalse(manage.pending_tasks(self.cfg))
+        self.assertEqual(self.item()["items"][0]["followup"]["status"], "expired")
+
+    def test_expired_submission_without_matching_client_id_releases_tracking(self):
+        self.interrupt(lost_ack=True)
+        self.expire_receipt()
+
+        def later_input(peer, method, **params):
+            result = self.snapshot(peer, method, **params)
+            if "data" in result:
+                # Only a later steer carries the ID. Never adopt this turn.
+                result["data"][0]["items"].insert(
+                    0, dict(type="userMessage", clientId=str(uuid4()))
+                )
+            return result
+
+        with patch.object(manage.LocalCodex, "call", autospec=True, side_effect=later_input):
+            manage.BridgeWorkers(self.cfg).poll(once=True)
+        self.assertEqual(len(self.starts()), 1)
+        self.assertFalse(manage.pending_tasks(self.cfg))
+        self.assertEqual(len(self.item()["items"]), 1)
+
+    def test_expired_submission_recovers_by_exact_first_client_id(self):
+        self.interrupt(lost_ack=True)
+        self.expire_receipt()
+        self.resume()
+        self.assertFalse(manage.pending_tasks(self.cfg))
+        self.assertEqual(self.item()["items"][0]["body"], "recovered answer")
+
+    def test_duplicate_stop_keeps_latest_binding(self):
+        # Simulate a v0.9.1 database, complete with its original binding.
+        with common.mobile_db() as db:
+            db.execute("DROP TABLE delivered_turns")
+            db.execute("DROP TABLE pending_media")
+        self.case.trigger(turn_id=self.turn, last_assistant_message="B")
+        latest = common.bindings(self.cfg)[self.row["session"]]
+        self.assertEqual(latest["turn"], self.turn)
+        self.case.trigger()
+        self.assertEqual(common.bindings(self.cfg)[self.row["session"]], latest)
+        # Older servers don't mark duplicate notifications stale.
+        with patch.object(mobile.hook, "notify", return_value="silent"):
+            mobile.hook.deliver(self.case.hook, "Stop")
+        self.assertEqual(common.bindings(self.cfg)[self.row["session"]], latest)
+
+    def test_filtered_phone_result_keeps_parent_for_recovery(self):
+        self.queue()
+        notify = mobile.hook.notify
+
+        def disable_stop(cfg, payload):
+            self.phone.post(
+                "/api/preferences",
+                json=dict(action="mobile", rules=[dict(project="Study", levels={"stop": "off"})]),
+            ).raise_for_status()
+            return notify(cfg, payload)
+
+        with patch.object(mobile.hook, "notify", side_effect=disable_stop):
+            manage.BridgeWorkers(self.cfg).poll(once=True)
+        self.assertEqual(len(self.starts()), 1)
+        self.assertFalse(manage.pending_tasks(self.cfg))
+        self.assertEqual(common.bindings(self.cfg)[self.row["session"]], self.row)
+        self.assertEqual(len(self.item()["items"]), 1)
+
+    def test_unsubmitted_job_does_not_suppress_desktop_hook(self):
+        self.queue()
+        with patch.dict(os.environ, TEST_FAIL="busy"):
+            manage.BridgeWorkers(self.cfg).poll(once=True)
+        self.assertFalse(self.starts())
+        self.case.trigger(hook_event_name="UserPromptSubmit", turn_id=self.turn, prompt="test")
+        with common.mobile_db() as db:
+            self.assertEqual(db.execute("SELECT turn FROM desktop_runs").fetchone()[0], self.turn)
 
     def test_recover_after_100_newer_chats(self):
         self.interrupt()
@@ -226,6 +416,27 @@ class Tracking(unittest.TestCase):
         with common.mobile_db() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM desktop_runs").fetchone()[0], 0)
         self.assertEqual(self.item()["catalog"][0]["task"], "completed")
+
+    def test_desktop_failure_without_hook_closes_exact_activity_and_progress(self):
+        self.case.mobile("progress", "on", confirm="PROGRESS")
+        self.case.trigger(hook_event_name="UserPromptSubmit", turn_id=self.turn, prompt="private")
+        with common.mobile_db() as db:
+            db.execute("UPDATE desktop_runs SET started=started-700")
+            self.assertTrue(db.execute("SELECT 1 FROM progress_runs").fetchone())
+        self.assertEqual(self.item()["catalog"][0]["task"], "running")
+        with patch.object(
+            manage.LocalCodex, "snapshot", return_value=(dict(id=self.turn, status="failed"), None)
+        ):
+            with (
+                patch.object(manage, "post", side_effect=ConnectionError()),
+                self.assertRaises(ConnectionError),
+            ):
+                manage.observe_desktop(self.cfg)
+            manage.observe_desktop(self.cfg)
+        self.assertEqual(self.item()["catalog"][0]["task"], "failed")
+        with common.mobile_db() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM desktop_runs").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM progress_runs").fetchone())
 
     def test_parallel_distinct_sessions_and_no_second_claim_on_busy_session(self):
         self.queue()

@@ -72,18 +72,17 @@ def post(cfg, payload):
 
 def content_policy(cfg, project, *, job_id=None):
     request = {"action": "policy", "project": project["project"]}
-    inherited = permission_mode(project) == "inherit"
-    if inherited and job_id:
-        request["job_id"] = job_id
+    if job_id:
+        request.update(source=cfg[2], job_id=job_id)
     result = post(cfg, request)
     return allowed(project, result, job_id)
 
 
 def allowed(project, result, job_id=None):
     sync = result.get("sync") is True
-    compatible = permission_mode(project) != "inherit" or (
-        result.get("supports_inherit") is True and (not job_id or result.get("job_valid") is True)
-    )
+    compatible = (
+        permission_mode(project) != "inherit" or result.get("supports_inherit") is True
+    ) and (not job_id or result.get("job_valid") is True)
     return sync, sync and bool(project["reply"]) and result.get("reply") is True and compatible
 
 
@@ -140,11 +139,12 @@ def activity(cfg, project, event):
     session = session_key(project["scope"], thread)
     cancelled = event["hook_event_name"] == "Interrupt"
     if cancelled:
-        clear_observation(session, turn)
         finish_prompt(project, session, turn)
     with keep_alive(cfg[0]):
         policy = desktop_policy(cfg, project)
         if policy.get("sync") is not True or policy.get("supports_prompts") is not True:
+            if cancelled:
+                clear_observation(session, turn)
             return
         payload = dict(
             action="activity",
@@ -162,7 +162,8 @@ def activity(cfg, project, event):
             # its new turn id. Ignore that window rather than mislabel phone input.
             if db.execute(
                 """SELECT 1 FROM runs WHERE session=?
-                   AND (turn=? OR (turn IS NULL AND started>=?))""",
+                   AND (turn=? OR (turn IS NULL AND started>=?
+                       AND EXISTS (SELECT 1 FROM tracking t WHERE t.id=runs.id)))""",
                 (session, turn, started - 120),
             ).fetchone():
                 return
@@ -201,7 +202,9 @@ def activity(cfg, project, event):
                     ):
                         payload.update(desktop_prompt=prompt, prompt_truncated=truncated)
         # Let Stop consume the cached text even if this request fails or arrives late.
-        post(cfg, payload)
+        result = post(cfg, payload)
+        if cancelled and result.get("ok") is True:
+            clear_observation(session, turn)
 
 
 def attach_text(cfg, data, text, deadline=None):
@@ -244,7 +247,7 @@ def notify(cfg, payload):
     if (data.get("status") == "notice" and delivery in ("push", "silent")) or (
         data.get("status") == "suppressed" and delivery in ("off", "duplicate")
     ):
-        return delivery
+        return "stale" if data.get("stale") is True else delivery
     raise AgentNoteError("未识别的消息回执。")
 
 
@@ -301,7 +304,7 @@ def media_epoch(scope):
         return row[0] if row else None
 
 
-def remember_media(epoch, session, mid, text):
+def remember_media(epoch, session, mid, text, *, job_id=None):
     refs = media_links(text)
     if not refs:
         return
@@ -311,6 +314,12 @@ def remember_media(epoch, session, mid, text):
             return
         db.execute("BEGIN IMMEDIATE")
         if not db.execute("SELECT 1 FROM media_grants WHERE media_epoch=?", (epoch,)).fetchone():
+            return
+        if job_id:
+            db.executemany(
+                "INSERT OR IGNORE INTO pending_media VALUES(?,?,?,?,?,?)",
+                ((job_id, epoch, mid, session, ref, stamp) for ref in refs),
+            )
             return
         db.execute("DELETE FROM media_refs WHERE stamp<=?", (stamp - 30 * 86400,))
         db.executemany(
@@ -382,22 +391,32 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
         payload.pop("prompt_truncated", None)
         if "prompt_allowed" in payload:
             payload["prompt_allowed"] = bool(active["epoch"])
-    # Invalidate the previous association even if the most recent turn was not shared.
+
+    def save_refs():
+        # A link grant may not outlive its epoch or break the normal delivery receipt.
+        shared = payload.get("full_text") or text.strip()[: payload.get("chunks", 0) * 5000]
+        try:
+            remember_media(media, session, mid, shared, job_id=job_id)
+        except (sqlite3.Error, OSError, AgentNoteError):
+            pass
+
+    if job_id and media and sync:
+        save_refs()
     delivery = notify(cfg, payload)
-    remember_turn(
+    # A superseded Stop cannot replace a newer binding. A filtered phone
+    # answer leaves its parent available for an explicit history recovery.
+    if delivery == "stale" or (job_id and delivery not in ("push", "silent")):
+        return delivery
+    accepted = remember_turn(
         project,
         mid,
         thread,
         turn,
         replyable=payload["can_reply"] and delivery in ("push", "silent"),
+        job_id=job_id,
     )
-    if media and sync and delivery in ("push", "silent"):
-        # A link grant may not outlive its epoch or break the normal delivery receipt.
-        shared = payload.get("full_text") or text.strip()[: payload.get("chunks", 0) * 5000]
-        try:
-            remember_media(media, session, mid, shared)
-        except (sqlite3.Error, OSError, AgentNoteError):
-            pass
+    if accepted and not job_id and media and sync and delivery in ("push", "silent"):
+        save_refs()
     return delivery
 
 

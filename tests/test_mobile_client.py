@@ -52,6 +52,8 @@ def sign(row, payload):
         payload.get("running_id") or "",
         payload["text"],
     ]
+    if payload.get("continue_after"):
+        fields.append(payload["continue_after"])
     body = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
     return hmac.digest(row["project_key"].encode(), body, "sha256").hex()
 
@@ -612,6 +614,18 @@ class MobileTests(unittest.TestCase):
             ):
                 with self.subTest(changes=changes), self.assertRaises(common.AgentNoteError):
                     manage.run_job(self.cfg, {**job, **changes}, row)
+            after = str(uuid4())
+            continued = dict(
+                job, continue_after=after, proof=sign(row, dict(payload, continue_after=after))
+            )
+            manage.verify_permission(row, continued, "reply", None)
+            for tampered in (
+                dict(continued, continue_after=str(uuid4())),
+                dict(job, proof=continued["proof"]),
+                dict(job, continue_after=after),
+            ):
+                with self.assertRaises(common.AgentNoteError):
+                    manage.verify_permission(row, tampered, "reply", None)
             steering = dict(payload, action="steer", id=str(uuid4()), running_id=job["id"])
             extra = dict(
                 job,
@@ -663,7 +677,7 @@ class MobileTests(unittest.TestCase):
                     job.update(
                         permission_mode="inherit", proof=sign(row, dict(job, action="continue"))
                     )
-                change = {"job_valid": False} if inherit else {"reply": False}
+                change = {"job_valid": False}
                 with (
                     self.subTest(inherit=inherit),
                     patch.object(
@@ -674,7 +688,8 @@ class MobileTests(unittest.TestCase):
                     self.assertRaisesRegex(common.AgentNoteError, "追问已失效"),
                 ):
                     manage.run_job(self.cfg, job, row)
-                self.assertEqual(self.messages[-1].get("job_id"), job["id"] if inherit else None)
+                self.assertEqual(self.messages[-1]["job_id"], job["id"])
+                self.assertEqual(self.messages[-1]["source"], self.cfg[2])
             submit.assert_not_called()
 
     def test_no_inheritance_after_server_downgrade_or_reauthorization(self):
@@ -1065,6 +1080,12 @@ class MobileTests(unittest.TestCase):
         self.assertEqual(len(starts), 2)
         self.assertEqual(starts[0]["params"]["input"][0]["text"], self.event["text"])
         self.assertTrue(all("method" in json.loads(line) for line in log))
+        # A successful steer has no independent turn. Its reservation must
+        # not suppress the next real desktop turn during the 120s ACK window.
+        desktop = str(uuid4())
+        self.trigger(hook_event_name="UserPromptSubmit", turn_id=desktop, prompt="desktop")
+        with common.mobile_db() as db:
+            self.assertEqual(db.execute("SELECT turn FROM desktop_runs").fetchone()[0], desktop)
         if inherit:
             self.assertTrue(
                 all(

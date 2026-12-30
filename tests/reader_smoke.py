@@ -11,6 +11,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from playwright.sync_api import sync_playwright
 
@@ -105,6 +106,7 @@ def documents(browser, example):
             '<img src="data:image/png;base64,' + base64.b64encode(plot).decode() + '">'
             "<p>图 1　不同颜色代表不同细胞群，箭头表示预测的分化方向。图中数据仅用于界面演示。</p>"
             '<section style="break-before:page"><h1>分组说明</h1><p>第二页 · 模拟数据</p></section>'
+            '<section style="break-before:page"><h1>分析小结</h1><p>第三页 · 模拟数据</p></section>'
         )
         page.evaluate("document.fonts.ready")
         return plot, page.pdf(prefer_css_page_size=True)
@@ -181,6 +183,13 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
     page.click("#runningRows .session-row")
     page.wait_for_selector(".live-progress li")
     snap("progress")
+    page.click("#exitThread")
+    page.click("#openInbox")
+    page.wait_for_selector("#tabs")
+    assert not page.locator("#cards .live-progress").count()
+    page.click("#openDirectory")
+    page.click("#runningRows .session-row")
+    page.wait_for_selector(".live-progress li")
     page.click(".live-progress summary")
     page.click("#chatRefresh")
     assert not page.locator(".live-progress details").evaluate("d => d.open")
@@ -312,18 +321,42 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
         snap(kind)
         owner.locator(".media-preview").click()
         if index:
-            page.get_by_text("1 / 2", exact=True).wait_for()
+            page.get_by_text("1 / 3", exact=True).wait_for()
             pdf_has_content()
             snap("pdf-full")
+            page.evaluate("""() => {
+              const getPage = reading.pdf.getPage.bind(reading.pdf);
+              reading.pdf.getPage = n => {
+                if (n === 2) {
+                  reading.pdf.getPage = getPage;
+                  throw new Error('unreadable page');
+                }
+                return getPage(n);
+              };
+            }""")
             page.get_by_text("下一页").click()
-            page.get_by_text("2 / 2", exact=True).wait_for()
+            page.get_by_text("2 / 3", exact=True).wait_for()
+            assert "无法显示" in page.inner_text(".viewer-status")
+            assert not page.locator(".viewer-surface canvas").count()
+            page.get_by_text("下一页").click()
+            page.get_by_text("3 / 3", exact=True).wait_for()
             pdf_has_content()
             page.get_by_text("上一页").click()
-            page.get_by_text("1 / 2", exact=True).wait_for()
+            page.get_by_text("2 / 3", exact=True).wait_for()
+            pdf_has_content()
+            page.get_by_text("上一页").click()
+            page.get_by_text("1 / 3", exact=True).wait_for()
         else:
             snap("image-full")
         page.get_by_label("放大", exact=True).click()
         assert "150%" in page.locator(".viewer-zoom").inner_text()
+        if index:
+            case.turn = case.hook["turn_id"] = str(uuid4())
+            case.trigger(last_assistant_message="图注已经核对完毕。")
+            page.evaluate("sync()")
+            page.get_by_text("图注已经核对完毕。").wait_for()
+            assert page.is_visible(".media-viewer") and "150%" in page.inner_text(".viewer-zoom")
+            pdf_has_content()
         page.get_by_label("放大", exact=True).click()
         if not index:
             assert page.locator(".viewer-map").is_visible()
@@ -360,9 +393,7 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
         assert {"pdf.min.mjs", "pdf.worker.min.mjs"} <= scripts
     # A real application denial must remain distinguishable from an empty gateway 403.
     phone.post("/api/preferences", json={"action": "mobile", "sync": False}).raise_for_status()
-    # The permission revision replaces the turn's DOM (can_reply changes).
-    # Apply it before requesting the attachment so a background refresh cannot
-    # discard the denial message between the HTTP response and the assertion.
+    # Apply the permission change before requesting the attachment.
     page.evaluate("sync()")
     page.wait_for_function("items.length > 0 && items.every(i => !i.can_reply)")
     image = page.locator(".attachment").first

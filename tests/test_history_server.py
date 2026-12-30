@@ -790,3 +790,53 @@ class HistoryServer(AccountFixture):
             self.batch(jid, turns=[self.turn])
             self.finish(jid)
             self.assertEqual(self.chat()["items"][0]["full_text"], "历史文本")
+
+    def test_failed_recovery_needs_explicit_terminal_evidence_before_next_message(self):
+        parent, rid = self.timed_out(inherit=True)
+        next_request = dict(
+            action="continue",
+            id=uid(),
+            text="A new question",
+            continue_after=rid,
+            permission_mode="inherit",
+            proof="ea" * 32,
+        )
+        route = respond(parent)
+        self.post(route, self.phone, next_request, 409)
+        jid = self.new(kind="recover", recover_id=rid)
+        finish = dict(action="history_finish", id=jid, status="failed", error="not_completed")
+        self.post(AGENT, self.agent, finish)
+        self.assertFalse(self.chat()["items"][0]["followup"].get("can_continue"))
+        self.post(route, self.phone, next_request, 409)
+        jid = self.new(kind="recover", recover_id=rid)
+        self.post(AGENT, self.agent, dict(finish, id=jid, terminal=True, error="not_ready"), 422)
+        self.post(AGENT, self.agent, dict(finish, id=jid, terminal=True))
+        self.assertTrue(self.state(jid)["can_continue"])
+        self.assertTrue(self.chat()["items"][0]["followup"]["can_continue"])
+        self.post(route, self.phone, dict(next_request, proof="cd" * 32), 409)
+        self.post(route, self.phone, next_request)
+        self.post(route, self.phone, next_request)
+        self.post(route, self.phone, dict(next_request, id=uid()), 409)
+        step = self.chat()["items"][0]["followup"]
+        self.assertEqual(step["previous"][0]["id"], rid)
+        self.assertNotIn("phone", step["previous"][0])
+        self.assertNotIn("proof", step["previous"][0])
+        job = self.post(AGENT, self.agent, dict(action="claim", sessions=[SESSION]))["job"]
+        self.assertEqual(
+            (job["after_turn"], job["continue_after"], job["text"]),
+            (rid, rid, next_request["text"]),
+        )
+        self.post(
+            AGENT,
+            self.agent,
+            dict(action="receipt", id=job["id"], status="failed", not_submitted=True),
+        )
+        self.post(
+            route,
+            self.phone,
+            dict(next_request, id=uid(), continue_after=job["id"], proof="bc" * 32),
+        )
+        job2 = self.post(AGENT, self.agent, dict(action="claim", sessions=[SESSION]))["job"]
+        self.assertEqual(job2["after_turn"], rid)
+        self.post(AGENT, self.agent, answer(job_id=rid), 409)
+        self.assertFalse(self.state(jid).get("can_continue"))

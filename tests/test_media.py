@@ -211,6 +211,51 @@ class MediaTransfer(unittest.TestCase):
         self.read("plot.png", "image/png", PNG)
         self.assertEqual((self.case.home / "proxy.log").read_text().count("turn/start"), 1)
 
+    def lose_answer_receipt(self):
+        self.enable()
+        self.deliver("initial")
+        self.phone.post(
+            "/api/questions/" + self.mid + "/reply", json=self.case.event
+        ).raise_for_status()
+        notify = hook.notify
+
+        def interrupted(cfg, payload):
+            notify(cfg, payload)
+            raise ConnectionError()
+
+        with (
+            patch.dict(os.environ, TEST_ANSWER="[图](plot.png)"),
+            patch.object(hook, "notify", side_effect=interrupted),
+        ):
+            manage.BridgeWorkers(self.cfg).poll(once=True)
+        self.assertTrue(manage.pending_tasks(self.cfg))
+        self.mid = self.phone.get("/api/inbox").json()["items"][0]["id"]
+        with common.mobile_db() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM media_refs").fetchone())
+            row = db.execute("SELECT * FROM pending_media").fetchone()
+            self.assertEqual(row["mid"], self.mid)
+            self.assertNotIn("plot.png", str(tuple(row)))
+
+    def test_lost_receipt_restores_original_media_without_resending(self):
+        self.lose_answer_receipt()
+        manage.BridgeWorkers(self.cfg).poll(once=True)
+        self.assertFalse(manage.pending_tasks(self.cfg))
+        self.read("plot.png", "image/png", PNG)
+        self.assertEqual((self.case.home / "proxy.log").read_text().count("turn/start"), 1)
+        with common.mobile_db() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM pending_media").fetchone())
+
+    def test_lost_receipt_cannot_reuse_a_replaced_media_grant(self):
+        self.lose_answer_receipt()
+        self.case.mobile("media", "off")
+        self.enable()
+        manage.BridgeWorkers(self.cfg).poll(once=True)
+        self.assertFalse(manage.pending_tasks(self.cfg))
+        path = self.ticket()
+        with patch.object(manage, "media_file", side_effect=AssertionError):
+            manage.media_once(self.cfg)
+        self.assertEqual(self.phone.get(path).status_code, 409)
+
     def test_grant_epoch_and_local_manifest(self):
         self.case.mobile("media", "on", confirm="NO")
         self.deliver()

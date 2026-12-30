@@ -86,12 +86,20 @@ class Followup(Strict):
     id: UUID4
     running_id: UUID4 | None = None
     retry_of: UUID4 | None = None
+    continue_after: UUID4 | None = None
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
     permission_mode: PermissionMode = "readonly"
     proof: Proof | None = None
 
     @model_validator(mode="after")
     def validate_permission(self):
+        if self.continue_after and (
+            self.action != "continue"
+            or self.continue_after == self.id
+            or self.retry_of
+            or self.running_id
+        ):
+            raise ValueError("继续对话需要独立的新消息编号")
         if self.retry_of and (self.action != "continue" or self.retry_of == self.id):
             raise ValueError("仅允许以新编号重试未提交的追问")
         if self.permission_mode == "inherit" and not self.proof:
@@ -171,9 +179,15 @@ class Receipt(Strict):
     error: str | None = Field(default=None, max_length=160)
     steerable: Flag = False
     not_submitted: Flag = False
+    terminal: Flag = False
+    verified_start: Flag = False
 
     @model_validator(mode="after")
     def check_failure(self):
+        if self.verified_start and self.status != "running":
+            raise ValueError("仅运行回执能核对已启动的任务")
+        if self.terminal and (self.status != "failed" or self.not_submitted or self.steerable):
+            raise ValueError("仅已提交的失败回执可以确认原回合结束")
         if self.not_submitted and (self.status != "failed" or self.steerable):
             raise ValueError("仅失败回执可标明尚未提交")
         return self
@@ -431,6 +445,13 @@ class HistoryFinish(Strict):
     id: UUID4
     status: Literal["completed", "failed"]
     error: str | None = Field(default=None, max_length=160)
+    terminal: Flag = False
+
+    @model_validator(mode="after")
+    def check_terminal(self):
+        if self.terminal and (self.status != "failed" or self.error != "not_completed"):
+            raise ValueError("仅中断或失败的原回合可以确认结束")
+        return self
 
 
 class HistoryRequest(Strict):

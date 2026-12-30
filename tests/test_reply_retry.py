@@ -233,6 +233,56 @@ class ReplyRetry(AccountFixture):
         self.post(AGENT, self.original, answer(source="Desktop"))
         self.assertFalse(self.post(AGENT, self.original, policy)["job_valid"])
 
+    def test_queue_expiry_can_continue_but_claim_expiry_needs_local_evidence(self):
+        msg = answer()
+        self.post(AGENT, self.agent, msg)
+        route = respond(msg["id"])
+        self.mid = msg["id"]
+        original = dict(action="continue", id=uid(), text="expired")
+        self.post(route, self.phone, original)
+        t = self.package.now()
+        with patch.object(self.package, "now", return_value=t + 901):
+            step = self.step()
+            self.assertTrue(step["can_continue"])
+            self.assertFalse(step["recoverable"])
+            new = dict(original, id=uid(), continue_after=original["id"], text="new question")
+            self.post(route, self.phone, new)
+            self.assertEqual(self.post(AGENT, self.agent, self.claim)["job"]["id"], new["id"])
+        with patch.object(self.package, "now", return_value=t + 1203):
+            step = self.step()
+            self.assertFalse(step.get("can_continue"))
+            self.assertTrue(step["recoverable"])
+            late = dict(action="receipt", id=new["id"], status="running")
+            self.post(AGENT, self.agent, late, 409)
+            self.post(AGENT, self.agent, dict(late, verified_start=True))
+            self.assertEqual(self.step()["status"], "running")
+            self.post(AGENT, self.agent, dict(late, status="failed", terminal=True))
+            self.assertTrue(self.step()["can_continue"])
+
+    def test_terminal_receipts_require_a_started_reply_and_keep_steers(self):
+        self.receive()
+        jid = self.request["id"]
+        end = dict(action="receipt", id=jid, status="failed", terminal=True)
+        self.post(AGENT, self.agent, end, 409)
+        self.post(AGENT, self.agent, dict(end, not_submitted=True), 422)
+        self.post(
+            AGENT, self.agent, dict(action="receipt", id=jid, status="running", steerable=True)
+        )
+        self.post(
+            self.route, self.phone, dict(action="steer", running_id=jid, id=uid(), text="more")
+        )
+        self.post(AGENT, self.agent, end)
+        self.assertTrue(self.step()["can_continue"])
+        nxt = dict(self.request, id=uid(), continue_after=jid, text="new")
+        self.post(self.route, self.phone, dict(nxt, retry_of=jid), 422)
+        self.post(self.route, self.phone, nxt)
+        step = self.step()
+        self.assertEqual(step["previous"][0]["steers"][0]["text"], "more")
+        self.assertFalse(step["steers"])
+        self.post(self.route, self.phone, self.request, 409)
+        self.post(AGENT, self.agent, answer(job_id=jid), 409)
+        self.assertEqual(self.post(AGENT, self.agent, self.claim)["job"]["id"], nxt["id"])
+
 
 class BridgePresence(AccountFixture):
     def setUp(self):

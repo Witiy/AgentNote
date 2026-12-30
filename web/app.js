@@ -956,7 +956,7 @@ function openViewer(state) {
     surface.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + scale + ')';
     level.textContent = Math.round(100 * scale) + '%';
     minus.disabled = scale <= 1;
-    plus.disabled = scale >= 6;
+    plus.disabled = !surface.firstChild || scale >= 6;
     space.classList.toggle('magnified', scale > 1);
     overview.hidden = scale <= 1 || !width || !height;
     if (!overview.hidden) {
@@ -979,6 +979,7 @@ function openViewer(state) {
     draw();
   }
   function magnify(value, px = 0, py = 0, dx = 0, dy = 0) {
+    if (!surface.firstChild) return;
     const next = Math.max(1, Math.min(6, value));
     x = px + dx + (x - px) * next / scale;
     y = py + dy + (y - py) * next / scale;
@@ -1052,13 +1053,18 @@ function openViewer(state) {
       const canvas = await pdfCanvas(pdfPage, Math.max(1800, space.clientWidth * 4), 6000000);
       if (fullscreen !== active) return;
       showGraphic(canvas, canvas.width / canvas.height);
-      page = number;
-      current.textContent = page + ' / ' + state.pdf.numPages;
       status.textContent = '';
     } catch {
-      status.textContent = '此页无法显示，可翻页或保存 PDF。';
+      if (fullscreen !== active) return;
+      // A broken page must not strand the reader or leave another page under its number.
+      surface.replaceChildren();
+      overview.replaceChildren();
+      fit();
+      status.textContent = '第 ' + number + ' 页无法显示，可翻页或保存 PDF。';
     } finally {
       rendering = false;
+      page = number;
+      current.textContent = page + ' / ' + state.pdf.numPages;
       prev.disabled = page <= 1;
       next.disabled = page >= state.pdf.numPages;
     }
@@ -1476,7 +1482,7 @@ function permissionBadge(item) {
   return badge;
 }
 // Keep unsent text, retry IDs and expansion state with the exact original target.
-function conversationKey(item, steering = false) {
+function conversationKey(item, steering = false, targetId = steering ? item.followup?.id : null) {
   const target = [
     item.id,
     item.device,
@@ -1485,7 +1491,7 @@ function conversationKey(item, steering = false) {
     permissionMode(item),
     item.key_id,
   ];
-  if (steering) target.push(item.followup?.id);
+  if (targetId) target.push(targetId);
   return (steering ? 'steer:' : 'continue:') + JSON.stringify(target);
 }
 
@@ -1614,6 +1620,7 @@ function projectVerifier(item, form, update, feedback = show) {
             item.session,
             request.running_id || '',
             request.text,
+            ...(request.continue_after ? [request.continue_after] : []),
           ],
     );
     request.proof = hex(await crypto.subtle.sign('HMAC', key, utf8.encode(payload)));
@@ -1731,9 +1738,21 @@ function fullControl(root, item, summary, tools) {
   root.addEventListener('loadfull', loadFull);
   setExpanded(expanded.get(key) ?? autoExpand, false);
 }
+// A response can reach a different instance of the same form after navigation.
+// Match both the conversation and the exact target turn, including a failed one.
+function updateReply(item, key, accepted = null, hint = '') {
+  if (accepted) {
+    if (drafts.get(key)?.trim() === accepted.text) drafts.delete(key);
+    retryIds.delete(key);
+  }
+  $('continue-' + item.id)?.dispatchEvent(
+    new CustomEvent('submission', { detail: { key, accepted, hint } }),
+  );
+}
 function conversationInput(item, tools, root, steering) {
   const label = steering ? '补充说明' : '回复';
-  const key = conversationKey(item, steering);
+  const after = !steering && canContinue(item) ? item.followup : null;
+  const key = conversationKey(item, steering, after?.id);
   const inherit = permissionMode(item) === 'inherit';
   const form = element('form', 'reply continue', '');
   const docked = !tools;
@@ -1773,6 +1792,21 @@ function conversationInput(item, tools, root, steering) {
   const sendLabel = inherit ? (steering ? '按电脑权限补充' : '按电脑权限发送') : '发送';
   const send = element('button', 'solid', sendLabel);
   row.append(caution, send);
+  let edit;
+  if (after) {
+    const notice = element('div', 'continue-hint', '');
+    const detail = after.not_submitted
+      ? '上条消息未提交，可发送新消息。'
+      : '上轮可能已部分执行，重发前请核对。';
+    edit = button('编辑重发', 'plain', () => {
+      if (input.disabled || input.value) return;
+      input.value = after.text;
+      input.dispatchEvent(new Event('input'));
+      input.focus();
+    });
+    notice.append(element('span', '', detail), edit);
+    form.append(notice);
+  }
   form.append(info, input);
   const verifier = inherit ? projectVerifier(item, form, update) : null;
   if (inherit) {
@@ -1800,11 +1834,33 @@ function conversationInput(item, tools, root, steering) {
   }
   form.append(row);
   root.append(form);
+  const defaultCaution = caution.textContent;
+  let submitted = false;
   function update() {
-    input.disabled = sending.has(key);
+    input.disabled = submitted || sending.has(key);
+    if (edit) edit.disabled = input.disabled || !!input.value;
     send.disabled = input.disabled || !input.value.trim() || (inherit && !verifier.ready());
     if (!input.disabled && input.value) send.textContent = sendLabel;
   }
+  form.addEventListener('submission', ({ detail }) => {
+    if (detail.key !== key) return;
+    if (detail.hint) caution.textContent = detail.hint;
+    if (detail.accepted) {
+      if (caution.textContent !== defaultCaution && $('message').textContent === caution.textContent)
+        $('message').hidden = true;
+      caution.textContent = defaultCaution;
+      if (input.value.trim() === detail.accepted.text) {
+        input.value = '';
+        if (docked) input.style.height = 'auto';
+      }
+      if (!steering) {
+        submitted = toggle.disabled = form.hidden = true;
+        title.textContent = label;
+        toggle.setAttribute('aria-expanded', 'false');
+      }
+    }
+    update();
+  });
   input.oninput = () => {
     if (input.value) drafts.set(key, input.value);
     else drafts.delete(key);
@@ -1832,35 +1888,32 @@ function conversationInput(item, tools, root, steering) {
             text,
             ...(inherit ? { permission_mode: 'inherit' } : {}),
             ...(steering ? { running_id: item.followup.id } : {}),
+            ...(after ? { continue_after: after.id } : {}),
           };
     sending.add(key);
     update();
+    let posted = false;
     try {
       if (inherit && !(await verifier.sign(request))) return;
       if (!form.isConnected || auth !== token) return;
       retryIds.set(key, request);
+      posted = true;
       await api('questions/' + encodeURIComponent(item.id) + '/reply', request);
       if (auth !== token) return;
-      drafts.delete(key);
-      retryIds.delete(key);
-      send.textContent = '已提交';
-      input.value = '';
-      form.hidden = !docked || !steering;
-      if (docked && steering) input.style.height = 'auto';
-      title.textContent = label;
-      toggle.setAttribute('aria-expanded', 'false');
-      if (!steering) toggle.disabled = true;
+      updateReply(item, key, request);
       show('已提交，等待发送端接收。');
     } catch (err) {
-      if (auth !== token) return;
+      if (auth !== token || (posted && !retryIds.has(key))) return;
       const hint = err.status
         ? err.message
         : '未确认发送结果。请先刷新，重试相同内容会沿用原编号。';
-      caution.textContent = hint;
+      updateReply(item, key, null, hint);
       show(hint);
     } finally {
-      sending.delete(key);
-      update();
+      if (auth === token) {
+        sending.delete(key);
+        updateReply(item, key);
+      }
     }
     await sync();
   };
@@ -1900,28 +1953,34 @@ function openMessage(id) {
   if (nodes.has(id)) render();
   else switchFolder(false);
 }
+function* followupEntries(step) {
+  if (!step) return;
+  let after;
+  for (const turn of [...(step.previous || []), step]) {
+    yield { entry: turn, steering: false, target: after };
+    for (const entry of turn.steers || []) yield { entry, steering: true, target: turn.id };
+    after = turn.id;
+  }
+}
 function reconcileDrafts(item) {
-  const step = item.followup;
-  for (const entry of [step, ...(step?.steers || [])]) {
-    if (!entry) continue;
-    const key = conversationKey(item, entry !== step);
-    const pending = retryIds.get(key);
-    if (pending?.id === entry.id) {
-      if (drafts.get(key)?.trim() === entry.text) drafts.delete(key);
-      retryIds.delete(key);
-    }
+  for (const { entry, steering, target } of followupEntries(item.followup)) {
+    const key = conversationKey(item, steering, target);
+    const request = retryIds.get(key);
+    if (request?.id === entry.id) updateReply(item, key, request);
   }
 }
 function staleDraft(item, root) {
   const step = item.followup;
   // A new desktop turn or disabled project can arrive while this phone is typing.
   // Keep the local draft accessible; never retarget it to a different turn.
-  const staleKey = [conversationKey(item), conversationKey(item, true)].find(
-    (key) =>
-      drafts.has(key) &&
-      !sending.has(key) &&
-      (key.startsWith('steer:') ? !step?.steerable : !item.can_reply),
-  );
+  const keys = [];
+  if (step || !item.can_reply) keys.push(conversationKey(item));
+  for (const turn of [...(step?.previous || []), step]) {
+    if (!turn) continue;
+    if (turn !== step || !turn.steerable) keys.push(conversationKey(item, true, turn.id));
+    if (turn !== step || !canContinue(item)) keys.push(conversationKey(item, false, turn.id));
+  }
+  const staleKey = keys.find((key) => drafts.has(key) && !sending.has(key));
   if (staleKey) {
     const note = element('div', 'answer', drafts.get(staleKey));
     note.prepend(element('b', '', '本轮已无法提交，请核对后再发送'));
@@ -1940,20 +1999,19 @@ function staleDraft(item, root) {
 function threadCard(root, item, summary) {
   const tools = element('div', 'thread-actions', '');
   const step = item.followup;
-  reconcileDrafts(item);
   if (item.has_full) fullControl(root, item, summary, tools);
   if (step) {
-    root.append(receipt(step, false));
-    if (canRetry(item)) tools.append(retryButton(item));
+    for (const { entry, steering } of followupEntries(step)) root.append(receipt(entry, steering));
+    if (!canContinue(item) && canRetry(item)) tools.append(retryButton(item));
     else if (canRecover(item)) tools.append(recoveryButton(item));
-    for (const s of step.steers || []) root.append(receipt(s, true));
     if (step.result_id)
       root.append(button('查看下一轮回复', 'plain next-turn', () => openMessage(step.result_id)));
   }
   root.append(tools);
-  if (permissionMode(item)) {
+  if (item.stop_disabled) root.append(element('p', 'chat-state', stopDisabledHint));
+  else if (permissionMode(item)) {
     if (step?.status === 'running' && step.steerable) conversationInput(item, tools, root, true);
-    else if (!step && item.can_reply) conversationInput(item, tools, root, false);
+    else if (step ? canContinue(item) : item.can_reply) conversationInput(item, tools, root, false);
   }
   staleDraft(item, root);
   if (!tools.children.length) tools.remove();
@@ -2496,14 +2554,24 @@ function historyKey(row, discovery, recoverId) {
   // Never reuse an ordinary sync for recovery, even in the same conversation.
   return JSON.stringify([deviceId(row), row.project, discovery ? null : row.session, recoverId]);
 }
-// Only an explicit, pre-submission rejection can be retried. Never infer one
-// from the error string, a missing heartbeat, or the absence of an answer.
+const stopDisabledHint = '请在通知设置或项目规则中将「回合结束」改为静默或推送，再继续对话。';
+// Only the server can confirm whether this failed turn may be followed by a
+// new one. Never infer it from an error string, a timeout or a missing answer.
+function canContinue(item) {
+  const step = item?.followup;
+  return !!(
+    step?.can_continue === true && step.id && step.text &&
+    (step.status === 'failed' || step.status === 'expired') &&
+    !step.result_id && !step.history_result_id &&
+    item.category === 'stop' && !item.history && !item.stop_disabled && permissionMode(item)
+  );
+}
 function canRetry(item) {
   const step = item?.followup;
   return !!(
     step?.not_submitted === true && step.retryable === true && step.status === 'failed' &&
     step.id && step.text && !step.result_id && !step.history_result_id &&
-    item.category === 'stop' && !item.history && !item.mobile_start && permissionMode(item)
+    item.category === 'stop' && !item.history && !item.mobile_start && !item.stop_disabled && permissionMode(item)
   );
 }
 function retryButton(item) {
@@ -2514,7 +2582,7 @@ function retryButton(item) {
 function confirmRetry(item) {
   const auth = token;
   const step = item.followup;
-  const key = conversationKey(item);
+  const key = conversationKey(item, false, step.id);
   if (sending.has(key)) return show('正在提交，请稍候。');
   const view = sheet('重试这条消息', projectPath(item) + ' · 会话 ' + item.session.slice(-6));
   const current = () => view === sheetID && auth === token;
@@ -2536,7 +2604,7 @@ function confirmRetry(item) {
   }
   function unchanged() {
     const latest = items.find((i) => i.id === item.id);
-    return canRetry(latest) && conversationKey(latest) === key &&
+    return canRetry(latest) && conversationKey(latest, false, step.id) === key &&
       latest.followup.id === step.id && latest.followup.text === step.text;
   }
   update();
@@ -2586,6 +2654,7 @@ function canRecover(item) {
   return !!(
     historyEnabled &&
     item?.session &&
+    !item.stop_disabled &&
     item.project &&
     step?.recoverable === true &&
     step.not_submitted !== true &&
@@ -2772,6 +2841,26 @@ async function requestHistory(row, opts, back) {
       }
       pendingHistory.delete(key);
       if (s.status === 'failed') {
+        if (recovering && s.kind === 'recover' && s.id === jobID && s.can_continue === true) {
+          await sync();
+          if (id !== sheetID || auth !== token) return;
+          const latest = items.find((item) => item.id === row.id);
+          const ready = latest?.followup?.id === opts.recover_id && canContinue(latest);
+          const detail = ready
+            ? '上轮已中断，没有完整回答。原消息没有重发。可返回对话发送新消息，重发前请核对已完成的操作。'
+            : '原消息没有重发。请返回对话，刷新后核对最新状态。';
+          content.replaceChildren(note(detail, 'history'));
+          primary('返回对话', () => {
+            closeHistory();
+            if (thread?.chat && sameChat(row, thread.info || { ...thread, source: thread.origin })) {
+              const current = thread;
+              requestAnimationFrame(() => {
+                if (thread === current) jumpToEnd();
+              });
+            } else openThread(row);
+          });
+          return;
+        }
         report(id, { status: 409, message: s.error || '本次历史请求未完成。' });
         const detail = recovering
           ? '问题没有重发。请先在原会话核对，若任务还在运行，可在完成后再找回。'
@@ -3265,6 +3354,17 @@ function composeNew(row) {
     effort.disabled = !levels.length;
   }
   updateEfforts(saved?.effort);
+  // Even when only the computer default remains, selecting it must be explicit.
+  let reselect = null;
+  if (saved?.model && model.value !== saved.model) reselect = model;
+  else if (saved?.effort && effort.value !== saved.effort) reselect = effort;
+  if (reselect) {
+    const placeholder = new Option('请重新选择', '-', false, true);
+    placeholder.disabled = true;
+    reselect.add(placeholder);
+    reselect.disabled = false;
+    fail('可用模型或推理强度已变化，请重新选择后发送。');
+  }
   const inherit = permissionMode(grant) === 'inherit';
   const write = grant.access === 'workspace';
   const info = element('div', 'row start-access', '');
@@ -3282,7 +3382,7 @@ function composeNew(row) {
   let busy = false;
   function update() {
     input.disabled = busy;
-    send.disabled = busy || !input.value.trim() || (inherit && !verifier.ready());
+    send.disabled = busy || !!reselect || !input.value.trim() || (inherit && !verifier.ready());
     discard.disabled = busy;
     discard.hidden = !newDrafts.has(key);
   }
@@ -3293,8 +3393,8 @@ function composeNew(row) {
         ...scope,
         text,
         id,
-        model: model.value,
-        effort: effort.value,
+        model: reselect ? saved.model : model.value,
+        effort: reselect ? saved.effort : effort.value,
         changed: Date.now(),
       });
     } else newDrafts.delete(key);
@@ -3308,18 +3408,21 @@ function composeNew(row) {
           : '草稿仅保留到页面刷新。';
     update();
   }
-  model.onchange = () => {
-    updateEfforts('');
+  model.onchange = effort.onchange = (e) => {
+    if (reselect) {
+      reselect.lastElementChild.remove();
+      reselect = null;
+      $('historyError').hidden = true;
+    }
+    if (e.target === model) updateEfforts('');
     save();
   };
-  effort.onchange = input.oninput = () => save();
+  input.oninput = () => save();
   form.onsubmit = (e) => {
     e.preventDefault();
     submit();
   };
   hint.textContent = saved ? '已恢复本机草稿。' : '发送第一条消息后才会创建独立对话。';
-  if (saved && (model.value !== saved.model || effort.value !== saved.effort))
-    fail('可用模型或推理强度已变化，请重新选择后发送。');
   update();
   verifier?.open();
   async function submit() {
@@ -3353,6 +3456,9 @@ function composeNew(row) {
         latest.key_id !== grant.key_id
       )
         return fail('项目授权已变化，请关闭后重新核对。');
+      if (request.model && !latest.models?.some((m) => m.model === request.model &&
+        (!request.effort || m.efforts?.includes(request.effort))))
+        return fail('可用模型或推理强度已变化，请关闭后重新选择。');
       save(request.id);
       await track(newDrafts.get(key), request);
     } catch {
@@ -3754,7 +3860,7 @@ function layout() {
 
 // The history contains synced final answers and follow-ups from AgentNote.
 // Never infer a missing desktop prompt from model output.
-function chatTurn(item) {
+function chatTurn(item, previousText) {
   const block = element('article', 'turn', '');
   block.dataset.id = item.id;
   const time = stamp(item.created_at);
@@ -3780,9 +3886,11 @@ function chatTurn(item) {
     if (item.history) header.append(element('span', 'source-history', '历史同步'));
     if (item.archived) header.append(element('span', '', '已归档'));
     const content = item.full_text || item.body;
-    const text = element('div', 'agent-text', '');
-    text.append(markdown(content, item));
-    if (item.truncated) text.append(element('p', 'warn', '内容已截断，完整回答请在原会话中查看。'));
+    const text = previousText || element('div', 'agent-text', '');
+    if (!previousText) {
+      text.append(markdown(content, item));
+      if (item.truncated) text.append(element('p', 'warn', '内容已截断，完整回答请在原会话中查看。'));
+    }
     block.append(header);
     if (item.progress?.length) block.append(progressPanel(item.progress, false));
     block.append(text);
@@ -3797,12 +3905,9 @@ function chatTurn(item) {
     if (item.status === 'pending') block.append(formFor(item));
     if (item.answer) block.append(element('div', 'user-message', item.answer));
   }
-  reconcileDrafts(item);
-  const step = item.followup;
-  for (const entry of [step, ...(step?.steers || [])]) {
-    if (!entry) continue;
+  for (const { entry, steering } of followupEntries(item.followup)) {
     const user = element('div', 'user-message', '');
-    if (entry !== step) user.append(element('b', '', '补充说明'));
+    if (steering) user.append(element('b', '', '补充说明'));
     user.append(element('div', '', entry.text));
     const state = entry.history_result_id ? 'stored' : entry.status;
     const line = element('div', 'user-status ' + state, stamp(entry.created_at));
@@ -3835,13 +3940,16 @@ function chatComposer(latest) {
     (task === 'unknown' && (step?.status === 'running' || thread.info?.started_at));
   const steering = !uncertain && step?.status === 'running' && step.steerable;
   const busy = uncertain || task === 'approval' || liveStates.has(task);
-  const allowed =
-    latest && permissionMode(latest) && (steering || (!busy && !step && latest.can_reply));
+  const resume = !busy && canContinue(latest);
+  const allowed = latest && !latest.stop_disabled && permissionMode(latest) &&
+    (steering || resume || (!busy && !step && latest.can_reply));
   const recover = !busy && canRecover(latest);
   const retry = !busy && canRetry(latest);
   const next = JSON.stringify([
     task,
-    retry && [step.id, step.text],
+    (retry || resume) && [step.id, step.text],
+    latest?.stop_disabled,
+    step?.result_id,
     step?.not_submitted,
     recover && step.id,
     step?.history_result_id,
@@ -3856,6 +3964,8 @@ function chatComposer(latest) {
   if (latest) $('threadPermission').append(permissionBadge(latest));
   if (allowed) {
     conversationInput(latest, null, root, steering);
+  } else if (!busy && latest?.stop_disabled) {
+    root.append(element('p', 'chat-state', stopDisabledHint));
   } else if (retry) {
     root.append(retryButton(latest), element('p', 'recover-hint', '核对原消息和项目权限后再发送。'));
   } else if (recover) {
@@ -3875,7 +3985,9 @@ function chatComposer(latest) {
           : liveStates.has(step?.status)
             ? states[step.status]
             : step?.status === 'completed'
-              ? '等待同步新回答'
+              ? step.result_id
+                ? '等待同步新回答'
+                : '任务已完成，回答可能已被通知规则过滤。请在电脑端核对。'
               : step?.not_submitted
                 ? '消息未提交，请从最新可回复的会话继续。'
                 : step
@@ -3951,17 +4063,18 @@ function drawChat(prepend = false) {
     }
   ordered.forEach((item, i) => {
     let n = nodes.get(item.id);
+    const content = item.full_text || item.body;
     const signature = JSON.stringify([
       item.category,
       item.mobile_start,
       item.duration_seconds,
       item.progress,
       item.history,
-      item.history && item.full_text,
       visibleFollowup(item.followup),
       item.desktop_prompt,
       item.prompt_truncated,
       item.can_reply,
+      item.stop_disabled,
       item.archived,
       item.status,
       item.answer,
@@ -3970,13 +4083,20 @@ function drawChat(prepend = false) {
       item.truncated,
       item.key_id,
     ]);
-    if (!n || n.signature !== signature) {
-      const el = chatTurn(item);
+    if (!n || n.signature !== signature || n.content !== content) {
+      // Updating receipts or reply permissions must not tear down an open
+      // viewer. Only reuse rendered content for the same answer and scope.
+      const reusable = n && n.content === content && n.history === item.history &&
+        n.truncated === item.truncated && n.target === conversationKey(item);
+      const el = chatTurn(item, reusable && n.el.querySelector('.agent-text'));
       if (n) {
         seenInChat.unobserve(n.el);
         n.el.replaceWith(el);
       }
-      n = { el, signature };
+      n = {
+        el, signature, content, history: item.history, truncated: item.truncated,
+        target: conversationKey(item),
+      };
       nodes.set(item.id, n);
       if (!item.read) seenInChat.observe(el);
     }
@@ -4115,6 +4235,7 @@ function render() {
       item.received_at,
       visibleFollowup(item.followup),
       item.can_reply,
+      item.stop_disabled,
       item.has_full,
       item.truncated,
       item.category,
@@ -4288,6 +4409,7 @@ async function sync() {
       $('inboxCount').hidden = !count;
     }
     items = result.items;
+    if (retryIds.size) for (const item of items) reconcileDrafts(item);
     mobileEnabled = !!result.mobile || /^0\.([4-9]|\d{2,})\./.test(result.version || '');
     historyEnabled =
       /^0\.(?:[7-9]|\d{2,})\./.test(result.version || '') ||
@@ -4429,6 +4551,8 @@ function changeScope() {
   layout();
   for (const n of nodes.values()) unmount(n);
   nodes.clear();
+  // Live progress belongs to the previous conversation and has no entry in nodes.
+  $('cards').replaceChildren();
   items = [];
   $('empty').hidden = true;
   $('projectBar').hidden = true;

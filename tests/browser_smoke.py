@@ -995,9 +995,36 @@ def conversation_smoke(page, origin, tokens, http):
     assert page.inner_text("#composer .continue .solid") == "按电脑权限补充"
     page.wait_for_selector("#composer .continue .solid:enabled")
     assert page.is_hidden("#composer .project-verify")
+    # Leave and reopen the same conversation while the first send is still in flight.
+    pending = []
+    pattern = "**/api/questions/*/reply"
+    page.route(pattern, lambda route: pending.append(route))
+    with page.expect_request(pattern):
+        page.click("#composer .continue .solid")
+    page.click("#exitThread")
+    page.wait_for_selector("article.focused")
+    page.click("article.focused .history")
+    page.wait_for_selector("#composer textarea:disabled")
+    original = pending[0].request.post_data_json
+    pending[0].abort()
+    page.unroute(pattern)
+    page.wait_for_selector("#composer .continue .solid:enabled")
+    assert page.input_value("#composer textarea") == "补充要求"
+
+    def lose_ack(route):
+        assert route.request.post_data_json == original
+        assert route.fetch().ok
+        route.abort()
+
+    # The second send is accepted, but its response is lost. Polling must clear
+    # the mounted form as well as the in-memory retry ID and draft.
+    page.route(pattern, lose_ack, times=1)
     page.click("#composer .continue .solid")
     page.wait_for_selector('#cards .user-message:has-text("补充要求")')
+    assert not page.input_value("#composer textarea") and page.is_disabled("#composer .solid")
+    assert "未确认" not in page.inner_text("#composer")
     steer = send(action="claim", sessions=[sid], running_id=job["id"])["job"]
+    assert steer["id"] == original["id"]
     assert steer["text"] == "补充要求" and steer["permission_mode"] == "inherit"
     check_proof(steer, "steer", job["id"])
     send(action="receipt", id=steer["id"], status="completed")
