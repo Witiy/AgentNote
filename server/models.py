@@ -281,6 +281,8 @@ class Candidate(Strict):
 
 
 class PastTurn(Strict):
+    past_reply_id: UUID4 | None = None
+    recover_id: UUID4 | None = None
     id: UUID4
     created_at: Timestamp
     full_text: str | None = Field(default=None, min_length=1, max_length=MAX_TEXT)
@@ -291,6 +293,8 @@ class PastTurn(Strict):
 
     @model_validator(mode="after")
     def whole_or_parts(self):
+        if self.past_reply_id and (self.recover_id or self.desktop_prompt is not None):
+            raise ValueError("手机追问的历史关联只允许回答")
         if bool(self.chunks) == bool(self.full_text):
             raise ValueError("请提供回答正文或分段数")
         if self.prompt_truncated and not self.desktop_prompt:
@@ -332,7 +336,8 @@ class HistoryRequest(Strict):
     source: Source
     project: Project
     session: Session | None = None
-    kind: Literal["discover", "sync"]
+    kind: Literal["discover", "sync", "recover"]
+    recover_id: UUID4 | None = None
     prompts: Flag = False
     titles: Flag = False
     limit: Literal[0, 10, 30, 100] = 10
@@ -341,8 +346,17 @@ class HistoryRequest(Strict):
 
     @model_validator(mode="after")
     def valid_scope(self):
-        if (self.kind == "sync") != bool(self.session):
+        if (self.kind != "discover") != bool(self.session):
             raise ValueError("同步需指定对话，查找只需指定项目")
+        if (self.kind == "recover") != bool(self.recover_id):
+            raise ValueError("找回回答需要原追问编号")
+        if self.kind == "recover" and (
+            self.prompts
+            or self.from_ts is not None
+            or self.to_ts is not None
+            or "limit" in self.model_fields_set
+        ):
+            raise ValueError("只可找回当前追问的回答")
         if self.titles and self.kind != "discover":
             raise ValueError("只有查找对话时才能请求标题")
         if self.kind == "discover" and (self.from_ts is not None or self.to_ts is not None):

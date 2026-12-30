@@ -50,6 +50,7 @@ from agentnote_hook import (
     PRIVATE_VALUE,
     PROMPT_EVENTS,
     PROMPT_LIMIT,
+    allowed,
     content_policy,
     deliver,
     desktop_policy,
@@ -757,7 +758,7 @@ class LocalCodex:
 
     def initialize(self):
         self.call(
-            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.7.2")
+            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.7.3")
         )
         self.write({"method": "initialized"})
 
@@ -1249,6 +1250,43 @@ def history_text(items, prompts):
     return result
 
 
+def saved_thread(agent, row, wanted):
+    thread = next((info["id"] for key, info in saved_threads(agent, row) if key == wanted), None)
+    if not thread:
+        raise HistoryError("not_found")
+    with history_step("read"):
+        info = agent.call("thread/read", threadId=thread, includeTurns=False)["thread"]
+    if not original_thread(info, row) or info["id"] != thread:
+        raise HistoryError("changed")
+    return info
+
+
+def first_input_matches(items, rid):
+    # A later userMessage can represent a steer. Never match on that alone.
+    first = next((item for item in items if item.get("type") == "userMessage"), {})
+    return first.get("clientId") in (None, rid)
+
+
+def linked_replies(job):
+    """Ordinary imports stay read-only, even when a later Stop has advanced the binding."""
+    ids = job.get("past_replies")
+    if not (
+        isinstance(ids, list)
+        and 1 <= len(ids) <= 100
+        and all(valid_job_id({"id": rid}) for rid in ids)
+    ):
+        return {}
+    marks = ",".join("?" for _ in ids)
+    with mobile_db() as db:
+        return dict(
+            db.execute(
+                f"""SELECT turn,id FROM runs WHERE session=? AND turn IS NOT NULL
+               AND id IN ({marks}) GROUP BY turn HAVING count(*)=1""",
+                (job["session"], *ids),
+            )
+        )
+
+
 def saved_turns(agent, cfg, row, job):
     limit = job.get("limit", 10)
     start, end = job.get("from_ts"), job.get("to_ts")
@@ -1259,14 +1297,8 @@ def saved_turns(agent, cfg, row, job):
         and (start is None or end is None or start < end),
         "历史范围无效。",
     )
-    wanted = job.get("session")
-    thread = next((info["id"] for key, info in saved_threads(agent, row) if key == wanted), None)
-    if not thread:
-        raise HistoryError("not_found")
-    with history_step("read"):
-        info = agent.call("thread/read", threadId=thread, includeTurns=False)["thread"]
-    if not original_thread(info, row) or info["id"] != thread:
-        raise HistoryError("changed")
+    thread = saved_thread(agent, row, job.get("session"))["id"]
+    replies = linked_replies(job)
     returned = set()
     # Summary includes the final answer, but can omit later user inputs.
     # Read full items when prompts were requested so we can filter all of them.
@@ -1291,12 +1323,99 @@ def saved_turns(agent, cfg, row, job):
             or (end is not None and stamp >= end)
         ):
             continue
-        payload = history_text(turn["items"], prompts)
+        rid = replies.get(tid)
+        linked = rid and first_input_matches(turn["items"], rid)
+        payload = history_text(turn["items"], prompts and not linked)
         if payload:
+            if linked:
+                payload["past_reply_id"] = rid
             returned.add(tid)
             yield dict(id=stop_id(cfg, thread, tid), created_at=stamp, **payload)
             if limit and len(returned) == limit:
                 return
+
+
+def recovery_run(cfg, row, job):
+    """Identify an existing phone turn, never a prompt or a free choice of thread."""
+    rid, session = job.get("recover_id"), job.get("session")
+    key = row["project_key"]
+    if (
+        job.get("prompts") is not False
+        or not valid_job_id({"id": rid})
+        or not valid_job_id({"id": job.get("recover_parent")})
+        or not isinstance(session, str)
+        or job.get("permission_mode") != permission_mode(row)
+        or job.get("key_id") != (digest(key.encode())[:24] if key else None)
+    ):
+        raise HistoryError("mismatch")
+    old = bindings(cfg, session=session).get(session)
+    if not (
+        old
+        and old["scope"] == row["scope"]
+        and old["mid"] == job["recover_parent"]
+        and canonical_id(old["thread"])
+        and canonical_id(old["turn"])
+        and session == session_key(row["scope"], old["thread"])
+    ):
+        raise HistoryError("no_binding")
+    with mobile_db() as db:
+        run = db.execute(
+            """SELECT turn,started FROM runs WHERE id=? AND session=?
+               AND NOT EXISTS (SELECT 1 FROM tracking WHERE id=runs.id)""",
+            (rid, session),
+        ).fetchone()
+    if not run or not canonical_id(run["turn"]) or run["turn"] == old["turn"]:
+        raise HistoryError("no_run")
+    return old, run
+
+
+def recovery_turn(agent, tid, view):
+    with history_step("turns"):
+        turn = agent.latest_turn(view)
+    if turn["id"] != tid:
+        raise HistoryError("newer_turn")
+    if turn["status"] == "inProgress":
+        raise HistoryError("not_ready")
+    if turn["status"] != "completed":
+        raise HistoryError("not_completed")
+    return turn
+
+
+def resolve_receipt(cfg, task, recovered_id=None):
+    # The server may have committed the answer just before a process/network
+    # failure. Probe only the known job. No model request or re-upload here.
+    rid = task["id"]
+    if recovered_id is None:
+        result = heartbeat(cfg, [task_ref(task, rid, "reply")], probe=True)
+        recovered_id = result["result_ids"].get(rid)
+    match = recovered_id == stop_id(cfg, task["thread"], task["turn"])
+    with mobile_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if configuration() != cfg:
+            raise HistoryError("access")
+        if match:
+            # Never re-create a revoked binding or rewind over a newer Stop.
+            db.execute(
+                """UPDATE bindings SET mid=?,turn=?,updated=?
+                   WHERE scope=? AND session=? AND thread=? AND mid=? AND turn=?
+                   AND EXISTS(SELECT 1 FROM recovery_receipts WHERE id=? AND scope=bindings.scope
+                     AND session=bindings.session AND parent=bindings.mid AND prior_turn=bindings.turn
+                     AND turn=?)""",
+                (
+                    recovered_id,
+                    task["turn"],
+                    int(time.time()),
+                    task["scope"],
+                    task["session"],
+                    task["thread"],
+                    task["parent"],
+                    task["prior_turn"],
+                    rid,
+                    task["turn"],
+                ),
+            )
+        db.execute("DELETE FROM recovery_receipts WHERE id=?", (rid,))
+    return match
 
 
 class HistoryUpload:
@@ -1314,6 +1433,7 @@ class HistoryUpload:
                 policy = desktop_policy(self.cfg, self.row)
             if not (
                 policy.get("sync") is True
+                and (self.job["kind"] != "recover" or allowed(self.row, policy)[1])
                 and (
                     self.job.get("prompts") is not True
                     or (
@@ -1341,6 +1461,15 @@ class HistoryUpload:
         with history_step("upload"):
             result = post(self.cfg, dict(action=action, id=self.job["id"], **data))
             require(result.get("ok") is True, "历史同步未获确认。")
+            return result
+
+    def split(self, record):
+        text = record.pop("full_text")
+        for index, start in enumerate(range(0, len(text), 5000)):
+            self.send(
+                "history_part", mid=record["id"], index=index, text=text[start : start + 5000]
+            )
+        return dict(record, chunks=index + 1)
 
     def batches(self, key, records):
         # The existing reverse proxy allows 32 KiB per JSON request. The remaining
@@ -1352,20 +1481,74 @@ class HistoryUpload:
                 self.send("history_batch", **{key: batch})
                 batch, used = [], 0
             if size > 32600:
-                text = record.pop("full_text")
-                for index, start in enumerate(range(0, len(text), 5000)):
-                    self.send(
-                        "history_part",
-                        mid=record["id"],
-                        index=index,
-                        text=text[start : start + 5000],
-                    )
-                self.send("history_batch", turns=[dict(record, chunks=index + 1)])
+                self.send("history_batch", turns=[self.split(record)])
             else:
                 batch.append(record)
                 used += size
         if batch:
             self.send("history_batch", **{key: batch})
+
+    def recover(self, agent):
+        cfg, row, job = self.cfg, self.row, self.job
+        old, run = recovery_run(cfg, row, job)
+        rid = job["recover_id"]
+        info = saved_thread(agent, row, old["session"])
+        if info["id"] != old["thread"]:
+            raise HistoryError("mismatch")
+        agent.thread = old["thread"]
+        # A summary of just one turn avoids earlier images, logs and file contents.
+        turn = recovery_turn(agent, run["turn"], "summary")
+        if (info.get("status") or {}).get("type") == "active":
+            raise HistoryError("not_ready")
+        if not first_input_matches(turn["items"], rid):
+            raise HistoryError("mismatch")
+        answer = history_text(turn["items"], False)
+        if not answer:
+            raise HistoryError("no_answer")
+        mid = stop_id(cfg, agent.thread, run["turn"])
+        record = dict(
+            id=mid, recover_id=rid, created_at=turn.get("startedAt") or run["started"], **answer
+        )
+        if len(json.dumps(record, ensure_ascii=False).encode()) + 2 > 32600:
+            record = self.split(record)
+        # Recheck the live header and original grants after a slow chunk upload.
+        self.check_at = 0
+        self.check()
+        recovery_turn(agent, run["turn"], "notLoaded")
+        task = dict(
+            id=rid,
+            scope=old["scope"],
+            session=old["session"],
+            thread=old["thread"],
+            prior_turn=old["turn"],
+            parent=old["mid"],
+            turn=run["turn"],
+            project=old["project"],
+        )
+        with mobile_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if configuration() != cfg or project_row(db, profile_id(cfg), row["cwd"]) != row:
+                raise HistoryError("access")
+            stored = db.execute(
+                """INSERT INTO recovery_receipts
+                   SELECT r.id,b.scope,r.session,b.mid,b.turn,r.turn
+                   FROM runs r JOIN bindings b USING(session)
+                   WHERE r.id=:id AND r.turn=:turn AND r.session=:session AND b.scope=:scope
+                   AND b.thread=:thread AND b.turn=:prior_turn AND b.mid=:parent
+                   AND NOT EXISTS (SELECT 1 FROM tracking WHERE id=r.id)""",
+                task,
+            )
+            if not stored.rowcount:
+                raise HistoryError("no_binding")
+        try:
+            confirmed = self.send("history_batch", turns=[record]).get("recovered_id")
+        except HistoryError as exc:
+            if exc.args[0] != "upload":
+                raise
+            confirmed = None
+        with history_step("upload"):
+            if not resolve_receipt(cfg, task, confirmed):
+                raise HistoryError("upload")
 
     def run(self):
         self.check()
@@ -1373,6 +1556,9 @@ class HistoryUpload:
             agent = LocalCodex(conn, None)
             agent.initialize()
             self.check_at = 0
+            if self.job["kind"] == "recover":
+                with history_step("turns"):
+                    return self.recover(agent)
             if self.job["kind"] == "discover":
                 with history_step("list"):
                     entries = discover_history(
@@ -1399,7 +1585,15 @@ def history_once(cfg):
         ):
             return
         rows = {row["project"]: row for row in project_rows(db, profile, history=True)}
+        receipts = db.execute(
+            """SELECT a.*,p.project,b.thread FROM recovery_receipts a
+               JOIN projects p USING(scope) JOIN bindings b USING(scope,session)
+               WHERE p.profile=? AND p.reply=1 LIMIT 8""",
+            (profile,),
+        ).fetchall()
     require(configuration() == cfg, "配置已变化，请核对后重启桥接。")
+    for task in receipts:
+        resolve_receipt(cfg, task)
     # An off-on cycle, even entirely between polls, invalidates requests from
     # the previous grant. Never advertise the local grant or key itself.
     projects = [
@@ -1426,7 +1620,7 @@ def history_once(cfg):
         row = rows.get(job.get("project"))
         require(
             row is not None
-            and job.get("kind") in ("discover", "sync")
+            and job.get("kind") in ("discover", "sync", "recover")
             and type(job.get("prompts", False)) is bool,
             "未授权该历史请求。",
         )
@@ -1514,9 +1708,15 @@ class BridgeWorkers:
         self.workers = {key: t for key, t in self.workers.items() if t.is_alive()}
         if len(self.workers) >= MAX_PARALLEL:
             return False
+        # A final answer may already be visible on the phone while the local
+        # receipt is being reconciled. Leave its next question queued.
+        with mobile_db() as db:
+            blocked = (
+                {r[0] for r in db.execute("SELECT session FROM recovery_receipts")} if db else set()
+            )
         current = bindings(self.cfg)
         pending = pending_tasks(self.cfg)
-        blocked = {r["session"] for r in pending}
+        blocked.update(r["session"] for r in pending)
         self.retry_at = {k: v for k, v in self.retry_at.items() if k in blocked}
         now = time.monotonic()
         job = next(
@@ -1654,7 +1854,7 @@ def bridge_watch(fp, background):
     )
     ticket = uuid4().hex if background else None
     fp.seek(0)
-    fp.write(encode(dict(host=bridge_host(), ticket=ticket)))
+    fp.write(encode(dict(host=bridge_host(), ticket=ticket, recover=True)))
     fp.truncate()
     fp.flush()
     return (ticket, bridge_files()) if background else None
@@ -1709,14 +1909,35 @@ def bridge_control(stop=False):
         print("后台桥接正在运行。")
 
 
-def ensure_bridge():
+def current_bridge():
+    # A process can hold the lock briefly before publishing its capabilities.
     state = bridge_state()
-    if state is not None:
-        if state.get("ticket"):
-            require(
-                read(config_file().with_name("bridge.stop")) != state["ticket"].encode(),
-                "后台桥接正在退出，请稍后重试。",
-            )
+    for _ in range(3):
+        if state != {}:
+            break
+        time.sleep(0.05)
+        state = bridge_state()
+    if state is None:
+        return False
+    if state.get("ticket"):
+        require(
+            read(config_file().with_name("bridge.stop")) != state["ticket"].encode(),
+            "后台桥接正在退出，请稍后重试。",
+        )
+        require(
+            state.get("recover") is True,
+            "旧版后台桥接仍在运行，请先执行 agentnote-client bridge --stop，退出后再启动。",
+        )
+    else:
+        require(
+            state.get("recover") is True,
+            "旧版前台桥接仍在运行，请先在原终端按 Ctrl+C 停止，再重新启动。",
+        )
+    return True
+
+
+def ensure_bridge():
+    if current_bridge():
         print("已复用正在运行的桥接。")
         return
     child = subprocess.Popen(
@@ -1731,7 +1952,7 @@ def ensure_bridge():
     deadline = time.monotonic() + 32
     while time.monotonic() < deadline:
         time.sleep(0.1)
-        if bridge_state() is not None:
+        if current_bridge():
             print("后台桥接已启动。停止请用 agentnote-client bridge --stop。")
             return
         if child.poll() is not None:

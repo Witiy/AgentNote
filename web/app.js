@@ -861,6 +861,7 @@ function conversationInput(item, tools, root, steering) {
   };
 }
 function receiptLabel(entry) {
+  if (entry.history_result_id) return '已从历史找回回答 · 只读';
   const task = entry.task || entry.status;
   const label = states[task] || taskLabels[task] || '未知状态';
   const duration = finishedTime(task, entry.duration_seconds);
@@ -879,9 +880,11 @@ function receipt(entry, steering) {
     element('b', '', steering ? '你的补充' : '你的追问'),
     document.createTextNode(entry.text),
   );
-  const status = element('div', 'receipt ' + entry.status, receiptLabel(entry));
+  const state = entry.history_result_id ? 'stored' : entry.status;
+  const status = element('div', 'receipt ' + state, receiptLabel(entry));
   status.setAttribute('role', 'status');
-  if (entry.error) status.append(document.createTextNode(' · ' + entry.error));
+  if (entry.error && !entry.history_result_id)
+    status.append(document.createTextNode(' · ' + entry.error));
   container.append(status);
   return container;
 }
@@ -935,6 +938,7 @@ function threadCard(root, item, summary) {
   if (item.has_full) fullControl(root, item, summary, tools);
   if (step) {
     root.append(receipt(step, false));
+    if (canRecover(item)) tools.append(recoveryButton(item));
     for (const s of step.steers || []) root.append(receipt(s, true));
     if (step.result_id)
       root.append(button('查看下一轮回复', 'plain next-turn', () => openMessage(step.result_id)));
@@ -1404,8 +1408,63 @@ function dateInput(label, value) {
   holder.append(d);
   return holder;
 }
-function historyKey(row, discovery) {
-  return JSON.stringify([deviceId(row), row.project, discovery ? null : row.session]);
+function historyKey(row, discovery, recoverId) {
+  // Never reuse an ordinary sync for recovery, even in the same conversation.
+  return JSON.stringify([deviceId(row), row.project, discovery ? null : row.session, recoverId]);
+}
+function canRecover(item) {
+  const step = item?.followup;
+  return !!(
+    historyEnabled &&
+    item?.session &&
+    item.project &&
+    step?.recoverable === true &&
+    step.id &&
+    !step.result_id &&
+    (step.status === 'failed' || step.status === 'expired')
+  );
+}
+function recoveryTitle(item) {
+  return item.followup.history_result_id ? '恢复本轮续聊' : '从电脑找回回答';
+}
+function recoveryButton(item) {
+  const action = button(recoveryTitle(item), 'recover-turn', () => recoverOptions(item));
+  action.prepend(icon('history'));
+  return action;
+}
+function recoverOptions(item) {
+  const step = item.followup;
+  const opts = { kind: 'recover', recover_id: step.id };
+  const run = () => requestHistory(item, opts, () => recoverOptions(item));
+  if (pendingHistory.has(historyKey(item, false, step.id))) return run();
+  sheet(recoveryTitle(item), projectPath(item));
+  if (permissionHelp(item)) return;
+  const badge = element('div', 'source-label', '');
+  badge.append(icon('chat'), element('b', '', stamp(step.created_at) + ' · ' + step.text));
+  content.append(
+    badge,
+    note(
+      step.history_result_id
+        ? '将核对原电脑上这次追问的最终回答，确认后以正常回复保存在云端，恢复续聊。不会重发问题。'
+        : '只查找原电脑上这次追问的最终回答。找到后会作为正常回复保存在云端，不会重发问题或启动新任务。',
+      'desktop',
+    ),
+  );
+  primary(step.history_result_id ? '确认恢复' : '确认找回', run);
+}
+function offerRecovery(row) {
+  const item = items.find((i) => canRecover(i) && sameChat(i, row));
+  if (item)
+    content.append(
+      toolRow(
+        recoveryTitle(item),
+        'history',
+        () => recoverOptions(item),
+        item.followup.history_result_id
+          ? '历史回答只供阅读，可核对原回合并恢复续聊'
+          : '还未核实到本轮回答，可单独核对原回合',
+      ),
+    );
 }
 function syncOptions(row, back) {
   if (pendingHistory.has(historyKey(row, false)))
@@ -1466,7 +1525,7 @@ function syncOptions(row, back) {
     include,
     hint,
     note(
-      '仅从原电脑读取，按时间合并并去重。导入的历史在云端保留 24 小时，不会向 Codex 发送新问题。',
+      '历史仅供阅读，按时间合并去重，在云端保留 24 小时。同步不会重发问题或改变追问状态。',
       'history',
     ),
   );
@@ -1491,8 +1550,19 @@ async function requestHistory(row, opts, back) {
   const scope = scopeOf(row);
   const isDiscovery = opts.kind === 'discover';
   if (isDiscovery) delete scope.session;
-  const key = historyKey(row, isDiscovery);
-  const id = sheet(isDiscovery ? '查找电脑端对话' : '同步历史记录', projectPath(row));
+  const recovering = opts.kind === 'recover';
+  const key = historyKey(row, isDiscovery, opts.recover_id);
+  const missing = new Set();
+  if (opts.kind === 'sync')
+    for (const item of items) {
+      const step = item.followup;
+      if (
+        step && !step.history_result_id && !step.result_id &&
+        (step.status === 'failed' || step.status === 'expired') && sameChat(item, row)
+      ) missing.add(step.id);
+    }
+  const title = isDiscovery ? '查找电脑端对话' : recovering ? recoveryTitle(row) : '同步历史记录';
+  const id = sheet(title, projectPath(row));
   const progress = element('div', 'history-progress', '');
   progress.setAttribute('role', 'status');
   const text = element('p', '', '正在连接电脑…');
@@ -1522,20 +1592,26 @@ async function requestHistory(row, opts, back) {
         text.textContent =
           s.status === 'queued'
             ? '等待电脑接收…'
-            : (isDiscovery ? '已找到 ' : '正在同步，已处理 ') +
-              s.count +
-              (isDiscovery ? ' 个对话' : ' 轮');
+            : recovering
+              ? '正在核对电脑上的原回合…'
+              : (isDiscovery ? '已找到 ' : '正在同步，已处理 ') +
+                s.count +
+                (isDiscovery ? ' 个对话' : ' 轮');
         await new Promise((done) => setTimeout(done, 1800));
         continue;
       }
       pendingHistory.delete(key);
       if (s.status === 'failed') {
         report(id, { status: 409, message: s.error || '本次历史请求未完成。' });
-        const detail =
-          !isDiscovery && s.count
+        const detail = recovering
+          ? '问题没有重发。请先在原会话核对，若任务还在运行，可在完成后再找回。'
+          : !isDiscovery && s.count
             ? '已处理 ' + s.count + ' 轮。重新同步时会自动去重。'
             : '本次操作不会删除电脑或云端的记录。';
         content.replaceChildren(note(detail, 'history'));
+        if (recovering && !row.followup.history_result_id)
+          content.append(toolRow('同步历史记录', 'history', () => syncOptions(row, back), '从电脑读取已完成的回答，仅供查看'));
+        if (opts.kind === 'sync') offerRecovery(row);
         if (!isDiscovery && s.reselect) {
           content.append(toolRow('查找电脑端对话', 'desktop', () => discover(row, back)));
         }
@@ -1545,18 +1621,35 @@ async function requestHistory(row, opts, back) {
       if (s.status !== 'completed')
         throw { status: 409, message: s.error || '请求已过期，请确认电脑在线后重试。' };
       if (isDiscovery) return discoverResults(row, s.entries || [], back);
-      content.replaceChildren(
-        note('同步完成，已处理 ' + s.count + ' 轮。相同记录只显示一次。', 'check'),
-      );
-      primary('查看对话', async () => {
+      if (recovering && (s.kind !== 'recover' || s.id !== jobID || s.count !== 1 || !s.recovered_id))
+        throw { status: 409, message: '未能确认本轮回答。请刷新对话并在电脑上核对。' };
+      // Only the server can verify the link between a historical answer and
+      // a phone request. A positive import count alone says nothing about it.
+      await sync();
+      if (id !== sheetID || auth !== token) return;
+      const linked = items.find((i) => missing.has(i.followup?.id) && i.followup.history_result_id);
+      const answerId = recovering ? s.recovered_id : linked?.followup.history_result_id;
+      let message;
+      if (recovering) message = '已找回这轮回答，原问题没有重发。';
+      else if (linked) message = '已从历史找回回答。它会显示在原追问下方，仅供阅读。';
+      else if (!s.count) message = '所选范围内没有可同步的已完成回答。请核对同步范围和电脑端原会话。';
+      else if (items.some((i) => missing.has(i.followup?.id) && !i.followup.result_id))
+        message = '已处理 ' + s.count + ' 轮历史，暂未匹配到缺失的回答。请核对原会话和同步范围。';
+      else message = '历史同步完成，已处理 ' + s.count + ' 轮。相同记录只显示一次。';
+      content.replaceChildren(note(message, s.count ? 'check' : 'history'));
+      if (!recovering) offerRecovery(row);
+      primary(recovering ? '查看回答' : '查看对话', async () => {
         closeHistory();
         if (thread?.chat && sameChat(row, thread.info || { ...thread, source: thread.origin })) {
           const current = thread;
           await sync();
-          if (thread === current) window.scrollTo(0, 0);
-        } else openThread(row, true);
+          if (thread !== current) return;
+          const answer = nodes.get(answerId)?.el;
+          if (answer) answer.scrollIntoView({ block: 'start' });
+          else if (recovering) jumpToEnd();
+          else window.scrollTo(0, 0);
+        } else openThread(row, !recovering);
       });
-      await sync();
       return;
     }
   } catch (e) {
@@ -1564,7 +1657,15 @@ async function requestHistory(row, opts, back) {
     if (e.status === 404 || e.status === 403) pendingHistory.delete(key);
     report(id, e);
     if (id !== sheetID) return;
-    content.replaceChildren(note('请检查电脑端项目授权、Bridge 和网络。', 'desktop'));
+    content.replaceChildren(
+      note(
+        recovering
+          ? '请确认电脑端已升级至 v0.7.3 或更高版本，已授权历史读取且 Bridge 正在运行。原问题不会重发。'
+          : '请检查电脑端项目授权、Bridge 和网络。',
+        'desktop',
+      ),
+    );
+    if (opts.kind === 'sync') offerRecovery(row);
     primary('返回', back);
   }
 }
@@ -2219,10 +2320,12 @@ function chatTurn(item) {
     const user = element('div', 'user-message', '');
     if (entry !== step) user.append(element('b', '', '补充说明'));
     user.append(element('div', '', entry.text));
-    const line = element('div', 'user-status ' + entry.status, stamp(entry.created_at));
-    if (entry.status === 'completed') line.append(icon('check'));
+    const state = entry.history_result_id ? 'stored' : entry.status;
+    const line = element('div', 'user-status ' + state, stamp(entry.created_at));
+    if (state === 'completed') line.append(icon('check'));
     else line.append(document.createTextNode(' · ' + receiptLabel(entry)));
-    if (entry.error) line.append(document.createTextNode(' · ' + entry.error));
+    if (entry.error && !entry.history_result_id)
+      line.append(document.createTextNode(' · ' + entry.error));
     block.append(user, line);
   }
   staleDraft(item, block);
@@ -2250,8 +2353,11 @@ function chatComposer(latest) {
   const busy = uncertain || task === 'approval' || liveStates.has(task);
   const allowed =
     latest && permissionMode(latest) && (steering || (!busy && !step && latest.can_reply));
+  const recover = !busy && canRecover(latest);
   const next = JSON.stringify([
     task,
+    recover && step.id,
+    step?.history_result_id,
     latest && conversationKey(latest, steering),
     step?.status,
     !!allowed,
@@ -2263,6 +2369,13 @@ function chatComposer(latest) {
   if (latest) $('threadPermission').append(permissionBadge(latest));
   if (allowed) {
     conversationInput(latest, null, root, steering);
+  } else if (recover) {
+    const hint = step.history_result_id
+      ? '核对本轮回答后可继续对话，不会重发问题。'
+      : '只查找本轮回答，不会重发问题。';
+    root.append(recoveryButton(latest), element('p', 'recover-hint', hint));
+  } else if (!busy && step?.history_result_id) {
+    root.append(element('p', 'chat-state', '已从历史找回回答。请从最新可回复的会话继续。'));
   } else {
     const message = uncertain
       ? '暂时无法确认进度，请在电脑端核对。'
@@ -2290,7 +2403,7 @@ function chatScroll() {
 }
 new ResizeObserver(() => {
   const height = $('composer').offsetHeight;
-  if (height) $('jumpLatest').style.setProperty('--compose-height', height + 10 + 'px');
+  if (height) document.body.style.setProperty('--compose-height', height + 10 + 'px');
 }).observe($('composer'));
 window.addEventListener('scroll', chatScroll, { passive: true });
 $('jumpLatest').onclick = jumpToEnd;
@@ -2840,7 +2953,10 @@ $('project').onchange = () => {
   render();
 };
 $('chatRefresh').onclick = $('refresh').onclick = async () => {
-  if (await sync()) show('已更新');
+  if (await sync()) {
+    const action = thread?.chat && $('composer').querySelector('.recover-turn');
+    show(action ? '已刷新云端记录。如需核对原回合，请点「' + action.textContent + '」。' : '已更新');
+  }
 };
 window.addEventListener('hashchange', () => {
   focused = '';

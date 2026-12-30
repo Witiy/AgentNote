@@ -192,8 +192,18 @@ class LauncherTests(unittest.TestCase):
             patch.object(subprocess, "Popen") as launch,
         ):
             fcntl.flock(fp, fcntl.LOCK_EX)
-            manage.ensure_bridge()
+            for ticket in ("", None, uuid4().hex):
+                if ticket != "":
+                    fp.seek(0)
+                    fp.write(manage.encode(dict(host=manage.bridge_host(), ticket=ticket)))
+                    fp.truncate()
+                    fp.flush()
+                hint = "bridge --stop" if ticket else r"Ctrl\+C"
+                with self.assertRaisesRegex(common.AgentNoteError, hint):
+                    manage.ensure_bridge()
+                self.assertFalse(lock.with_name("bridge.stop").exists())
             manage.bridge_watch(fp, False)
+            manage.ensure_bridge()
             manage.bridge_control(stop=True)
             self.assertFalse(lock.with_name("bridge.stop").exists())
             watch = manage.bridge_watch(fp, True)

@@ -121,8 +121,9 @@ def setup(db):
         # v0.7.0 names its insert columns. Old and rolled-back requests never
         # opt in to discovery labels, and expire through the same cleanup path.
         for table, fields in (
-            ("an_history_jobs", ("titles INTEGER NOT NULL DEFAULT 0",)),
+            ("an_history_jobs", ("titles INTEGER NOT NULL DEFAULT 0", "recover_id TEXT")),
             ("an_history_entries", ("title TEXT", "preview TEXT")),
+            ("an_history_turns", ("past_reply_id TEXT",)),
             # NULL means the original client supplied no reliable timing.
             ("an_jobs", ("started_at INTEGER", "last_heartbeat INTEGER", "approval_at INTEGER")),
             ("an_activity", ("last_heartbeat INTEGER", "approval_at INTEGER")),
@@ -135,6 +136,13 @@ def setup(db):
             for field in fields:
                 if field.split()[0] not in columns:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS an_history_phone_answer
+                      ON an_history_turns(uid,past_reply_id) WHERE past_reply_id IS NOT NULL""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS an_unlink_past_reply
+                      AFTER DELETE ON an_jobs WHEN OLD.mode='reply' BEGIN
+                        UPDATE an_history_turns SET past_reply_id=NULL
+                        WHERE uid=OLD.uid AND past_reply_id=OLD.id;
+                      END""")
 
 
 def mobile_settings(db, uid):
@@ -429,15 +437,30 @@ def can_steer(job, t):
     )
 
 
+def recoverable(job):
+    # The legacy 600s timeout had no started_at. A terminal receipt is
+    # eligible for verification only, never a reason to replay its input.
+    return (
+        job["mode"] == "reply"
+        and not job["result_id"]
+        and (
+            job["status"] == "failed"
+            or (job["status"] == "expired" and job["started_at"] is not None)
+        )
+    )
+
+
 def followups(db, uid, mids):
     if not mids:
         return {}
     marks = ",".join("?" for _ in mids)
     jobs = db.execute(
         f"""SELECT mid,id,mode,status,text,error,created_at,result_id,steerable,
-             updated,started_at,last_heartbeat,approval_at FROM an_jobs
-         WHERE uid=? AND mid IN ({marks}) ORDER BY rowid""",
-        (uid, *mids),
+             updated,started_at,last_heartbeat,approval_at,
+             (SELECT h.mid FROM an_history_turns h WHERE h.uid=an_jobs.uid
+              AND h.past_reply_id=an_jobs.id AND h.imported>?) AS history_result_id
+         FROM an_jobs WHERE uid=? AND mid IN ({marks}) ORDER BY rowid""",
+        (now() - HISTORY_TTL, uid, *mids),
     )
     result = {}
     t = now()
@@ -455,7 +478,7 @@ def followups(db, uid, mids):
                 if job["status"] in ("completed", "failed")
                 else None
             )
-            result[mid] = dict(job, steers=[])
+            result[mid] = dict(job, steers=[], recoverable=recoverable(job))
         elif mid in result:
             result[mid]["steers"].append(job)
     return result
@@ -505,7 +528,19 @@ def cards(db, rows, cfg, uid, detail=False):
         if r["can_reply"] and r["id"] not in jobs and cfg.allowed(r["project"])["reply"]
     ]
     targets = latest_targets(db, uid, candidates, idle=True)
-    active = enabled_devices(uid, db) if targets else set()
+    failed = [mid for mid, job in jobs.items() if job["recoverable"]]
+    active = enabled_devices(uid, db) if targets or failed else set()
+    if failed:
+        eligible = latest_targets(db, uid, failed, idle=True)
+        for row in rows:
+            mid = row["id"]
+            if mid in jobs:
+                jobs[mid]["recoverable"] = bool(
+                    mid in eligible
+                    and row["can_reply"]
+                    and row["device"] in active
+                    and cfg.allowed(row["project"])["reply"]
+                )
     return [
         card(r, jobs.get(r["id"]), r["id"] in targets and r["device"] in active, detail)
         for r in rows
@@ -885,6 +920,7 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
               coalesce(b.latest_past,CASE WHEN m.id IS NULL THEN b.stamp END,0)) AS created_at,
           c.unread,c.turns+coalesce(b.added,0) AS count,j.status AS state,coalesce(stop.permission_mode,'readonly') AS permission_mode,
           n.seq AS last_seq,d.category AS latest_category,m.created_at AS last_message,j.updated AS job_updated,
+          saved.mid AS saved_reply,
           n.started_at,n.last_heartbeat,n.duration_seconds,
           j.started_at AS job_start,j.last_heartbeat AS job_beat,j.approval_at AS job_wait,
           act.started AS act_start,act.last_heartbeat AS act_beat,act.approval_at AS act_wait,
@@ -900,6 +936,8 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
         LEFT JOIN an_devices dev ON dev.uid=:uid AND dev.id=c.device
         LEFT JOIN an_notes stop ON stop.seq=c.last_stop AND stop.uid=:uid
         LEFT JOIN an_jobs j ON j.uid=:uid AND j.mid=stop.mid AND j.mode='reply'
+        LEFT JOIN an_history_turns saved ON saved.uid=:uid AND saved.past_reply_id=j.id
+          AND saved.chat=b.id AND saved.imported>:history_cutoff
         LEFT JOIN an_jobs a ON a.rowid=(
           SELECT max(rowid) FROM an_jobs WHERE uid=:uid AND mid=stop.mid)
         LEFT JOIN an_topics label ON label.uid=:uid AND label.device=c.device AND label.origin=c.origin
@@ -951,6 +989,12 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
             )
         )
         item["task"] = task_status(item, t)
+        if (
+            item.pop("saved_reply")
+            and item["task"] in ("failed", "expired")
+            and item["state"] == item["task"]
+        ):
+            item["task"] = "stored"
         result.append(item)
     return result
 
@@ -1019,7 +1063,14 @@ def mixed_page(db, uid, cfg, cutoff, entry, before, t):
             AND n.device=:device AND n.project=:project AND n.session=:session
             AND (:origin='' OR m.source=:origin) AND m.created_at>:cutoff
           UNION ALL
-          SELECT h.mid,h.created_at,0,-h.position,-h.seq FROM an_history_turns h
+          -- Pin a read-only phone answer immediately after the original question,
+          -- even when the next desktop turn started in the same second.
+          SELECT h.mid,coalesce(m.created_at,h.created_at),m.id IS NOT NULL,
+                 CASE WHEN m.id IS NULL THEN -h.position ELSE p.seq+0.5 END,-h.seq
+          FROM an_history_turns h
+          LEFT JOIN an_jobs j ON j.uid=h.uid AND j.id=h.past_reply_id
+          LEFT JOIN an_notes p ON p.uid=h.uid AND p.mid=j.mid
+          LEFT JOIN messages m ON m.id=p.mid AND m.created_at>:cutoff
           WHERE h.uid=:uid AND h.chat=:chat AND h.imported>:past AND h.full_text!=''
            AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.id=h.mid AND m.created_at>:cutoff))
         SELECT * FROM timeline {cursor}
@@ -1071,8 +1122,8 @@ def mixed_page(db, uid, cfg, cutoff, entry, before, t):
                 truncated=bool(old["truncated"]),
                 permission_mode="readonly",
                 followup=None,
-                desktop_prompt=old["desktop_prompt"],
-                prompt_truncated=bool(old["prompt_truncated"]),
+                desktop_prompt=None if old["past_reply_id"] else old["desktop_prompt"],
+                prompt_truncated=bool(old["prompt_truncated"] and not old["past_reply_id"]),
                 options=[],
                 count=1,
             )
@@ -1728,8 +1779,8 @@ def whole(db, actor, msg):
 
 
 # History requests travel on the same authenticated channels as notifications.
-# Only phone-created jobs are claimable. No job can change the project scope,
-# raw thread, permission mode or last executable turn of a conversation.
+# Only phone-created jobs are claimable. Ordinary history imports are
+# read-only. A separate recovery request requires an existing failed phone job.
 HISTORY_WRITES = {
     "history_batch": wire.HistoryBatch,
     "history_part": wire.HistoryPart,
@@ -1834,6 +1885,35 @@ def cancel_blocked_history(db, uid):
             db.execute("DELETE FROM an_history_parts WHERE uid=? AND job=?", (uid, job["id"]))
 
 
+def recovery_target(db, scope, session, recover_id):
+    """Recheck the same original phone request at enqueue, claim and commit."""
+    uid, device, _, project = scope
+    job = db.execute(
+        """SELECT * FROM an_jobs WHERE uid=? AND device=? AND project=? AND session=? AND id=?""",
+        (uid, device, project, session, str(recover_id)),
+    ).fetchone()
+    if not job or not recoverable(job):
+        raise HTTPException(409, "这条追问当前无法找回，请刷新原对话。")
+    parent = lookup(db, job["mid"])
+    cfg = mobile_settings(db, uid)
+    if (
+        not parent
+        or parent["category"] != "stop"
+        or not parent["can_reply"]
+        or parent["session"] != session
+        or project_scope(uid, parent["device"], parent["source"], parent["project"]) != scope
+        or parent["permission_mode"] != job["permission_mode"]
+        or (job["permission_mode"] == "inherit" and not (parent["key_id"] and job["proof"]))
+        or parent["created_at"] <= now() - cfg.retention * 86400
+        or not cfg.allowed(project)["reply"]
+        or not device_enabled(uid, job["phone"], db)
+    ):
+        raise HTTPException(409, "原记录已失效或续聊已关闭，请在原电脑核对。")
+    if not latest(db, uid, parent, idle=True):
+        raise HTTPException(409, "原对话有更新或仍在工作，请先核对电脑。旧回答可用同步历史查看。")
+    return parent
+
+
 def request_history(db, actor, data):
     uid = actor.uid
     t = now()
@@ -1849,6 +1929,8 @@ def request_history(db, actor, data):
         raise HTTPException(409, "此项目当前不能预览输入，请仅查找标题。")
     if data.prompts and not permission:
         raise HTTPException(409, "此项目当前不能同步输入，可仅同步回答。")
+    if data.kind == "recover":
+        recovery_target(db, scope, data.session, data.recover_id)
     if data.kind == "sync":
         known = conversation_catalog(
             db,
@@ -1885,8 +1967,8 @@ def request_history(db, actor, data):
     jid = str(uuid4())
     db.execute(
         """INSERT INTO an_history_jobs(uid,id,device,origin,project,session,phone,
-           kind,n,from_ts,to_ts,prompts,titles,status,stamp)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?)""",
+           kind,n,from_ts,to_ts,prompts,titles,status,stamp,recover_id)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)""",
         (
             uid,
             jid,
@@ -1900,6 +1982,7 @@ def request_history(db, actor, data):
             data.prompts,
             data.titles,
             t,
+            str(data.recover_id) if data.recover_id else None,
         ),
     )
     return {"id": jid, "status": "queued"}
@@ -1907,6 +1990,13 @@ def request_history(db, actor, data):
 
 # Do not store or forward arbitrary client text, paths, account details or RPC errors.
 HISTORY_FAILURES = {
+    "no_binding": "原会话的续聊绑定已变化，请在电脑确认。可用同步历史查看只读回答。",
+    "not_ready": "原回合仍在运行或等待审批。请等电脑完成后再找回，勿重复发送。",
+    "not_completed": "电脑上的原回合已中断或失败，没有已完成的回答可找回。",
+    "no_answer": "没有可同步的最终回答，请在原电脑核对。",
+    "newer_turn": "原会话已进入下一轮。请同步历史查看旧回答，从最新一轮继续。",
+    "no_run": "电脑上没有对应的提交记录。请确认是原设备、原账户和原会话。",
+    "mismatch": "无法确认回答属于这条追问。请核对电脑原会话，未重新发送。",
     "daemon": "Bridge 无法连接本机 Codex。请在运行 Codex 的同一节点检查 bridge --check。",
     "list": "Codex 未能列出项目对话。请核对电脑上的 Codex 版本和登录账户。",
     "not_found": "当前项目下找不到原对话。请重新查找，按更新时间选择对话。",
@@ -1931,6 +2021,12 @@ def history_status(db, uid, data):
     if not job:
         raise HTTPException(404, "请求已过期，请重新查找。")
     result = {k: job[k] for k in ("id", "kind", "status", "count", "error")}
+    if job["kind"] == "recover" and job["status"] == "completed":
+        row = db.execute(
+            "SELECT result_id FROM an_jobs WHERE uid=? AND id=? AND status='completed'",
+            (uid, job["recover_id"]),
+        ).fetchone()
+        result["recovered_id"] = row[0] if row else None
     if job["kind"] == "sync" and job["error"] in (
         HISTORY_FAILURES["not_found"],
         HISTORY_FAILURES["changed"],
@@ -1954,6 +2050,27 @@ def history_status(db, uid, data):
                 item["preview"] = row["preview"]
             result["entries"].append(item)
     return result
+
+
+def past_replies(db, scope, session):
+    # Only opaque IDs of previously failed phone turns on this same sender.
+    uid, device, origin, project = scope
+    rows = db.execute(
+        """SELECT j.* FROM an_jobs j JOIN messages m ON m.id=j.mid
+           WHERE j.uid=? AND j.device=? AND j.project=? AND j.session=? AND j.mode='reply'
+             AND j.status IN ('failed','expired') AND (?='' OR m.source=?)
+             AND m.created_at>? ORDER BY j.rowid DESC LIMIT 100""",
+        (
+            uid,
+            device,
+            project,
+            session,
+            origin,
+            origin,
+            now() - mobile_settings(db, uid).retention * 86400,
+        ),
+    )
+    return [r["id"] for r in rows if recoverable(r)]
 
 
 def claim_history(db, actor, data):
@@ -1986,7 +2103,7 @@ def claim_history(db, actor, data):
     expire_history(db, uid, t)
     cancel_blocked_history(db, uid)
     row = db.execute(
-        """SELECT id,kind,project,session,n AS 'limit',from_ts,to_ts,prompts,titles
+        """SELECT id,kind,project,session,n AS 'limit',from_ts,to_ts,prompts,titles,recover_id
                FROM an_history_jobs WHERE uid=? AND device=? AND origin=? AND status='queued'
                ORDER BY rowid LIMIT 1""",
         source,
@@ -2000,6 +2117,27 @@ def claim_history(db, actor, data):
     )
     payload = {k: v for k, v in dict(row).items() if v is not None}
     payload["prompts"] = bool(row["prompts"])
+    if row["kind"] == "sync":
+        failed = past_replies(db, (*source, row["project"]), row["session"])
+        if failed:
+            payload["past_replies"] = failed
+    if row["kind"] == "recover":
+        try:
+            parent = recovery_target(
+                db, (*source, row["project"]), row["session"], row["recover_id"]
+            )
+        except HTTPException as exc:
+            db.execute(
+                "UPDATE an_history_jobs SET status='failed',error=? WHERE uid=? AND id=?",
+                (exc.detail, uid, row["id"]),
+            )
+            return {"job": None}
+        payload.pop("limit")
+        payload.update(
+            recover_parent=parent["id"],
+            permission_mode=parent["permission_mode"],
+            key_id=parent["key_id"],
+        )
     if payload.pop("titles"):
         payload["titles"] = True
     return {"job": payload}
@@ -2100,6 +2238,11 @@ def cache_turns(db, actor, job, turns, t):
     cutoff = t - mobile_settings(db, uid).retention * 86400
     if job["n"] and job["count"] + len(turns) > job["n"]:
         raise HTTPException(409, "超出本次同步的轮次范围。")
+    known = (
+        set(past_replies(db, key[:4], key[4]))
+        if any(turn.past_reply_id for turn in turns)
+        else set()
+    )
     for position, turn in enumerate(turns, job["count"]):
         if (
             (turn.desktop_prompt and not job["prompts"])
@@ -2114,6 +2257,19 @@ def cache_turns(db, actor, job, turns, t):
         # v0.6 phone bridges used random IDs. Match only exact old results in
         # this conversation with an actual phone parent and a close timestamp.
         mid, existing = history_target(db, key, chat["id"], str(turn.id), cutoff)
+        linked = str(turn.past_reply_id) if turn.past_reply_id else None
+        if linked:
+            if (
+                linked not in known
+                or existing
+                or mid != str(turn.id)
+                or db.execute(
+                    """SELECT 1 FROM an_history_turns WHERE uid=? AND
+                    ((past_reply_id=? AND mid!=?) OR (mid=? AND past_reply_id!=?))""",
+                    (uid, linked, mid, mid, linked),
+                ).fetchone()
+            ):
+                raise HTTPException(409, "历史回答和原追问不匹配。")
         if existing:
             if existing["parent_id"] or existing["category"] != "stop":
                 continue
@@ -2125,36 +2281,40 @@ def cache_turns(db, actor, job, turns, t):
                     continue
                 # Only cache the newly authorized input. Its own TTL still applies.
                 text = ""
-        if db.execute(
-            """SELECT 1 FROM an_notes n JOIN messages m ON m.id=n.mid
+        if (
+            not linked
+            and db.execute(
+                """SELECT 1 FROM an_notes n JOIN messages m ON m.id=n.mid
                 JOIN an_jobs j ON j.uid=n.uid AND j.mid=n.parent_id AND j.result_id=n.mid
                 WHERE n.uid=? AND n.device=? AND (?='' OR m.source=?) AND n.project=?
                 AND n.session=? AND n.parent_id IS NOT NULL AND n.full_text=?
                 AND m.created_at>? AND ? BETWEEN j.created_at-5 AND m.created_at+5
                 AND (? IS NULL OR substr(?,1,length(j.text))=j.text) LIMIT 1""",
-            (
-                uid,
-                key[1],
-                key[2],
-                key[2],
-                key[3],
-                key[4],
-                text,
-                cutoff,
-                turn.created_at,
-                turn.desktop_prompt,
-                turn.desktop_prompt,
-            ),
-        ).fetchone():
+                (
+                    uid,
+                    key[1],
+                    key[2],
+                    key[2],
+                    key[3],
+                    key[4],
+                    text,
+                    cutoff,
+                    turn.created_at,
+                    turn.desktop_prompt,
+                    turn.desktop_prompt,
+                ),
+            ).fetchone()
+        ):
             continue
         changed = db.execute(
             """INSERT INTO an_history_turns(uid,chat,mid,created_at,imported,position,full_text,
-                     truncated,desktop_prompt,prompt_truncated,prompt_stamp) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                     truncated,desktop_prompt,prompt_truncated,prompt_stamp,past_reply_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
               ON CONFLICT(uid,mid) DO UPDATE SET
                 imported=excluded.imported,created_at=excluded.created_at,position=excluded.position,
                 full_text=excluded.full_text,truncated=excluded.truncated,
-                desktop_prompt=coalesce(excluded.desktop_prompt,desktop_prompt),
-                prompt_stamp=coalesce(excluded.prompt_stamp,prompt_stamp),
+                past_reply_id=coalesce(excluded.past_reply_id,past_reply_id),
+                desktop_prompt=CASE WHEN coalesce(excluded.past_reply_id,past_reply_id) IS NULL THEN coalesce(excluded.desktop_prompt,desktop_prompt) END,
+                prompt_stamp=CASE WHEN coalesce(excluded.past_reply_id,past_reply_id) IS NULL THEN coalesce(excluded.prompt_stamp,prompt_stamp) END,
                 prompt_truncated=CASE WHEN excluded.desktop_prompt IS NULL THEN prompt_truncated
                                   ELSE excluded.prompt_truncated END
                 WHERE chat=excluded.chat""",
@@ -2170,6 +2330,7 @@ def cache_turns(db, actor, job, turns, t):
                 turn.desktop_prompt,
                 turn.prompt_truncated,
                 t if turn.desktop_prompt else None,
+                linked,
             ),
         )
         if not changed.rowcount:
@@ -2184,6 +2345,58 @@ def cache_turns(db, actor, job, turns, t):
 def discovery_label(value):
     clean = "".join(ch if ch.isprintable() else " " for ch in value or "")
     return " ".join(clean.split()) or None
+
+
+def recover_answer(db, actor, request, data, t):
+    """The single verified reply replaces any read-only cache in one transaction."""
+    if not data.turns or len(data.turns) != 1:
+        raise HTTPException(409, "本次仅可找回一个回答。")
+    turn = data.turns[0]
+    if str(turn.recover_id) != request["recover_id"] or turn.desktop_prompt is not None:
+        raise HTTPException(409, "找回回答与原追问不匹配。")
+    uid, jid, mid = actor.uid, request["id"], str(turn.id)
+    parent = recovery_target(db, history_scope(request), request["session"], request["recover_id"])
+    if lookup(db, mid):
+        raise HTTPException(409, "该回答已存在，请刷新原对话。")
+    if db.execute(
+        """SELECT 1 FROM an_history_turns WHERE uid=? AND
+           ((past_reply_id=? AND mid!=?) OR (mid=? AND past_reply_id!=?))""",
+        (uid, request["recover_id"], mid, mid, request["recover_id"]),
+    ).fetchone():
+        raise HTTPException(409, "回答编号与已同步的原回合不一致。")
+    text = history_text(db, uid, jid, turn).strip()
+    if (
+        not text
+        or db.execute("SELECT 1 FROM an_history_parts WHERE uid=? AND job=?", (uid, jid)).fetchone()
+    ):
+        raise HTTPException(409, "回答为空或仍有其他历史分段。")
+    msg = Message(
+        id=turn.id,
+        kind="notify",
+        category="stop",
+        source=parent["source"],
+        title="Codex 回合结束",
+        body=text if len(text) <= 180 else text[:179] + "…",
+        project=parent["project"],
+        session=parent["session"],
+        job_id=turn.recover_id,
+        can_reply=True,
+        permission_mode=parent["permission_mode"],
+        full_text=text,
+        truncated=turn.truncated,
+        **({"key_id": parent["key_id"]} if parent["permission_mode"] == "inherit" else {}),
+    )
+    # A recovered result is requested by a person reading the chat. Do not
+    # send another push or count the time until recovery as model runtime.
+    result = publish(db, actor, msg, None, recovered=True)
+    if result["status"] != "notice":
+        raise HTTPException(409, "该回答已移除或已关闭同步。")
+    db.execute(
+        """UPDATE an_history_jobs SET status='completed',stamp=?,count=1
+           WHERE uid=? AND id=?""",
+        (t, uid, jid),
+    )
+    return {"ok": True, "recovered_id": mid}
 
 
 def submit_history(db, actor, data):
@@ -2203,6 +2416,8 @@ def submit_history(db, actor, data):
     if permission is None or (job["prompts"] and not permission):
         raise HTTPException(409, "项目授权或同步设置已更改。")
     if isinstance(data, wire.HistoryFinish):
+        if data.status == "completed" and job["kind"] == "recover":
+            raise HTTPException(409, "未收到核实过的原回答。")
         if (
             data.status == "completed"
             and db.execute(
@@ -2220,9 +2435,12 @@ def submit_history(db, actor, data):
         db.execute("DELETE FROM an_history_parts WHERE uid=? AND job=?", (uid, jid))
         error = None
         if data.status == "failed":
-            error = HISTORY_FAILURES.get(
-                data.error, "电脑未能完成历史请求。请核对原对话，并确认客户端已更新。"
+            fallback = (
+                "请将电脑端升级到 v0.7.3 或以上并重启 Bridge，再核对原会话。"
+                if job["kind"] == "recover"
+                else "电脑未能完成历史请求。请核对原对话，并确认客户端已更新。"
             )
+            error = HISTORY_FAILURES.get(data.error, fallback)
         db.execute(
             "UPDATE an_history_jobs SET status=?,error=?,stamp=? WHERE uid=? AND id=?",
             (data.status, error, t, uid, jid),
@@ -2253,7 +2471,9 @@ def submit_history(db, actor, data):
                 )
     elif isinstance(data, wire.HistoryPart):
         stage_history(db, uid, jid, data)
-    elif not data.turns:
+    elif job["kind"] == "recover":
+        return recover_answer(db, actor, job, data, t)
+    elif not data.turns or any(turn.recover_id for turn in data.turns):
         raise HTTPException(409, "同步请求只接收指定会话的回答。")
     else:
         cache_turns(db, actor, job, data.turns, t)
@@ -2265,7 +2485,7 @@ def submit_history(db, actor, data):
     return {"ok": True}
 
 
-def publish(db, actor, msg, tasks):
+def publish(db, actor, msg, tasks, *, recovered=False):
     uid = actor.uid
     mid = str(msg.id)
     t = now()
@@ -2294,13 +2514,14 @@ def publish(db, actor, msg, tasks):
     if msg.job_id:
         job = job_for(db, actor, msg.job_id)
         if (
-            job["status"] not in ("received", "running")
+            (not recoverable(job) if recovered else job["status"] not in ("received", "running"))
             or job["mode"] != "reply"
             or (job["session"], job["project"]) != (msg.session, msg.project)
         ):
             raise HTTPException(409, "会话或轮次不匹配。")
         parent = job["mid"]
-        start, beat = job["started_at"], job["last_heartbeat"]
+        if not recovered:
+            start, beat = job["started_at"], job["last_heartbeat"]
         if msg.can_reply:
             original = lookup(db, parent)
             if (
@@ -2325,6 +2546,8 @@ def publish(db, actor, msg, tasks):
             "DELETE FROM an_chunks WHERE uid=? AND device=? AND mid=?", (uid, actor.device, mid)
         )
         return prefs.remember(mid, "off", t)
+    if recovered:
+        mode = "silent"
     sig = prefs.signature(msg, category, policy, mode)
     # A distinct final answer is never a duplicate. Scope other events to the
     # actual sending credential even if two devices share a display name.
@@ -2412,6 +2635,10 @@ def publish(db, actor, msg, tasks):
         ),
     )
     if msg.job_id:
+        if recovered:
+            db.execute(
+                "UPDATE an_jobs SET started_at=NULL WHERE uid=? AND id=?", (uid, str(msg.job_id))
+            )
         finish(db, uid, str(msg.job_id), "completed", result_id=mid, t=t)
     if category == "permission" and msg.session and msg.project:
         # A verified running heartbeat can clear this later, including in the

@@ -237,6 +237,13 @@ def mobile_db(create=False):
                 id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
                 scope TEXT NOT NULL REFERENCES projects(scope) ON DELETE CASCADE,
                 parent TEXT NOT NULL)""")
+            # Only the exact existing binding may advance after an explicit
+            # recovery. Revoking history cancels any outstanding receipt.
+            db.execute("""CREATE TABLE IF NOT EXISTS recovery_receipts (
+                id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL REFERENCES history_grants(scope) ON DELETE CASCADE,
+                session TEXT NOT NULL REFERENCES bindings(session) ON DELETE CASCADE,
+                parent TEXT NOT NULL, prior_turn TEXT NOT NULL, turn TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS desktop_runs (
                 session TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES projects(scope) ON DELETE CASCADE,
                 thread TEXT NOT NULL, turn TEXT NOT NULL, mid TEXT NOT NULL, started INTEGER NOT NULL)""")

@@ -1807,6 +1807,28 @@ main:has(#inbox.chatting:not([hidden])) {
 #composer .project-verify[hidden] + .permission-note {
   display: none;
 }
+body:has(#inbox.chatting:not([hidden]) #composer .recover-turn) #message {
+  bottom: var(--compose-height, calc(112px + env(safe-area-inset-bottom)));
+}
+#composer .recover-turn {
+  display: flex;
+  width: 100%;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  background: var(--green);
+  color: white;
+  border: 0;
+  font-size: 16px;
+  border-radius: 15px;
+  min-height: 46px;
+}
+#composer .recover-hint {
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 6px;
+}
 .chat-state {
   padding: 7px 0;
   font-size: 14px;

@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.7.2"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.7.3"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -128,6 +128,12 @@
 v0.7.1 的 `history_finish` 在失败时通过 `error` 发送固定代号。可用值包括 `daemon`、`list`、`not_found`、`changed`、`read`、`turns`、`oversize`、`policy`、`access`、`upload`。服务端只返回预设提示，其他内容统一改为通用提示。同步时找不到原会话或会话信息已变化，`history_status` 还会返回 `reselect: true`，供手机提供重新查找入口。
 
 `GET /api/inbox?catalog=1` 返回 `history_projects`，即使项目还没有消息。聊天分页按原时间合并，`history=true` 标识独立历史卡片，`stub=true` 标识没有普通消息的入口。导入不进入普通收件箱、推送或追问队列。`history_revision` 变化时应重新加载分页。历史缓存的 24 小时保留期从导入时计算，不能用日常消息的 `cutoff` 丢弃已导入的旧对话。
+
+### v0.7.3 找回原追问
+
+- 手机收到的 `followup.recoverable` 表示可以发起原回答核对。提交 `history_request` 时指定 `kind=recover`、原追问的 `recover_id` 及原来的 `device`、`source`、`project`、`session`。此操作只读一轮，不传时间范围、输入或数量。
+- 在领取和提交时再次核实授权。电脑通过 `history_claim` 取得 `recover_id`、`recover_parent`、`permission_mode` 和 `key_id`，仅当本地绑定和最新回合一致才可提交。使用原有 `history_part` 分片后，以 `history_batch` 提交带 `recover_id` 的单个答案，不得夹带输入。成功即原子完成，返回 `recovered_id`。手机的 `history_status` 也会返回该结果编号。失败沿用 `history_finish` 和固定错误码。
+- 普通 `sync` 可下发 `past_replies`，最多包含同一对话的 100 个近期失败追问编号。电脑核对本地回合后可在对应的历史回答上传 `past_reply_id`，省略已知的手机提问。缓存有效时原追问带 `history_result_id`。只读关联随缓存清理，不会改变执行权限或续聊位置。
 
 ### 会话往返
 

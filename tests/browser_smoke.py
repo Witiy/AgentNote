@@ -1245,6 +1245,220 @@ def history_smoke(page, origin, tokens, http):
     )
 
 
+def recovery_smoke(page, origin, tokens, http):
+    """Recover a timed-out phone turn without replaying its original prompt."""
+    source, project, session = "School", "Project C", uuid4().hex
+
+    def send(**data):
+        return post_api(http, origin, "messages", tokens["agent"], **data)
+
+    def claim():
+        return send(
+            action="history_claim", source=source, projects=[dict(project=project, prompts=False)]
+        )["job"]
+
+    def request(label, kind):
+        with page.expect_response(
+            lambda r: (
+                r.url.endswith("/preferences")
+                and r.request.method == "POST"
+                and r.request.post_data_json.get("action") == "history_request"
+            )
+        ) as result:
+            sheet.get_by_role("button", name=label, exact=True).click()
+        response = result.value
+        assert response.ok, response.text()
+        job = claim()
+        assert job["kind"] == kind and job["session"] == session
+        if kind == "recover":
+            assert job["recover_id"] == phone["id"]
+            assert response.request.post_data_json == dict(
+                action="history_request",
+                kind="recover",
+                source=source,
+                project=project,
+                device="owner",
+                session=session,
+                recover_id=phone["id"],
+            )
+        return job["id"]
+
+    assert claim() is None
+    send(
+        id=str(uuid4()),
+        source=source,
+        project=project,
+        session=session,
+        kind="notify",
+        category="stop",
+        title="Codex 已回复",
+        body="第一轮",
+        full_text="第一轮回答",
+        can_reply=True,
+        **INHERIT,
+    )
+    errors, requests = [], []
+    page.on("pageerror", lambda err: errors.append(err))
+    page.on("request", lambda r: requests.append(r.url) if r.url.endswith("/reply") else None)
+    page.set_default_timeout(10000)
+    page.goto(origin)
+    page.fill("#token", tokens["phone"])
+    page.click("#loginSubmit")
+    page.click("#recentRows .session-row")
+    prompt = "请整理本次测试结果"
+    page.fill("#composer textarea", prompt)
+    page.fill("#composer .project-verify input", CODE)
+    page.click("#composer .continue .solid")
+    page.wait_for_selector(".user-status.queued")
+    phone = send(action="claim", sessions=[session])["job"]
+    assert phone["text"] == prompt
+    send(action="receipt", id=phone["id"], status="running")
+    send(
+        action="receipt",
+        id=phone["id"],
+        status="failed",
+        error="等待超过 10 分钟，请在原终端查看，任务可能仍在执行。",
+    )
+    page.click("#chatRefresh")
+    page.wait_for_selector("#composer .recover-turn")
+    assert page.is_visible(".user-status.failed") and not page.locator("#composer textarea").count()
+    page.click("#chatRefresh")
+    page.wait_for_selector('#message:has-text("刷新云端")')
+    toast = page.locator("#message").bounding_box()
+    assert (
+        toast["y"] + toast["height"] <= page.locator("#composer .recover-turn").bounding_box()["y"]
+    )
+    assert claim() is None
+    check_widths(page)
+    sheet = page.locator("#historyDialog[open]")
+    page.click("#composer .recover-turn")
+    assert prompt in sheet.inner_text() and "不会重发" in sheet.inner_text()
+    check_widths(page)
+    page.click("#historyClose")
+    assert claim() is None
+
+    # An empty read-only import cannot be mistaken for a recovered reply.
+    page.click("#importOlder")
+    jid = request("开始同步", "sync")
+    send(action="history_finish", id=jid, status="completed")
+    sheet.get_by_text("没有可同步", exact=False).wait_for()
+    sheet.get_by_role("button", name="从电脑找回回答").click()
+    assert claim() is None
+    jid = request("确认找回", "recover")
+    send(action="history_finish", id=jid, status="failed", error="not_ready")
+    page.wait_for_selector("#historyError:visible")
+    assert "已找回" not in sheet.inner_text() and page.is_visible(".user-status.failed")
+    sheet.get_by_role("button", name="同步历史记录").click()
+
+    # A verified historical link replaces the old red failure without
+    # treating a read-only cache as an active phone reply.
+    recovered = str(uuid4())
+    jid = request("开始同步", "sync")
+    send(
+        action="history_batch",
+        id=jid,
+        turns=[
+            dict(
+                id=recovered,
+                created_at=int(time.time()),
+                past_reply_id=phone["id"],
+                full_text=r"已找回公式 $\frac{1}{2}$",
+            )
+        ],
+    )
+    send(action="history_finish", id=jid, status="completed")
+    sheet.get_by_role("button", name="查看对话", exact=True).click()
+    page.wait_for_selector('#threadTask [data-state="stored"]')
+    page.wait_for_selector('#composer .recover-turn:has-text("恢复本轮续聊")')
+    assert "已从历史找回回答" in page.inner_text(".user-status.stored")
+    assert "等待超过" not in page.inner_text("#cards")
+    assert not page.locator("#composer textarea, .user-status.failed").count()
+    assert page.locator("#cards .source-history").count() == 1
+    page.click("#composer .recover-turn")
+    jid = request("确认恢复", "recover")
+    page.click("#historyClose")
+    page.click("#composer .recover-turn")
+    page.wait_for_selector("#historyDialog .history-progress")
+    assert claim() is None
+    send(
+        action="history_batch",
+        id=jid,
+        turns=[
+            dict(
+                id=recovered,
+                created_at=int(time.time()),
+                recover_id=phone["id"],
+                full_text=r"已找回公式 $\frac{1}{2}$",
+            )
+        ],
+    )
+    sheet.get_by_role("button", name="查看回答", exact=True).click()
+    page.wait_for_selector(f'.turn[data-id="{recovered}"] mfrac')
+    page.wait_for_selector('#threadTask [data-state="completed"]')
+    page.wait_for_selector("#composer textarea")
+    assert not page.locator(".recover-turn,.user-status.failed").count()
+    assert page.locator("#cards .user-message").all_text_contents() == [prompt]
+    assert page.locator("#cards .agent-text").count() == 2
+    assert page.is_visible("#threadPermission .inherit")
+    assert len(requests) == 1 and send(action="claim", sessions=[session])["job"] is None
+
+    # A later desktop reply stays the live target. The missing answer is read-only.
+    page.fill("#composer textarea", "核对上一次结果")
+    page.click("#composer .continue .solid")
+    page.wait_for_selector(".user-status.queued")
+    older = send(action="claim", sessions=[session])["job"]
+    send(action="receipt", id=older["id"], status="running")
+    send(action="receipt", id=older["id"], status="failed", error="回执超时")
+    latest = str(uuid4())
+    send(
+        id=latest,
+        source=source,
+        project=project,
+        session=session,
+        kind="notify",
+        category="stop",
+        title="Codex 已回复",
+        body="后续回答",
+        full_text="电脑上更新的一轮",
+        can_reply=True,
+        **INHERIT,
+    )
+    page.click("#chatRefresh")
+    page.wait_for_selector(f'.turn[data-id="{latest}"]')
+    page.click("#importOlder")
+    jid = request("开始同步", "sync")
+    linked = str(uuid4())
+    send(
+        action="history_batch",
+        id=jid,
+        turns=[
+            dict(
+                id=linked,
+                created_at=int(time.time()),
+                past_reply_id=older["id"],
+                full_text="补回旧回答",
+            )
+        ],
+    )
+    send(action="history_finish", id=jid, status="completed")
+    sheet.get_by_text("已从历史找回回答", exact=False).wait_for()
+    assert not sheet.get_by_text("恢复本轮续聊", exact=True).count()
+    sheet.get_by_role("button", name="查看对话", exact=True).click()
+    page.wait_for_selector(".user-status.stored")
+    assert page.locator(".turn").evaluate_all("els=>els.slice(-3).map(e=>e.dataset.id)") == [
+        recovered,
+        linked,
+        latest,
+    ]
+    assert (
+        page.is_visible("#composer textarea")
+        and not page.locator(".recover-turn,.user-status.failed").count()
+    )
+    assert len(requests) == 2
+    assert claim() is None and not errors, errors
+    page.close()
+
+
 def loopback(page, check=None):
     http = build_opener(ProxyHandler({}))
     with TemporaryDirectory() as tmp, socket.socket() as sock:
@@ -1325,9 +1539,10 @@ def main():
                 loopback(context.new_page(), organization_smoke)
                 loopback(context.new_page(), live_prompt_smoke)
                 loopback(context.new_page(), history_smoke)
+                loopback(context.new_page(), recovery_smoke)
                 loopback(context.new_page())
                 print(
-                    "PASS loopback directory, pins, rename, live prompts, timing, chat, pagination, "
+                    "PASS loopback directory, pins, rename, live prompts, timing, recovery, chat, pagination, "
                     "full text, steering, archive, invites and pairing"
                 )
         finally:

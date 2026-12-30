@@ -94,6 +94,201 @@ class HistoryServer(AccountFixture):
     def storage(self):
         return self.post(PHONE, self.phone, dict(action="storage"))
 
+    def timed_out(self, *, inherit=False, fail=True):
+        fields = {"permission_mode": "inherit", "key_id": "ab" * 12} if inherit else {}
+        msg = answer(**fields)
+        self.post(AGENT, self.agent, msg)
+        proof = {"permission_mode": "inherit", "proof": "cd" * 32} if inherit else {}
+        request = dict(action="continue", id=uid(), text="Original question", **proof)
+        self.post(respond(msg["id"]), self.phone, request)
+        jid = request["id"]
+        self.assertEqual(
+            self.post(AGENT, self.agent, dict(action="claim", sessions=[SESSION]))["job"]["id"], jid
+        )
+        self.post(AGENT, self.agent, dict(action="receipt", id=jid, status="running"))
+        if fail:
+            self.post(
+                AGENT,
+                self.agent,
+                dict(
+                    action="receipt",
+                    id=jid,
+                    status="failed",
+                    error="等待超过 10 分钟，请在原终端查看，任务可能仍在执行。",
+                ),
+            )
+        return msg["id"], jid
+
+    def test_recovery_legacy_timeout_uses_existing_grant_without_replay(self):
+        parent, rid = self.timed_out(inherit=True)
+        self.assertTrue(self.chat()["items"][0]["followup"]["recoverable"])
+        self.post(AGENT, self.agent, answer(job_id=rid), 409)
+        self.post(AGENT, self.agent, dict(action="receipt", id=rid, status="running"), 409)
+        jid = self.request(kind="recover", recover_id=rid)
+        self.request(kind="recover", recover_id=rid, status=409)
+        self.assertIsNone(self.claim(self.pair(self.phone)))
+        job = self.claim()
+        self.assertEqual(
+            (job["recover_id"], job["recover_parent"], job["permission_mode"], job["key_id"]),
+            (rid, parent, "inherit", "ab" * 12),
+        )
+        self.assertNotIn("text", job)
+        self.assertNotIn("proof", job)
+        self.finish(jid, status=409)
+        mid = uid()
+        turn = dict(id=mid, recover_id=rid, created_at=self.clock, chunks=2)
+        part = dict(action="history_part", id=jid, mid=mid, index=0, text="answer" * 980)
+        self.post(AGENT, self.agent, part)
+        self.batch(jid, status=409, turns=[turn])
+        self.post(AGENT, self.agent, dict(part, index=1, text="second"))
+        self.assertEqual(self.batch(jid, turns=[turn]), dict(ok=True, recovered_id=mid))
+        self.assertEqual(self.state(jid)["recovered_id"], mid)
+        self.batch(jid, status=404, turns=[turn])
+        self.request(kind="recover", recover_id=rid, status=409)
+        current, old = self.chat()["items"]
+        self.assertEqual(old["followup"]["status"], "completed")
+        self.assertIsNone(old["followup"]["error"])
+        self.assertIsNone(old["followup"]["duration_seconds"])
+        self.assertEqual(old["followup"]["result_id"], mid)
+        self.assertEqual(current["parent_id"], parent)
+        self.assertEqual(current["full_text"], part["text"] + "second")
+        self.assertTrue(current["can_reply"])
+        self.assertEqual(current["key_id"], "ab" * 12)
+        self.assertEqual(current["delivery"], "silent")
+        self.assertEqual(self.chat()["conversation"]["task"], "completed")
+        claim = dict(action="claim", sessions=[SESSION])
+        self.assertIsNone(self.post(AGENT, self.agent, claim)["job"])
+        new = dict(
+            action="continue",
+            id=uid(),
+            text="Next question",
+            permission_mode="inherit",
+            proof="ef" * 32,
+        )
+        self.post(respond(mid), self.phone, new)
+        self.assertEqual(self.post(AGENT, self.agent, claim)["job"]["id"], new["id"])
+
+    def test_desktop_continued_before_history_preserves_current_target_and_paging(self):
+        with patch.object(self.package, "now", return_value=self.clock):
+            parent, rid = self.timed_out()
+            # A failed import followed by a new desktop Stop in the exact same second.
+            first = self.new()
+            self.post(
+                AGENT,
+                self.agent,
+                dict(action="history_finish", id=first, status="failed", error="read"),
+            )
+            newer = answer()
+            self.post(AGENT, self.agent, newer)
+            self.request(kind="recover", recover_id=rid, status=409)
+            turn = dict(
+                id=uid(), created_at=self.clock, full_text="Recovered old result", past_reply_id=rid
+            )
+            for _ in range(2):
+                jid = self.request()
+                self.assertEqual(self.claim()["past_replies"], [rid])
+                self.batch(jid, turns=[turn])
+                self.finish(jid)
+            new, old, original = self.chat()["items"]
+            self.assertEqual(
+                [item["id"] for item in (new, old, original)], [newer["id"], turn["id"], parent]
+            )
+            self.assertEqual(original["followup"]["history_result_id"], turn["id"])
+            self.assertFalse(original["followup"]["recoverable"])
+            self.assertFalse(old["can_reply"])
+            self.assertTrue(new["can_reply"])
+            self.assertEqual(self.chat()["conversation"]["task"], "completed")
+            with patch.object(self.package, "CHAT_PAGE", 1):
+                self.assertEqual(self.chat(before=newer["id"])["items"][0]["id"], turn["id"])
+                self.assertEqual(self.chat(before=turn["id"])["items"][0]["id"], parent)
+            self.erase("history")
+            self.assertIsNone(self.chat()["items"][-1]["followup"]["history_result_id"])
+            self.assertTrue(self.chat()["items"][0]["can_reply"])
+
+    def test_read_only_association_expires_and_is_superseded_once(self):
+        parent, rid = self.timed_out()
+        turn = dict(self.turn, created_at=self.clock, past_reply_id=rid)
+        jid = self.new()
+        self.batch(jid, turns=[turn])
+        self.finish(jid)
+        self.assertEqual(self.chat()["conversation"]["task"], "stored")
+        stored, original = self.chat()["items"]
+        self.assertFalse(stored["can_reply"])
+        self.assertTrue(original["followup"]["recoverable"])
+        self.assertEqual(original["followup"]["history_result_id"], turn["id"])
+        with patch.object(self.package, "now", return_value=self.clock + 86410):
+            self.assertEqual(self.chat()["conversation"]["task"], "failed")
+            self.assertIsNone(self.chat()["items"][0]["followup"]["history_result_id"])
+        jid = self.new(kind="recover", recover_id=rid)
+        turn.pop("past_reply_id")
+        self.batch(jid, status=409, turns=[dict(turn, recover_id=rid, id=uid())])
+        self.batch(jid, turns=[dict(turn, recover_id=rid)])
+        current, old = self.chat()["items"]
+        self.assertEqual(current["parent_id"], parent)
+        self.assertTrue(current["can_reply"])
+        self.assertIsNone(old["followup"]["history_result_id"])
+        self.assertEqual(self.chat()["conversation"]["history_count"], 0)
+        self.assertEqual(self.chat()["conversation"]["task"], "completed")
+
+    def test_recovery_denies_mismatch_race_and_arbitrary_history_promotion(self):
+        parent, rid = self.timed_out()
+        self.request(kind="recover", recover_id=rid, session="x" * 32, status=409)
+        self.request(kind="recover", recover_id=rid, prompts=True, status=422)
+        self.request(kind="recover", recover_id=rid, limit=10, status=422)
+        self.request(recover_id=rid, status=422)
+        self.request(kind="recover", status=422)
+        jid = self.new()
+        self.batch(jid, status=409, turns=[dict(self.turn, recover_id=rid)])
+        self.batch(jid, status=409, turns=[dict(self.turn, past_reply_id=uid())])
+        self.batch(
+            jid, status=422, turns=[dict(self.turn, past_reply_id=rid, desktop_prompt="shadow")]
+        )
+        self.finish(jid)
+        jid = self.new(kind="recover", recover_id=rid)
+        turn = dict(self.turn, recover_id=rid)
+        for wrong in (
+            [self.turn],
+            [turn, turn],
+            [dict(turn, desktop_prompt="shadow")],
+            [dict(turn, id=parent)],
+            [dict(turn, recover_id=uid())],
+        ):
+            self.batch(jid, status=409, turns=wrong)
+        self.post(AGENT, self.agent, answer())
+        self.batch(jid, status=409, turns=[turn])
+        self.assertTrue(self.chat()["items"][0]["can_reply"])
+        self.assertEqual(self.chat()["items"][1]["followup"]["status"], "failed")
+
+    def test_recovery_rechecks_before_claim_and_after_revocation(self):
+        _, rid = self.timed_out()
+        jid = self.new(kind="recover", recover_id=rid)
+        self.claim(grants=[])
+        self.assertEqual(self.state(jid)["status"], "failed")
+        self.batch(jid, status=404, turns=[dict(self.turn, recover_id=rid)])
+        self.assertIsNone(self.claim())
+        jid = self.request(kind="recover", recover_id=rid)
+        self.post(AGENT, self.agent, answer())
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.state(jid)["status"], "failed")
+
+    def test_recovery_refuses_running_and_retries_without_requeueing(self):
+        _, rid = self.timed_out(fail=False)
+        self.request(kind="recover", recover_id=rid, status=409)
+        self.post(AGENT, self.agent, dict(action="receipt", id=rid, status="failed"))
+        first = self.new(kind="recover", recover_id=rid)
+        self.post(
+            AGENT,
+            self.agent,
+            dict(action="history_finish", id=first, status="failed", error="not_ready"),
+        )
+        self.assertIn("仍在运行", self.state(first)["error"])
+        self.assertIsNone(
+            self.post(AGENT, self.agent, dict(action="claim", sessions=[SESSION]))["job"]
+        )
+        jid = self.new(kind="recover", recover_id=rid)
+        self.batch(jid, turns=[dict(self.turn, recover_id=rid)])
+        self.assertEqual(self.state(jid)["status"], "completed")
+
     def test_failure_messages_only_use_known_codes(self):
         self.discover()
         for reason, expected in (
