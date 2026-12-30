@@ -115,6 +115,8 @@
 | `storage` | 返回 `bytes`、`history_bytes` 和 `rows`。按会话估算文本字节数，含已归档记录。`count` 为合并后的轮数，`history_count` 包括缓存补全的记录。`last_sync` 记录同步历史的时间 |
 | `erase` | 传范围四字段、`mode` 和刚读取的 `erase_revision` 作为 `revision`。`selected` 另需 1 到 500 个不重复的 `ids`。`history` 只删缓存，`all` 清空会话，`forget` 移除空入口。数据变化或正在处理任务时返回冲突，请重新读取 |
 
+从 v0.7.1 开始，目录响应中的 `history_titles: true` 表示支持查找标题。手机可在 `discover` 请求传 `titles: true`，发送端按本次任务返回 Codex 的 `name` 作为 `entries[].title`，最多 48 个字符。无标题时，只有本次也请求 `prompts: true` 且项目允许输入同步，才会返回可选的 `entries[].preview`，最多 48 个字符。查找结果随任务在 1 小时后过期，手机自定义名不变。未请求标题时仅返回代号和更新时间。
+
 发送端通过 `history_claim` 上报 `source` 和授权项目快照 `projects`，包含 `project`、`prompts` 与授权变更标记 `generation`。返回的 `job` 为 null 或手机请求。`history_batch` 按任务 `id` 交付目录 `entries` 或问答 `turns`。超长回答先通过 `history_part` 提交 `mid`、`index` 和 `text`，再传分段数 `chunks`。`history_finish` 标记完成或失败。每个请求限制 32 KiB，已接收批次不会因后续传输中断自动撤销。
 
 v0.7.1 的 `history_finish` 在失败时通过 `error` 发送固定代号。可用值包括 `daemon`、`list`、`not_found`、`changed`、`read`、`turns`、`oversize`、`policy`、`access`、`upload`。服务端只返回预设提示，其他内容统一改为通用提示。同步时找不到原会话或会话信息已变化，`history_status` 还会返回 `reselect: true`，供手机提供重新查找入口。

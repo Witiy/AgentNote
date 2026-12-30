@@ -376,8 +376,12 @@ def history_permission(cfg, row, enabled):
     if enabled:
         require_private_terminal("请在交互终端核对并授权同步历史。")
         print(f"项目「{row['project']}」仅限 {row['cwd']}，同步目标 {cfg[0]}。")
-        print("桥接会上报项目简称。手机主动请求后可列出本目录的原始对话、读取历史回答。")
-        print("同时开启电脑提示词同步后，手机可勾选包含输入，包括以前未同步或已从云端删除的输入。")
+        print(
+            "桥接会上报项目简称。手机主动查找时会列出本目录的对话标题和更新时间，选定对话后可读取历史回答。"
+        )
+        print(
+            "同时开启电脑提示词同步后，手机可按需查看无标题对话的提问开头、同步历史输入，包括以前未上传或已从云端删除的输入。"
+        )
         print("服务器管理员和可读此收件箱的设备能查看内容。请勿对含敏感数据的目录授权。")
         if input("确认授权请输入 HISTORY  ") != "HISTORY":
             print("已取消，未修改授权。")
@@ -950,11 +954,31 @@ def saved_threads(agent, row):
                 yield session_key(row["scope"], info["id"]), info
 
 
-def discover_history(agent, row):
+def discovery_label(value):
+    if not isinstance(value, str) or PRIVATE_VALUE.search(value):
+        return ""
+    label = " ".join(value.split())
+    label = "".join(c for c in label if c.isprintable()).strip()
+    if PRIVATE_VALUE.search(label):
+        return ""
+    return label if len(label) <= 48 else label[:47] + "…"
+
+
+def discover_history(agent, row, *, titles=False, previews=False):
     for session, info in saved_threads(agent, row):
-        # Both 'name' and 'preview' may be derived from the first private input.
         uid = UUID(bytes=bytes.fromhex(session[:32]), version=4)
-        yield dict(id=str(uid), session=session, updated=info["updatedAt"])
+        entry = dict(id=str(uid), session=session, updated=info["updatedAt"])
+        if titles:
+            # Thread.name is the optional Codex title. Thread.preview is usually
+            # the first user input and has a separate, per-request opt-in.
+            title = discovery_label(info.get("name"))
+            if title:
+                entry["title"] = title
+            elif not info.get("name") and previews and row["epoch"]:
+                preview = discovery_label(info.get("preview"))
+                if preview:
+                    entry["preview"] = preview
+        yield entry
 
 
 def history_text(items, prompts):
@@ -1124,7 +1148,13 @@ class HistoryUpload:
             self.check_at = 0
             if self.job["kind"] == "discover":
                 with history_step("list"):
-                    self.batches("entries", discover_history(agent, self.row))
+                    entries = discover_history(
+                        agent,
+                        self.row,
+                        titles=self.job.get("titles") is True,
+                        previews=self.job.get("prompts") is True,
+                    )
+                    self.batches("entries", entries)
             else:
                 with history_step("turns"):
                     self.batches("turns", saved_turns(agent, self.cfg, self.row, self.job))

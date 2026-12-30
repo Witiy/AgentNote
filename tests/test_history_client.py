@@ -244,6 +244,51 @@ class HistoryClient(unittest.TestCase):
         self.request_job("discover")
         self.assertEqual(self.messages[1]["entries"], [item])
 
+    def test_codex_names_are_distinct_from_prompt_previews(self):
+        self.toggle()
+        self.thread.update(name="  真实\n对话标题  ", preview="private input")
+        self.threads += [
+            dict(self.thread, id=str(uuid4()), name=None),
+            dict(self.thread, id=str(uuid4()), name="A" * 70),
+            dict(self.thread, id=str(uuid4()), name="sensitive sk-" + "x" * 32),
+            dict(self.thread, id=str(uuid4()), name=None, preview="Bearer " + "x" * 24),
+        ]
+        self.request_job("discover", titles=True)
+        named, unnamed, long, secret, _ = self.messages[1]["entries"]
+        self.assertEqual(named["title"], "真实 对话标题")
+        self.assertNotIn("title", unnamed)
+        self.assertEqual(long["title"], "A" * 47 + "…")
+        self.assertNotIn("title", secret)
+        self.assertNotIn("private input", str(self.messages))
+        self.request_job("discover", titles=True, prompts=True)
+        self.assertEqual(self.messages[-1]["error"], "access")
+        self.assertFalse(self.calls)
+        self.toggle("prompts")
+        self.request_job("discover", titles=True, prompts=True)
+        named, unnamed, long, secret, sensitive_input = self.messages[1]["entries"]
+        self.assertEqual(named["title"], "真实 对话标题")
+        self.assertNotIn("preview", named)
+        self.assertEqual(unnamed["preview"], "private input")
+        self.assertNotIn("preview", secret)
+        self.assertNotIn("preview", sensitive_input)
+        self.assertNotIn("thread/read", [r["method"] for r in self.calls])
+        self.assertNotIn("thread/turns/list", [r["method"] for r in self.calls])
+        self.policy["prompt_sync"] = False
+        self.request_job("discover", titles=True, prompts=True)
+        self.assertFalse(self.calls)
+        self.assertNotIn("private input", str(self.messages))
+
+    def test_discovery_names_fit_gateway_in_large_projects(self):
+        self.toggle()
+        self.threads = [
+            dict(self.thread, id=str(uuid4()), name=str(i) + "文本" * 25) for i in range(130)
+        ]
+        self.request_job("discover", titles=True)
+        self.assertGreater(len(self.messages), 3)
+        rows = [r for m in self.messages for r in m.get("entries", [])]
+        self.assertEqual(len(rows), 130)
+        self.assertEqual(len({r["title"] for r in rows}), 130)
+
     def test_no_foreign_session_or_moved_thread_can_be_read(self):
         self.toggle()
         for spec in (dict(session=self.thread["id"]), dict(project="B"), dict(session="z" * 64)):

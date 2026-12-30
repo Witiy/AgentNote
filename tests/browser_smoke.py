@@ -1009,11 +1009,26 @@ def history_smoke(page, origin, tokens, http):
     page.click("#projectRows .project-row")
     assert claim() is None
     page.click("#findLocal")
+    assert not page.is_checked(".include-input input")
     job = request("查找对话", "discover")
+    assert job["titles"] and not job["prompts"]
     t = int(time.time()) - 40 * 86400
     session = "a" * 32
-    complete(job, entries=[dict(id=str(uuid4()), session=session, updated=t)])
-    page.click(".device-choices button")
+    name = "Atlas61 长对话 <b>第二阶段</b>"
+    entries = [dict(id=str(uuid4()), session=session, updated=t, title=name)]
+    entries.extend(
+        dict(id=str(uuid4()), session=uuid4().hex, updated=t - i, title=f"测试项目 {i}")
+        for i in range(1, 130)
+    )
+    complete(job, entries=entries)
+    page.wait_for_selector(".discovery-search input")
+    assert page.locator(".discovery-choices button").count() == 130
+    assert not page.locator(".discovery-choices b b").count()
+    page.fill(".discovery-search input", "atlas61")
+    assert page.locator(".discovery-choices button:visible").count() == 1
+    assert claim() is None
+    page.click(".device-choices button:visible")
+    assert page.inner_text(".source-label b") == name
     job = request("开始同步", "sync")
     send(action="history_finish", id=job["id"], status="failed", error="not_found")
     page.wait_for_selector("#historyError:visible")
@@ -1022,8 +1037,12 @@ def history_smoke(page, origin, tokens, http):
     assert "请检查电脑端项目授权" not in page.inner_text("#historyDialog")
     click("查找电脑端对话")
     assert claim() is None
+    page.check(".include-input input")
     job = request("查找对话", "discover")
-    complete(job, entries=[dict(id=str(uuid4()), session=session, updated=t)])
+    assert job["titles"] and job["prompts"]
+    complete(job, entries=[dict(id=str(uuid4()), session=session, updated=t, preview="最早的问题")])
+    page.wait_for_selector(".discovery-choices button")
+    assert "最早的问题" in page.inner_text(".discovery-choices button")
     page.click(".device-choices button")
     check_sheet()
     assert not page.is_checked(".include-input input")

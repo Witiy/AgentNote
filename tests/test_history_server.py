@@ -1,5 +1,7 @@
 """Exercise the authenticated, on-demand history channel with real SQLite requests."""
 
+import sqlite3
+from contextlib import closing
 from unittest.mock import patch
 
 from test_accounts import AGENT, PHONE, AccountFixture
@@ -54,6 +56,7 @@ class HistoryServer(AccountFixture):
         job = self.claim()
         self.assertEqual(job["id"], jid)
         self.assertEqual(job["prompts"], kw.get("prompts", False))
+        self.assertIs(job.get("titles", False), kw.get("titles", False))
         return jid
 
     def batch(self, jid, token=None, status=200, **kw):
@@ -112,6 +115,90 @@ class HistoryServer(AccountFixture):
             self.assertIn(expected, result["error"])
             self.assertNotIn("private", str(result))
             self.assertEqual(result.get("reselect", False), reason in ("not_found", "changed"))
+
+    def test_discovery_labels_are_opt_in_and_short_lived(self):
+        self.assertIs(self.catalog()["history_titles"], True)
+        self.request(status=422, titles=True)
+        self.request(True, status=422, titles=1)
+        self.request(True, status=409, prompts=True)
+        named = dict(
+            id=uid(), session=SESSION, updated=2, title=" 计划\n\tA\x00 ", preview="secret"
+        )
+        other = dict(id=uid(), session="b" * 32, updated=1, title="\u202e ", preview="旧\t问题 ")
+        account = self.info(self.phone)["uid"]
+        for titles, prompts in ((False, False), (True, False), (True, True)):
+            jid = self.new(True, titles=titles, prompts=prompts)
+            self.batch(jid, status=422, entries=[dict(other, preview="x" * 49)])
+            self.batch(jid, status=422, entries=[dict(named, title="x" * 49)])
+            self.batch(
+                jid, entries=[dict(named, title=None), named, other, dict(named, title=None)]
+            )
+            self.assertNotIn("entries", self.state(jid))
+            self.finish(jid)
+            self.state(jid, self.owner, 404)
+            result = self.state(jid)
+            self.assertEqual(result["count"], 2)
+            first, second = result["entries"]
+            self.assertEqual(first["title"], "计划 A" if titles else "对话 aaaaaa")
+            self.assertNotIn("preview", first)
+            self.assertEqual(second["title"], "对话 bbbbbb")
+            self.assertEqual(second.get("preview"), "旧 问题" if prompts else None)
+            with self.package.connect(uid=account) as db:
+                rows = db.execute(
+                    "SELECT title,preview FROM an_history_entries WHERE uid=? AND job=? ORDER BY updated DESC",
+                    (account, jid),
+                ).fetchall()
+                self.assertEqual(tuple(rows[0]), ("计划 A" if titles else None, None))
+                self.assertEqual(tuple(rows[1]), (None, "旧 问题" if prompts else None))
+        self.assertFalse(self.catalog()["catalog"])
+        sync = self.new()
+        self.batch(sync, turns=[self.turn])
+        self.finish(sync)
+        self.assertNotIn("计划 A", str(self.catalog()))
+        self.assertNotIn("旧 问题", str(self.catalog()))
+        with self.package.connect(True, uid=account) as db:
+            self.package.prune_history(db, account, self.clock + 3700)
+            self.assertIsNone(
+                db.execute("SELECT 1 FROM an_history_entries WHERE uid=?", (account,)).fetchone()
+            )
+        self.state(jid, status=404)
+
+    def test_preview_requires_current_input_grant(self):
+        msg = answer()
+        self.post(AGENT, self.agent, msg)
+        self.claim(grants=[dict(project="Study", prompts=False)])
+        self.request(True, status=409, titles=True, prompts=True)
+        self.claim()
+        jid = self.new(True, titles=True, prompts=True)
+        self.batch(jid, entries=[dict(id=uid(), session=SESSION, updated=1, preview="private")])
+        self.finish(jid)
+        self.assertIn("private", str(self.state(jid)))
+        running = self.new(True, titles=True, prompts=True)
+        self.post(PHONE, self.phone, dict(action="organize", id=msg["id"], prompt_sync=False))
+        self.assertNotIn("private", str(self.state(jid)))
+        self.assertEqual(self.state(running)["status"], "failed")
+        self.request(True, status=409, titles=True, prompts=True)
+        self.finish(self.new(True, titles=True))
+
+    def test_discovery_migration_preserves_old_requests_and_inserts(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE an_history_jobs(uid,id,device,origin,status,stamp);
+                CREATE TABLE an_history_entries(uid,job,id,session,updated);
+                INSERT INTO an_history_jobs VALUES('u','j','d','o','queued',1);
+                INSERT INTO an_history_entries VALUES('u','j','e','s',1);
+            """)
+            self.package.setup(db)
+            self.package.setup(db)
+            db.execute("INSERT INTO an_history_jobs(uid,id) VALUES('u','older')")
+            db.execute("INSERT INTO an_history_entries(uid,job) VALUES('u','older')")
+            self.assertEqual(
+                db.execute("SELECT titles FROM an_history_jobs").fetchall(), [(0,), (0,)]
+            )
+            self.assertEqual(
+                db.execute("SELECT title,preview FROM an_history_entries").fetchall(),
+                [(None, None)] * 2,
+            )
 
     def test_authorized_discovery_sync_clear_and_explicit_restore(self):
         self.request(status=404)

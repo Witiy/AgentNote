@@ -2437,6 +2437,34 @@ body:has(#historyDialog[open]) {
   border-radius: 11px;
   background: #ebf4ef;
 }
+.discovery-search {
+  display: flex;
+  align-items: center;
+  margin-top: 14px;
+  padding: 0 12px;
+  gap: 9px;
+  border-radius: 12px;
+  color: var(--muted);
+  background: var(--back);
+}
+.discovery-search input {
+  min-width: 0;
+  flex: 1;
+  height: 44px;
+  padding: 0;
+  font-size: 16px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+}
+.discovery-choices .tool-label b,
+#historyContent .source-label b {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .history-progress {
   margin: 16px 0;
   padding: 12px 0;

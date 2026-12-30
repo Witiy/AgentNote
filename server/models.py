@@ -256,6 +256,7 @@ class Candidate(Strict):
     session: Session
     updated: Timestamp
     title: str | None = Field(default=None, max_length=48)
+    preview: str | None = Field(default=None, max_length=48)
 
 
 class PastTurn(Strict):
@@ -312,6 +313,7 @@ class HistoryRequest(Strict):
     session: Session | None = None
     kind: Literal["discover", "sync"]
     prompts: Flag = False
+    titles: Flag = False
     limit: Literal[0, 10, 30, 100] = 10
     from_ts: Timestamp | None = None
     to_ts: Timestamp | None = None
@@ -320,6 +322,8 @@ class HistoryRequest(Strict):
     def valid_scope(self):
         if (self.kind == "sync") != bool(self.session):
             raise ValueError("同步需指定对话，查找只需指定项目")
+        if self.titles and self.kind != "discover":
+            raise ValueError("只有查找对话时才能请求标题")
         if self.kind == "discover" and (self.from_ts is not None or self.to_ts is not None):
             raise ValueError("查找项目不使用时间范围")
         if self.from_ts is not None and self.to_ts is not None and self.to_ts <= self.from_ts:

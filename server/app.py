@@ -116,6 +116,16 @@ def setup(db):
         for field in ("input_mid TEXT", "desktop_prompt TEXT", "prompt_truncated INTEGER"):
             if field.split()[0] not in columns:
                 db.execute(f"ALTER TABLE an_activity ADD COLUMN {field}")
+        # v0.7.0 names its insert columns. Old and rolled-back requests never
+        # opt in to discovery labels, and expire through the same cleanup path.
+        for table, fields in (
+            ("an_history_jobs", ("titles INTEGER NOT NULL DEFAULT 0",)),
+            ("an_history_entries", ("title TEXT", "preview TEXT")),
+        ):
+            columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+            for field in fields:
+                if field.split()[0] not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
 
 
 def mobile_settings(db, uid):
@@ -1220,6 +1230,7 @@ def inbox(
             if catalog:
                 extra["catalog"] = conversation_catalog(db, uid, cutoff)
                 extra["history_projects"] = history_projects(db, uid, cfg)
+                extra["history_titles"] = True
             if session:
                 condition = "n.session=? AND n.device=?"
                 args = (session, device)
@@ -1646,7 +1657,9 @@ def request_history(db, actor, data):
         raise HTTPException(
             409, "请确认该项目已授权历史读取、开启全文和回合结束通知，并启动电脑端桥接。"
         )
-    if data.prompts and (not permission or data.kind != "sync"):
+    if data.prompts and data.kind == "discover" and (not permission or not data.titles):
+        raise HTTPException(409, "此项目当前不能预览输入，请仅查找标题。")
+    if data.prompts and not permission:
         raise HTTPException(409, "此项目当前不能同步输入，可仅同步回答。")
     if data.kind == "sync":
         known = conversation_catalog(
@@ -1684,7 +1697,8 @@ def request_history(db, actor, data):
     jid = str(uuid4())
     db.execute(
         """INSERT INTO an_history_jobs(uid,id,device,origin,project,session,phone,
-           kind,n,from_ts,to_ts,prompts,status,stamp) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?)""",
+           kind,n,from_ts,to_ts,prompts,titles,status,stamp)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?)""",
         (
             uid,
             jid,
@@ -1696,6 +1710,7 @@ def request_history(db, actor, data):
             data.from_ts,
             data.to_ts,
             data.prompts,
+            data.titles,
             t,
         ),
     )
@@ -1721,27 +1736,35 @@ def history_status(db, uid, data):
     t = now()
     expire_history(db, uid, t)
     job = db.execute(
-        """SELECT id,kind,status,count,error FROM an_history_jobs
+        """SELECT * FROM an_history_jobs
                  WHERE uid=? AND id=? AND stamp>?""",
         (uid, str(data.id), t - 3600),
     ).fetchone()
     if not job:
         raise HTTPException(404, "请求已过期，请重新查找。")
-    result = dict(job)
+    result = {k: job[k] for k in ("id", "kind", "status", "count", "error")}
     if job["kind"] == "sync" and job["error"] in (
         HISTORY_FAILURES["not_found"],
         HISTORY_FAILURES["changed"],
     ):
         result["reselect"] = True
     if job["kind"] == "discover" and job["status"] == "completed":
-        result["entries"] = [
-            dict(r, title="对话 " + r["session"][-6:])
-            for r in db.execute(
-                """SELECT id,session,updated FROM an_history_entries
+        preview = (
+            job["titles"]
+            and job["prompts"]
+            and history_grant(db, mobile_settings(db, uid), history_scope(job))
+        )
+        result["entries"] = []
+        for row in db.execute(
+            """SELECT id,session,updated,title,preview FROM an_history_entries
             WHERE uid=? AND job=? ORDER BY updated DESC,rowid""",
-                (uid, str(data.id)),
-            )
-        ]
+            (uid, str(data.id)),
+        ):
+            item = {k: row[k] for k in ("id", "session", "updated")}
+            item["title"] = (job["titles"] and row["title"]) or "对话 " + row["session"][-6:]
+            if preview and not row["title"] and row["preview"]:
+                item["preview"] = row["preview"]
+            result["entries"].append(item)
     return result
 
 
@@ -1775,7 +1798,7 @@ def claim_history(db, actor, data):
     expire_history(db, uid, t)
     cancel_blocked_history(db, uid)
     row = db.execute(
-        """SELECT id,kind,project,session,n AS 'limit',from_ts,to_ts,prompts
+        """SELECT id,kind,project,session,n AS 'limit',from_ts,to_ts,prompts,titles
                FROM an_history_jobs WHERE uid=? AND device=? AND origin=? AND status='queued'
                ORDER BY rowid LIMIT 1""",
         source,
@@ -1789,6 +1812,8 @@ def claim_history(db, actor, data):
     )
     payload = {k: v for k, v in dict(row).items() if v is not None}
     payload["prompts"] = bool(row["prompts"])
+    if payload.pop("titles"):
+        payload["titles"] = True
     return {"job": payload}
 
 
@@ -1968,6 +1993,11 @@ def cache_turns(db, actor, job, turns, t):
     )
 
 
+def discovery_label(value):
+    clean = "".join(ch if ch.isprintable() else " " for ch in value or "")
+    return " ".join(clean.split()) or None
+
+
 def submit_history(db, actor, data):
     t = now()
     uid = actor.uid
@@ -2014,14 +2044,25 @@ def submit_history(db, actor, data):
     if job["kind"] == "discover":
         if not isinstance(data, wire.HistoryBatch) or not data.entries:
             raise HTTPException(409, "查找请求不接收对话正文。")
-        # Do not persist automatically generated titles or snippets, even when
-        # provided by an older client. Their contents can reveal a prompt.
+        # The phone opts in per discovery. A preview needs both consents and
+        # is never retained when a real title exists.
         for row in data.entries:
-            count += db.execute(
+            title = discovery_label(row.title) if job["titles"] else None
+            preview = None
+            if job["titles"] and job["prompts"] and not title:
+                preview = discovery_label(row.preview)
+            inserted = db.execute(
                 """INSERT OR IGNORE INTO an_history_entries
-                      (uid,job,id,session,updated) VALUES(?,?,?,?,?)""",
-                (uid, jid, str(row.id), row.session, row.updated),
+                      (uid,job,id,session,updated,title,preview) VALUES(?,?,?,?,?,?,?)""",
+                (uid, jid, str(row.id), row.session, row.updated, title, preview),
             ).rowcount
+            count += inserted
+            if not inserted and title:
+                db.execute(
+                    """UPDATE an_history_entries SET title=?,preview=NULL
+                       WHERE uid=? AND job=? AND session=? AND title IS NULL""",
+                    (title, uid, jid, row.session),
+                )
     elif isinstance(data, wire.HistoryPart):
         stage_history(db, uid, jid, data)
     elif not data.turns:

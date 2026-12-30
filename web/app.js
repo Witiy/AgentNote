@@ -1117,6 +1117,7 @@ function projectEntry(group, home = false) {
 }
 // --- On-demand history ---
 let historyEnabled = false,
+  historyTitles = false,
   historyProjects = [],
   sheetID = 0;
 const historySheet = $('historyDialog'),
@@ -1236,37 +1237,93 @@ function discover(row, back) {
     return requestHistory(row, { kind: 'discover' }, () => discover(row, back));
   sheet('查找电脑端对话', projectPath(row), back);
   if (permissionHelp(row)) return;
-  content.append(
-    note('先获取此项目的对话列表。选中具体对话并确认同步后，才会读取其内容。', 'desktop'),
-  );
-  primary('查找对话', () => requestHistory(row, { kind: 'discover' }, () => discover(row, back)));
+  const opts = { kind: 'discover' };
+  if (historyTitles) {
+    opts.titles = true;
+    const label = element('label', 'include-input', '');
+    const preview = element('input', '', '');
+    preview.type = 'checkbox';
+    preview.disabled = !historyProjects.find((r) => sameProject(r, row))?.prompts;
+    preview.onchange = () => (opts.prompts = preview.checked);
+    label.append(preview, document.createTextNode('无标题时显示首条提问开头'));
+    content.append(
+      note(
+        '本次查找会将 Codex 标题和更新时间发送到云端。选中对话并确认同步后，才会导入问答。',
+        'desktop',
+      ),
+      label,
+      element(
+        'p',
+        'option-hint',
+        preview.disabled
+          ? '需在电脑授权输入同步，并在手机开启项目开关。'
+          : '仅本次查找，未命名对话会上传最多 48 个字符。',
+      ),
+    );
+  } else {
+    content.append(
+      note('先获取此项目的对话列表。选中具体对话并确认同步后，才会读取其内容。', 'desktop'),
+    );
+  }
+  primary('查找对话', () => requestHistory(row, opts, () => discover(row, back)));
 }
-function discoverResults(row, list, back) {
+function discoverResults(row, list, back, query = '') {
   sheet('电脑端对话', projectPath(row), back);
   if (!list.length) {
     content.append(note('没有找到可读取的对话。请核对项目目录和电脑上的 Codex 账户。', 'desktop'));
     primary('返回', back);
     return;
   }
-  content.append(element('p', 'section-label', '找到 ' + list.length + ' 个对话 · 选择一个同步'));
-  const choices = element('div', 'device-choices', '');
+  const field = element('label', 'discovery-search', '');
+  const search = element('input', '', '');
+  search.type = 'search';
+  search.autocomplete = 'off';
+  search.placeholder = '搜索标题或对话编号';
+  search.setAttribute('aria-label', search.placeholder);
+  search.value = query;
+  field.append(icon('search'), search);
+  const tally = element('p', 'section-label', '');
+  tally.setAttribute('aria-live', 'polite');
+  const choices = element('div', 'device-choices discovery-choices', '');
+  content.append(field, tally, choices);
+  const rows = [];
   for (const entry of [...list].sort((a, b) => b.updated - a.updated)) {
     const target = { ...row, ...entry };
     const known = catalog.find((r) => sameChat(r, target));
-    const date = new Date(entry.updated * 1000);
-    choices.append(
-      toolRow(
-        known ? topic(known) : entry.title || '对话 ' + entry.session.slice(-6),
-        'chat',
-        () => syncOptions(known || target, () => discoverResults(row, list, back)),
-        date.getFullYear() +
-          '/' +
-          stamp(entry.updated) +
-          (known?.count ? ' · 已有 ' + known.count + ' 轮' : ' · 可同步'),
-      ),
+    const suffix = entry.session.slice(-6);
+    const fallback = '对话 ' + suffix;
+    const title = entry.title && entry.title !== fallback ? entry.title : '';
+    const alias = known?.custom_title || '';
+    const label = title || alias || entry.preview || fallback;
+    const detail = [
+      new Date(entry.updated * 1000).getFullYear() + '/' + stamp(entry.updated),
+      known?.count ? '已有 ' + known.count + ' 轮' : '可同步',
+    ];
+    if (title && alias && alias !== title) detail.push('手机名 ' + alias);
+    if (!title && !alias && entry.preview) detail.push('提问开头');
+    const option = toolRow(
+      label,
+      'chat',
+      () =>
+        syncOptions({ ...(known || target), discoveryTitle: label }, () =>
+          discoverResults(row, list, back, search.value),
+        ),
+      detail.join(' · '),
     );
+    rows.push({ option, text: [label, alias, suffix].join(' ').toLowerCase() });
+    choices.append(option);
   }
-  content.append(choices);
+  const filter = () => {
+    const value = search.value.trim().toLowerCase();
+    let count = 0;
+    for (const { option, text } of rows) {
+      option.hidden = !text.includes(value);
+      if (!option.hidden) count++;
+    }
+    tally.textContent = count ? '找到 ' + count + ' 个对话 · 选择一个同步' : '没有匹配的对话';
+  };
+  search.oninput = filter;
+  filter();
 }
 function dateInput(label, value) {
   const holder = element('label', '', label);
@@ -1285,7 +1342,7 @@ function syncOptions(row, back) {
   sheet('同步历史记录', projectPath(row), back);
   if (permissionHelp(row)) return;
   const badge = element('div', 'source-label', '');
-  badge.append(icon('chat'), element('b', '', topic(row)));
+  badge.append(icon('chat'), element('b', '', row.discoveryTitle || topic(row)));
   content.append(badge, element('p', 'section-label', '同步范围'));
   let limit = 10;
   const limits = element('div', 'history-limits', '');
@@ -2400,6 +2457,7 @@ function clearLogin() {
   closeHistory();
   pendingHistory.clear();
   historyProjects = [];
+  historyTitles = false;
   historyEnabled = false;
   closeExtras();
   projectKeys.clear();
@@ -2486,6 +2544,7 @@ async function sync() {
     } else if (!thread && !archived) {
       catalog = Array.isArray(result.catalog) ? result.catalog : null;
       historyProjects = result.history_projects || [];
+      historyTitles = result.history_titles === true;
       if (location.hash) directory = false;
       const count = result.items.filter((i) => i.status === 'pending').length;
       $('inboxCount').textContent = count;
