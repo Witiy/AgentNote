@@ -47,6 +47,18 @@ def cancel_queued(db, uid, mode=None, device=None):
         sql += " AND phone=?"
         params += (device,)
     db.execute(sql, params)
+    if "progress" in columns:
+        # A disabled account or revoked device cannot leave a live preview
+        # behind, or have it restored by a late completion after reactivation.
+        where = {"agent": " AND device=?", "phone": " AND phone=?"}.get(mode, "")
+        db.execute(
+            """UPDATE an_jobs SET progress='' WHERE uid=?
+               AND status IN ('received','running')"""
+            + where,
+            params,
+        )
+        if mode != "phone":
+            db.execute("UPDATE an_activity SET progress='' WHERE uid=?" + where, params)
     if db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='an_history_jobs'"
     ).fetchone():

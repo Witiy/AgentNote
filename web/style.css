@@ -2601,3 +2601,377 @@ body:has(#historyDialog[open]) {
     padding: 6px;
   }
 }
+
+/* In-thread figures, with the same toolbar and border as fenced source. */
+.media-panel,
+.run-progress {
+  display: block;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: normal;
+  color: var(--ink);
+  line-height: 1.55;
+  font-size: 14px;
+  font-weight: 400;
+}
+.attachment, .run-progress {
+  margin: 10px 0;
+}
+.media-bar, .media-bottom, .viewer-pages, .run-progress summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 0 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.media-bar, .run-progress summary {
+  background: var(--back);
+}
+.media-bar:not(:last-child), .run-progress[open] summary {
+  border-bottom: 1px solid var(--line);
+}
+.media-name, .media-action {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.media-bar button, .media-bottom button {
+  font-size: 13px;
+  font-weight: 600;
+  flex: none;
+  min-width: 40px;
+}
+.media-name {
+  margin-right: auto;
+  min-width: 0;
+}
+.media-name span, .viewer-head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.media-name svg, .media-action svg, .run-progress svg {
+  width: 16px;
+  height: 16px;
+}
+.media-bottom {
+  border-top: 1px solid #e3eae6;
+  font-size: 12px;
+  gap: 5px;
+}
+.media-note {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  padding: 12px;
+}
+.media-preview {
+  display: grid;
+  justify-items: center;
+  width: 100%;
+  border: none;
+  padding: 6px;
+  background: white;
+  margin: 0;
+}
+.media-preview:focus-visible {
+  outline-offset: -3px;
+}
+.media-preview img, .media-preview canvas, .media-preview .agent-diagram {
+  display: block;
+  object-fit: contain;
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+  max-height: min(55vh, 560px);
+  min-width: 0;
+}
+.media-preview.diagram-preview {
+  padding: 12px 8px;
+}
+.media-preview .agent-diagram {
+  max-height: min(51vh, 540px);
+}
+svg.agent-diagram {
+  font-weight: 400;
+  stroke: none;
+  stroke-width: 0;
+  fill: none;
+}
+.mermaid .code-block {
+  border: 0;
+  border-radius: 0;
+}
+.mermaid .code-block .row {
+  justify-content: flex-end;
+}
+.mermaid .code-block .row :is(span, .copy) {
+  display: none;
+}
+.mermaid .code-block .row:not(:has(.code-wrap)) {
+  display: none;
+}
+
+/* Keep the original conversation and its scroll position underneath the reader. */
+html.reading-media {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+.media-viewer[open] {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  border: 0;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+    env(safe-area-inset-bottom) env(safe-area-inset-left);
+  background: white;
+  color: var(--ink);
+  margin: 0;
+  width: 100%;
+  max-width: none;
+  height: 100vh;
+  height: 100dvh;
+  max-height: none;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+.media-viewer::backdrop {
+  background: white;
+}
+.viewer-head, .viewer-controls {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  align-items: center;
+  text-align: center;
+  padding: 6px 10px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.viewer-head strong, .viewer-head small {
+  display: block;
+  font-weight: 600;
+  font-size: 15px;
+}
+.viewer-head small {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.viewer-head button, .viewer-zoom button {
+  width: 44px;
+  justify-content: center;
+}
+.viewer-head svg {
+  width: 23px;
+  height: 23px;
+}
+.viewer-controls {
+  grid-template-columns: 1fr auto 1fr;
+  padding: 15px 18px;
+  border-bottom: none;
+  border-top: 1px solid var(--line);
+}
+.viewer-controls > button:last-child {
+  justify-self: end;
+}
+.viewer-zoom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: 1px solid var(--line);
+  box-shadow: 0 2px 10px #18372a0b;
+  border-radius: 25px;
+  font-size: 14px;
+  min-width: 140px;
+  color: var(--green);
+}
+.viewer-zoom b {
+  min-width: 42px;
+}
+.viewer-pages {
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+  justify-content: space-evenly;
+}
+.viewer-space {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.viewer-space.magnified {
+  cursor: grab;
+}
+.viewer-surface {
+  flex: none;
+  pointer-events: none;
+  transform-origin: center;
+}
+.viewer-surface > :is(svg, canvas, img) {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.viewer-status:not(:empty) {
+  position: absolute;
+  bottom: 12px;
+  border-radius: 12px;
+  color: white;
+  padding: 6px 14px;
+  font-size: 13px;
+  background: #19302ce0;
+}
+.run-progress summary {
+  cursor: pointer;
+  color: var(--green);
+  gap: 6px;
+  list-style: none;
+}
+.run-progress summary::-webkit-details-marker {
+  display: none;
+}
+.run-progress summary strong {
+  color: var(--ink);
+  margin-right: auto;
+  font-size: 14px;
+}
+.run-progress summary span::before {
+  content: '展开';
+}
+.run-progress[open] summary span::before {
+  content: '收起';
+}
+.run-progress[open] summary svg:last-child {
+  transform: rotate(180deg);
+}
+.run-progress ol {
+  list-style: none;
+  padding: 13px 14px;
+  margin: 0;
+}
+.run-progress li {
+  margin: 0;
+  position: relative;
+  padding-left: 29px;
+  color: #314f46;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+.run-progress li:not(:last-child) {
+  padding-bottom: 12px;
+}
+.run-progress li:not(:last-child)::before {
+  position: absolute;
+  top: 18px;
+  left: 10px;
+  bottom: -2px;
+  content: '';
+  background: #d5e6df;
+  width: 1px;
+}
+.step-icon {
+  position: absolute;
+  top: 1px;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 21px;
+  height: 21px;
+  background: #e3f4ec;
+  border-radius: 50%;
+  color: #0b735f;
+}
+.step-icon svg {
+  width: 13px;
+  height: 13px;
+}
+.run-progress time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  margin-left: 12px;
+  line-height: 22px;
+  float: right;
+  color: var(--muted);
+}
+.run-progress .tool-step {
+  font-size: 13px;
+  color: var(--muted);
+}
+.run-progress.active li:last-child {
+  color: var(--green);
+  font-weight: 600;
+}
+.run-progress.active li:last-child .step-icon {
+  background: #117861;
+  color: white;
+}
+@media (max-width: 360px) {
+  .media-bar, .media-bottom {
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .media-bar button svg, .media-bottom button svg, .viewer-controls > button svg {
+    display: none;
+  }
+  .viewer-controls {
+    padding: 10px;
+  }
+  .viewer-zoom {
+    min-width: 125px;
+  }
+}
+@media (max-height: 480px) {
+  .viewer-head, .viewer-controls {
+    padding-block: 0;
+  }
+}
+#threadBar #jumpLatest {
+  position: static;
+  font-size: 0;
+  gap: 0;
+  justify-content: center;
+  width: 40px;
+  min-width: 40px;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+}
+.viewer-map {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  overflow: hidden;
+  border-radius: 6px;
+  box-shadow: 0 2px 10px #18372a26;
+  border: 1px solid #cadad2;
+  background: white;
+  pointer-events: none;
+}
+.viewer-map > :is(canvas, svg) {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.viewer-map div {
+  position: absolute;
+  background: #1579660a;
+  border: 1.2px solid #167c68;
+  border-radius: 3px;
+  box-shadow: 0 0 0 100px #244e4230;
+}

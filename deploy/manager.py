@@ -199,7 +199,7 @@ class Manager:
         except (OSError, RuntimeError):
             print(f"未安装 anc，命令冲突或目录不可写。请用 {self.command} start。", flush=True)
 
-    def client_entry(self, action, *, stop=False):
+    def client_entry(self, action, *, stop=False, mobile=()):
         require(self.role == "client", "此命令仅用于客户端。")
         with lock(self.root):
             require(not self.pending.exists(), "上次操作中断，请先核对并执行 rollback。")
@@ -212,6 +212,9 @@ class Manager:
             args = [target.python, "-IB", target.root / "manage.py", action]
             if action == "start":
                 self.shortcut()
+            elif action == "mobile":
+                require(release.version(current["version"]) >= (0, 8, 0), "请升级至 v0.8。")
+                args.extend(mobile)
             else:
                 args.append("--stop" if stop else "--status")
             # Preserve the calling terminal, working directory and environment. The
@@ -358,6 +361,11 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status").add_argument("--offline", action="store_true")
     commands.add_parser("start", help="在当前项目启动手机桥接和 Codex（仅客户端）")
+    mobile = commands.add_parser("mobile", help="查看项目或管理文件、运行过程授权（仅客户端）")
+    feature = mobile.add_subparsers(dest="feature", required=True)
+    feature.add_parser("list")
+    for name in ("media", "progress"):
+        feature.add_parser(name).add_argument("state", choices=["on", "off"])
     bridge = commands.add_parser("bridge", help="检查或停止后台桥接（仅客户端）")
     control = bridge.add_mutually_exclusive_group(required=True)
     control.add_argument("--status", action="store_true")
@@ -371,7 +379,7 @@ def main():
             command.add_argument("--source", type=Path, help="可信的本地发布目录")
     args = parser.parse_args()
     require(sys.version_info >= (3, 11), "请使用 Python 3.11 或更高版本。")
-    if args.action not in ("start", "bridge"):
+    if args.action not in ("start", "bridge", "mobile"):
         os.umask(0o077)
     require(
         (args.role == "server") == (os.getuid() == 0),
@@ -382,6 +390,9 @@ def main():
     mgr = Manager(args.role)
     if args.action in ("start", "bridge"):
         mgr.client_entry(args.action, stop=getattr(args, "stop", False))
+    elif args.action == "mobile":
+        options = ["list"] if args.feature == "list" else [args.feature, args.state]
+        mgr.client_entry("mobile", mobile=options)
     elif args.action == "status":
         mgr.status(args.offline)
     elif args.action == "init":

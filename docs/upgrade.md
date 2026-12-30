@@ -1,5 +1,32 @@
 # 升级与回退
 
+## v0.7.3 升至 v0.8.0
+
+**从 v0.7.3 升级时，先更新所有电脑端，再更新云端。**仅升级云端会触发 v0.7.3 客户端的版本检查，影响配置、配对、桥接检查与 `anc` 启动。下文 v0.7.3 及更早版本的顺序仅适用于对应版本。
+
+1. 等待任务和同步结束，核对备份。后台桥接在原节点执行 `"$HOME/.local/bin/agentnote-client" bridge --stop`，稍后执行 `"$HOME/.local/bin/agentnote-client" bridge --status`，确认显示「桥接未运行」。前台桥接在原终端按 Ctrl+C。退出交互式 Codex。保留原配置、配对、项目授权、数据库、密钥和 Hook。
+2. 在每台运行 Codex 的电脑上用原普通账号更新。先看预检结果，再确认正式更新。此时 v0.8 客户端可以使用 v0.7.3 云端的原有能力。
+
+   ```bash
+   "$HOME/.local/bin/agentnote-client" update --dry-run
+   "$HOME/.local/bin/agentnote-client" update
+   "$HOME/.local/bin/agentnote-client" status --offline
+   ```
+
+3. 在云端预检并确认更新。原管理器沿用格式 1 和既有依赖。
+
+   ```bash
+   sudo /usr/local/bin/agentnote update --dry-run
+   sudo /usr/local/bin/agentnote update
+   sudo /usr/local/bin/agentnote status --offline
+   ```
+
+4. 在原项目和同一节点上启动 `anc` 或原前台桥接，检查 `bridge --status`（后台）和手机「设置」里的版本。重新打开主屏幕应用。旧进程不自动换版，若提示旧 Bridge，请停止旧进程后再启动。按需[单独开启文件或进度](mobile-client.md#运行过程和项目文件)。无需重新执行 `pair` 或 `mobile enable`。
+
+**误先升级云端**　停旧 Bridge，补做电脑端更新，再启动并刷新手机。版本检查失败时保留原有数据和授权。
+
+**回退到 v0.7.3**　等待任务结束。先在已开启的项目执行 `mobile media off` 和 `mobile progress off`，核对云端清理提示，停止 Bridge 并备份。先执行 `sudo /usr/local/bin/agentnote rollback`，再在电脑执行 `"$HOME/.local/bin/agentnote-client" rollback`。核对版本、重启旧桥接并刷新手机。新增的授权表和字段保留在库中，旧版不能管理这些授权。若未撤权，再次更新后原授权可能继续生效。已下载文件和备份需另行处理。
+
 ## 升级到 v0.7.3
 
 **从 v0.7.2 升级时**，先确认电脑上的任务已结束，再停止旧版 Bridge。后台运行时执行 `"$HOME/.local/bin/agentnote-client" bridge --stop`，前台运行时在原终端按 Ctrl+C。按下方步骤更新云端和客户端，在同一节点用 `anc` 或前台命令启动新版桥接。保留原项目授权，重新打开手机页面后即可[按需找回回答](iphone.md#找回电脑已完成的回答)。
@@ -193,7 +220,7 @@ D="$HOME/.local/share/agentnote-school"
 | 预检失败 | 保留现有安装，先核对旧版记录、配置路径、依赖、白名单、系统时间、证书以及命令目录权限。不要删除记录或改成任意 IP 放行 |
 | 更新期间自检失败 | 工具尝试自动恢复更新前程序。查看输出，运行 `status --offline`。若已恢复且验证成功，不要再回退一版 |
 | SSH 断开、重启或显示上次操作中断 | 重新登录，检查两项服务和 `status --offline`。若有未完成记录，执行该机器的 `rollback`，核对路径并输入 `ROLLBACK`。不要手工删除记录 |
-| 希望主动撤销 | 在对应机器执行 `rollback` 并确认。涉及两端时先回退客户端再回退云端。回退后仍可运行管理命令，客户端需要重启 Codex |
+| 希望主动撤销 | 在对应机器执行 `rollback` 并确认。v0.8 回退到 v0.7.3 时先回退云端再回退客户端。更早版本遵循对应版本的回退顺序。回退后仍可运行管理命令，客户端需要重启 Codex |
 | 无法回退 | 检查文件是否又被修改。保留现场和备份，检查服务日志，避免直接还原较早的数据库覆盖新消息 |
 
 云端备份在 `/var/lib/agentnote-manager/backups/`，包括应用、配置、VAPID 私钥及经 SQLite `quick_check` 检查的快照。只允许管理员读取。客户端备份位于 `~/.local/share/agentnote-manager/backups/`，包含原脚本及受管文件记录，不复制个人令牌。回退只恢复程序和迁移时新增的服务配置，保留当前数据库、订阅及密钥。备份不会自动清理。将需要长期保留的备份加密离机保存，不要上传到 GitHub。删除历史快照会缩短可回退的版本链。

@@ -190,12 +190,934 @@ function nativeMath(tex, display) {
 
 // Render untrusted text as a small set of DOM elements, never as HTML or URLs.
 // Keep the rest of very large replies readable as plain text once the DOM budget runs out.
-function markdown(raw) {
+// A bounded Mermaid flowchart subset. Build static SVG from measured text and
+// coordinates only. No HTML, CSS, URLs, callbacks, eval, or global SVG IDs.
+// Return null for unsupported syntax so the original fence stays readable.
+window.agentDiagram = (() => {
+  const namespace = 'http://www.w3.org/2000/svg';
+  const font = 'Arial, "PingFang SC", "Noto Sans CJK SC", sans-serif';
+  const shapes = [
+    ['([', '])', 'stadium'],
+    ['((', '))', 'circle'],
+    ['[[', ']]', 'subroutine'],
+    ['[(', ')]', 'cylinder'],
+    ['{{', '}}', 'hexagon'],
+    ['[/', '/]', 'slanted'],
+    ['[', ']', 'box'],
+    ['(', ')', 'rounded'],
+    ['{', '}', 'diamond'],
+  ];
+  function check(value) {
+    if (!value) throw new Error('Unsupported flowchart');
+  }
+  function parse(source) {
+    check(typeof source === 'string' && source.length <= 12000);
+    let rest = source.replace(/\r\n?/g, '\n').trim();
+    const nodes = new Map();
+    let remainingNodes = 200;
+    const edges = [];
+    function eat(pattern) {
+      const match = rest.match(pattern);
+      if (match) rest = rest.slice(match[0].length).replace(/^[ \t]+/, '');
+      return match;
+    }
+    function separator() {
+      let found = false;
+      while (eat(/^[;\n]+/) || eat(/^%%(?!\{)[^\n]*/)) found = true;
+      return found || !rest;
+    }
+    separator();
+    const header = eat(/^(?:flowchart|graph)\b(?:[ \t]+(TD|TB|BT|LR|RL)\b)?/i);
+    check(header);
+    separator();
+    const dir = (header[1] || 'TD').toUpperCase();
+    const horizontal = dir === 'LR' || dir === 'RL';
+    function node() {
+      const name = eat(/^[\p{L}\p{N}_]+(?:[-.][\p{L}\p{N}_]+)*/u)?.[0];
+      check(name && name.length <= 80 && --remainingNodes >= 0);
+      check(!/^(?:subgraph|end|click|style|classDef|class|linkStyle|direction)$/.test(name));
+      if (!nodes.has(name)) {
+        check(nodes.size < 48);
+        nodes.set(name, { label: name, shape: 'box', incoming: [], outgoing: [], rank: 0 });
+      }
+      const item = nodes.get(name);
+      const shape = shapes.find(([open]) => rest.startsWith(open));
+      if (shape) {
+        const [open, close, kind] = shape;
+        rest = rest.slice(open.length).trimStart();
+        const quoted = eat(/^"([^"]*)"(?=[ \t]*[\])}])/);
+        const end = rest.indexOf(close);
+        check(end >= 0 && end <= 240 && (!quoted || end === 0));
+        const label = (quoted ? quoted[1] : rest.slice(0, end)).trim();
+        check(label.length > 0 && label.length <= 240 && (quoted || !/[\n"\[\]{}]/.test(label)));
+        item.label = label;
+        item.shape = kind;
+        rest = rest.slice(end + close.length).replace(/^[ \t]+/, '');
+      }
+      return item;
+    }
+    function group() {
+      const items = [node()];
+      while (eat(/^&/)) items.push(node());
+      return items;
+    }
+    while (rest) {
+      let from = group();
+      while (!separator()) {
+        const labeled = eat(/^(--|==|-\.)[ \t]+([^\n;]{1,100}?)[ \t]+(-->|==>|\.->|---|===|\.-)(?![-=>])/);
+        const symbol = labeled?.[3] || eat(/^<?(?:--+>|==+>|-\.+->)|^(?:---+|===+|-\.+-)/)?.[0];
+        check(symbol);
+        const pipe = !labeled && eat(/^\|([^|\n]{1,100})\|/);
+        const label = (labeled?.[2] || pipe?.[1] || '').trim().replace(/^"(.*)"$/, '$1');
+        const to = group();
+        check(edges.length + from.length * to.length <= 72);
+        for (const a of from) {
+          for (const b of to) {
+            const edge = { a, b, symbol, label };
+            edges.push(edge);
+            a.outgoing.push(edge);
+            b.incoming.push(edge);
+          }
+        }
+        from = to;
+      }
+    }
+    check(nodes.size);
+    return { nodes: [...nodes.values()], edges, horizontal, reverse: dir === 'RL' || dir === 'BT' };
+  }
+
+  function measure(ctx, raw, size, limit) {
+    const label = raw.replace(/<br\s*\/?>|\\n/gi, '\n').replace(/^\x60([^]*)\x60$/, '$1');
+    check(!/<\/?[a-z][^>]*>/i.test(label) && !/[\x00-\x08\x0b-\x1f\x7f]/.test(label));
+    ctx.font = size + 'px ' + font;
+    const width = (s) => Math.ceil(ctx.measureText(s).width);
+    const lines = [];
+    for (const row of label.split('\n')) {
+      let line = '';
+      for (const word of row.match(/[a-zA-Z0-9_]+|./gu) || []) {
+        if (line && width(line + word) > limit) {
+          lines.push(line.trimEnd());
+          line = '';
+        }
+        if (width(word) > limit) {
+          for (const ch of word) {
+            if (width(line + ch) > limit) {
+              lines.push(line);
+              line = '';
+            }
+            line += ch;
+          }
+        } else if (line || word.trim()) line += word;
+      }
+      lines.push(line);
+    }
+    check(lines.length <= 7);
+    return { lines, size, width: Math.max(...lines.map(width)), height: lines.length * (size + 2) };
+  }
+
+  function pack(row, gap) {
+    row.sort((a, b) => a.preferred - b.preferred);
+    // Merge overlapping groups at their average target position. This keeps
+    // siblings centred on their shared parent and avoids pushing a chain aside.
+    const groups = [];
+    let cursor = 0;
+    for (const [index, n] of row.entries()) {
+      n.x = cursor + n.across / 2;
+      cursor += n.across + gap;
+      groups.push({ start: index, offset: n.preferred - n.x, count: 1 });
+      while (groups.length > 1 && groups.at(-2).offset > groups.at(-1).offset) {
+        const b = groups.pop(), a = groups.at(-1);
+        a.offset = (a.offset * a.count + b.offset * b.count) / (a.count + b.count);
+        a.count += b.count;
+      }
+    }
+    for (const g of groups)
+      for (let i = g.start; i < g.start + g.count; i++) row[i].x += g.offset;
+  }
+
+  // Work in a common coordinate system: x runs across a layer, y along the
+  // direction of arrows. Reverse or transpose coordinates only when drawing.
+  function layout({ nodes, edges, horizontal }) {
+    const ctx = document.createElement('canvas').getContext('2d');
+    let textBudget = 5000;
+    for (const n of nodes) {
+      textBudget -= n.label.length;
+      check(textBudget >= 0);
+      n.text = measure(ctx, n.label, 13, 180);
+      let w = Math.max(42, n.text.width + 22);
+      let h = n.text.height + 12;
+      if (n.shape === 'diamond') {
+        w = Math.ceil(w * 1.65);
+        h = Math.ceil(h * 1.8);
+      } else if (n.shape === 'circle') w = h = Math.ceil(Math.hypot(w, h));
+      else if (n.shape === 'cylinder') h += 12;
+      else if (['hexagon', 'slanted', 'stadium', 'subroutine'].includes(n.shape)) w += 14;
+      n.width = w;
+      n.height = h;
+      n.across = horizontal ? h : w;
+      n.depth = horizontal ? w : h;
+    }
+    // Back edges (including loops) get an external lane, never recursive ranking.
+    const order = [];
+    function visit(n) {
+      if (n.seen) return;
+      n.seen = true;
+      n.visiting = true;
+      for (const edge of n.outgoing) {
+        if (edge.b.visiting) edge.back = true;
+        else visit(edge.b);
+      }
+      n.visiting = false;
+      order.push(n);
+    }
+    nodes.filter((n) => !n.incoming.length).forEach(visit);
+    nodes.forEach(visit);
+    for (const n of order.reverse()) {
+      for (const e of n.outgoing)
+        if (!e.back) e.b.rank = Math.max(e.b.rank, n.rank + 1);
+    }
+    const layers = Array.from({ length: 1 + Math.max(...nodes.map((n) => n.rank)) }, () => []);
+    for (const n of nodes) layers[n.rank].push(n);
+    for (const e of edges) {
+      if (e.label) {
+        textBudget -= e.label.length;
+        check(textBudget >= 0);
+        e.text = measure(ctx, e.label, 11, 105);
+      }
+    }
+    let y = 0;
+    for (const row of layers) {
+      const depth = Math.max(...row.map((n) => n.depth));
+      const gap = horizontal ? 15 : 14;
+      const total = row.reduce((sum, n) => sum + n.across + gap, -gap);
+      let cursor = -total / 2;
+      let distance = horizontal ? 34 : 24;
+      for (const n of row) {
+        n.y = y + depth / 2;
+        n.preferred = cursor + n.across / 2;
+        cursor += n.across + gap;
+        const parents = n.incoming.filter((e) => !e.back && e.a.rank === n.rank - 1);
+        n.weight = parents.reduce((sum, e) => sum + e.a.weight, 0) || 1;
+        if (parents.length)
+          n.preferred = parents.reduce((sum, e) => sum + e.a.x * e.a.weight, 0) / n.weight;
+        n.weight = Math.min(10, n.weight);
+        for (const e of n.outgoing)
+          if (e.text && e.b.rank === n.rank + 1)
+            distance = Math.max(distance, (horizontal ? e.text.width : e.text.height) + 30);
+      }
+      y += depth + distance;
+      pack(row, gap);
+    }
+    // Distribute labels along each gap. Use the midpoint of the actual
+    // inter-layer gap, so labels cannot run into a taller sibling node.
+    for (const row of layers) {
+      const next = layers[row[0].rank + 1];
+      if (!next) break;
+      const y1 = Math.max(...row.map((n) => n.y + n.depth / 2));
+      const y2 = Math.min(...next.map((n) => n.y - n.depth / 2));
+      const links = row.flatMap((n) => n.outgoing.filter((e) => e.b.rank === n.rank + 1));
+      for (const e of links) {
+        e.y = (y1 + y2) / 2;
+        e.preferred = (e.a.x + e.b.x) / 2;
+        e.across = e.text ? (horizontal ? e.text.height + 4 : e.text.width + 8) : 0;
+      }
+      if (links.some((e) => e.text)) pack(links, 6);
+    }
+    // Bypass edges stay outside intermediate layers. The two sides are
+    // independent, so a pair of skip connections can bracket the same chain.
+    const lanes = [];
+    for (const e of edges) {
+      if (e.b.rank === e.a.rank + 1) continue;
+      const lo = Math.min(e.a.rank, e.b.rank), hi = Math.max(e.a.rank, e.b.rank);
+      const mid = layers.slice(lo + 1, hi).flat();
+      const side = e.a.x < e.b.x ? -1 : 1;
+      let reach = Math.max(side * e.a.x, side * e.b.x, ...mid.map((n) => side * n.x + n.across / 2));
+      if (e.back)
+        for (const n of [...layers[hi], ...layers[lo]]) reach = Math.max(reach, side * n.x + n.across / 2);
+      const pad = e.text ? (horizontal ? e.text.height : e.text.width) / 2 + 7 : 0;
+      for (const lane of lanes)
+        if (lane.side === side && lane.lo <= hi && lo <= lane.hi) reach = Math.max(reach, lane.reach);
+      e.lane = side * (reach + 15 + pad);
+      lanes.push({ lo, hi, side, reach: reach + 15 + pad * 2 });
+    }
+    for (const n of nodes) {
+      n.outgoing.sort((a, b) => (a.lane ?? a.b.x) - (b.lane ?? b.b.x));
+      n.incoming.sort((a, b) => (a.lane ?? a.a.x) - (b.lane ?? b.a.x));
+    }
+  }
+
+  function svg(tag, attributes) {
+    const el = document.createElementNS(namespace, tag);
+    for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value);
+    return el;
+  }
+
+  function draw({ nodes, edges, horizontal, reverse }) {
+    const layer = svg('g', { 'font-family': font, 'text-anchor': 'middle', stroke: 'none', fill: 'none' });
+    const labels = [];
+    const ink = '#64857b';
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    function include(x, y, w = 0, h = 0) {
+      left = Math.min(left, x - w / 2);
+      right = Math.max(right, x + w / 2);
+      top = Math.min(top, y - h / 2);
+      bottom = Math.max(bottom, y + h / 2);
+    }
+    function xy(x, y) {
+      if (reverse) y = -y;
+      return horizontal ? [y, x] : [x, y];
+    }
+    function point(x, y) {
+      const pair = xy(x, y);
+      include(...pair);
+      return pair.map((v) => +v.toFixed(2)).join(',');
+    }
+    function textAt(text, x, y, fill) {
+      const item = svg('text', { 'font-size': text.size, fill });
+      text.lines.forEach((line, i) => {
+        const dy = (i - (text.lines.length - 1) / 2) * (text.size + 2);
+        const part = svg('tspan', { x, y: y + dy + text.size * 0.35 });
+        part.textContent = line;
+        item.append(part);
+      });
+      layer.append(item);
+    }
+    function port(e, start) {
+      const n = start ? e.a : e.b;
+      const list = start ? n.outgoing : n.incoming;
+      const delta = (list.indexOf(e) + 0.5) / list.length - 0.5;
+      const across = n.across * 0.78 * delta;
+      let depth = n.depth / 2;
+      if (n.shape === 'diamond') depth *= 1 - Math.abs(across) * 2 / n.across;
+      if (n.shape === 'circle') depth = Math.sqrt(depth * depth - across * across);
+      return [n.x + across, n.y + (start ? depth : -depth)];
+    }
+    function arrow(x, y, sign) {
+      const tail = y - sign * 7.5;
+      const points = [point(x, y), point(x - 3.6, tail), point(x + 3.6, tail)].join(' ');
+      layer.append(svg('polygon', { points, fill: ink }));
+    }
+    for (const e of edges) {
+      const [x, y] = port(e, true), [u, v] = port(e, false);
+      let d = 'M' + point(x, y);
+      let labelX = (x + u) / 2, labelY = (y + v) / 2;
+      if (e.lane != null) {
+        labelX = e.lane;
+        const a = y + 16, b = v - 16;
+        const inset = e.back ? 16 : 4;
+        d += ' C' + point(x, a) + ' ' + point(labelX, y + inset) + ' ' + point(labelX, e.back ? y : a);
+        d += ' L' + point(labelX, e.back ? v : b);
+        d += ' C' + point(labelX, v - inset) + ' ' + point(u, b) + ' ' + point(u, v);
+      } else if (e.x != null) {
+        labelX = e.x;
+        labelY = e.y;
+        const a = (y + labelY) / 2, b = (v + labelY) / 2;
+        d += ' C' + point(x, a) + ' ' + point(labelX, a) + ' ' + point(labelX, labelY);
+        d += ' C' + point(labelX, b) + ' ' + point(u, b) + ' ' + point(u, v);
+      } else {
+        d += ' C' + point(x, labelY) + ' ' + point(u, labelY) + ' ' + point(u, v);
+      }
+      const attrs = { d, stroke: ink, 'stroke-width': e.symbol.includes('=') ? 2.2 : 1.05 };
+      if (e.symbol.includes('.')) attrs['stroke-dasharray'] = '2 2.5';
+      layer.append(svg('path', attrs));
+      if (e.symbol.startsWith('<')) arrow(x, y, -1);
+      if (e.symbol.endsWith('>')) arrow(u, v, 1);
+      if (e.text) labels.push({ text: e.text, pos: xy(labelX, labelY) });
+    }
+    for (const { text, pos: [x, y] } of labels) {
+      const width = text.width + 8, height = text.height + 4;
+      include(x, y, width, height);
+      layer.append(svg('rect', { x: x - width / 2, y: y - height / 2, width, height, rx: 4, fill: '#fff' }));
+      textAt(text, x, y, '#345449');
+    }
+    for (const n of nodes) {
+      const [x, y] = xy(n.x, n.y), w = n.width, h = n.height;
+      include(x, y, w, h);
+      const [fill, stroke, color] =
+        n.incoming.length === 0 ? ['#f4f7fb', '#aabed9', '#345472'] :
+        n.outgoing.length === 0 ? ['#106659', '#106659', '#fff'] :
+        n.shape === 'diamond' ? ['#fff6e5', '#d1a05d', '#764411'] :
+        n.text.lines.length > 1 || n.incoming.length > 1 || n.outgoing.length > 1
+          ? ['#e7f5ee', '#499c83', '#0c594d'] : ['#f9fbfa', '#b2c8c0', '#19302c'];
+      const paint = { fill, stroke, 'stroke-width': 1.1 };
+      const a = x - w / 2, b = y - h / 2, c = x + w / 2, d = y + h / 2;
+      if (n.shape === 'diamond' || n.shape === 'hexagon' || n.shape === 'slanted') {
+        const points = n.shape === 'diamond' ? [[a, y], [x, b], [c, y], [x, d]] :
+          n.shape === 'hexagon' ? [[a, y], [a + 9, b], [c - 9, b], [c, y], [c - 9, d], [a + 9, d]] :
+            [[a + 9, b], [c, b], [c - 9, d], [a, d]];
+        layer.append(svg('polygon', { ...paint, points: points.map((p) => p.join(',')).join(' ') }));
+      } else if (n.shape === 'circle') {
+        layer.append(svg('circle', { ...paint, cx: x, cy: y, r: w / 2 }));
+      } else if (n.shape === 'cylinder') {
+        const path = 'M' + a + ',' + (b + 5) + ' a' + w / 2 + ',5 0 0 1 ' + w + ',0 v' + (h - 10) +
+          ' a' + w / 2 + ',5 0 0 1 -' + w + ',0Z M' + a + ',' + (b + 5) + ' a' + w / 2 + ',5 0 0 0 ' + w + ',0';
+        layer.append(svg('path', { ...paint, d: path }));
+      } else {
+        const rx = n.shape === 'stadium' ? h / 2 : n.shape === 'rounded' ? 10 : 6;
+        layer.append(svg('rect', { ...paint, x: a, y: b, width: w, height: h, rx }));
+        if (n.shape === 'subroutine') {
+          layer.append(svg('path', { d: 'M' + (a + 6) + ',' + b + 'v' + h + ' M' + (c - 6) + ',' + b + 'v' + h, stroke, 'stroke-width': 1 }));
+        }
+      }
+      textAt(n.text, x, y, color);
+    }
+    const width = Math.ceil(right - left) + 10, height = Math.ceil(bottom - top) + 10;
+    check(width <= 4096 && height <= 4096 && width * height <= 3500000);
+    const out = svg('svg', {
+      class: 'agent-diagram', width, height, viewBox: '0 0 ' + width + ' ' + height,
+      role: 'img', 'aria-label': 'Mermaid 流程图',
+    });
+    layer.setAttribute('transform', 'translate(' + (5 - left) + ' ' + (5 - top) + ')');
+    out.append(layer);
+    return out;
+  }
+  return (source) => {
+    try {
+      const graph = parse(source);
+      layout(graph);
+      return draw(graph);
+    } catch {
+      return null;
+    }
+  };
+})();
+
+// Attachment bytes never go to local storage, the service worker or a third party.
+// Keep at most one open inline document to bound decoded image and PDF memory.
+let reading = null, fullscreen = null;
+function mediaButton(symbol, label, run) {
+  const control = button(label, 'plain media-action', run);
+  control.prepend(icon(symbol));
+  return control;
+}
+function mediaLabel(symbol, label) {
+  const name = element('span', 'media-name', '');
+  name.append(icon(symbol), element('span', '', label));
+  return name;
+}
+function releaseMedia() {
+  fullscreen?.close();
+  reading?.close();
+}
+function discardStaleMedia() {
+  if (fullscreen && !fullscreen.owner.isConnected) fullscreen.close();
+  if (reading && !reading.owner.isConnected) reading.close();
+}
+function loadImage(src) {
+  const img = new Image();
+  img.src = src;
+  return img.decode().then(() => img);
+}
+function readPicture(file) {
+  // The original gateway allows data: for images only. No blob: CSP exception.
+  const reader = new FileReader();
+  return new Promise((resolve, reject) => {
+    reader.onerror = reject;
+    reader.onload = () => resolve(loadImage(reader.result));
+    reader.readAsDataURL(file);
+  });
+}
+async function diagramFile(svg) {
+  const source = new XMLSerializer().serializeToString(svg);
+  const img = await loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(source));
+  const canvas = document.createElement('canvas');
+  const scale = Math.min(3, 3600 / Math.max(img.width, img.height));
+  canvas.width = Math.ceil(img.width * scale);
+  canvas.height = Math.ceil(img.height * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise((done) => canvas.toBlob(done, 'image/png'));
+  if (!blob) throw new Error('PNG');
+  return new File([blob], 'Mermaid.png', { type: 'image/png' });
+}
+function canShare(file) {
+  return navigator.share && navigator.canShare?.({ files: [file] });
+}
+async function saveFile(file, share, status) {
+  // iOS standalone PWAs can save to Photos or Files via the native share sheet.
+  if (canShare(file) && (share || /iP(ad|hone|od)/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))) {
+    try {
+      await navigator.share({ files: [file] });
+      return;
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      status.textContent = '无法打开分享菜单，尝试下载文件。';
+    }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = file.name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+
+function diagramBlock(source, codeBlock) {
+  let svg;
+  try {
+    svg = window.agentDiagram(source);
+  } catch {
+    // Unsupported constructs or a failed layout must preserve the original source.
+  }
+  if (!svg) {
+    codeBlock.append(element('div', 'media-note', '未能绘制此图，已保留 Mermaid 源码。'));
+    return codeBlock;
+  }
+  const panel = element('div', 'media-panel mermaid', '');
+  const bar = element('div', 'media-bar', '');
+  const toggle = mediaButton('code', '源码', () => {
+    preview.hidden = !preview.hidden;
+    codeBlock.hidden = !preview.hidden;
+    toggle.replaceChildren(icon(preview.hidden ? 'flow' : 'code'), preview.hidden ? '图表' : '源码');
+    toggle.setAttribute('aria-pressed', String(preview.hidden));
+  });
+  toggle.setAttribute('aria-pressed', 'false');
+  const copy = copyControl(source);
+  copy.prepend(icon('copy'));
+  copy.classList.add('media-action');
+  const open = () => {
+    const before = panel.previousElementSibling;
+    const title = before?.matches('h3,h4,h5,h6') ? before.textContent : 'Mermaid 流程图';
+    openViewer({ title, owner: panel, graphic: svg });
+  };
+  bar.append(mediaLabel('flow', 'Mermaid'), toggle, copy, mediaButton('expand', '全屏', open));
+  const preview = button('', 'media-preview diagram-preview', open);
+  preview.setAttribute('aria-label', '全屏查看 Mermaid 流程图');
+  preview.append(svg);
+  codeBlock.hidden = true;
+  panel.append(bar, preview, codeBlock);
+  return panel;
+}
+
+const mediaTypes = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', pdf: 'application/pdf',
+};
+function localReference(ref) {
+  if (!ref || ref.startsWith('//') || /[:?#\\\x00-\x1f]/.test(ref)) return null;
+  let name;
+  try {
+    name = decodeURIComponent(ref).split('/').pop();
+  } catch {
+    return null;
+  }
+  const ext = name.match(/\.(png|jpe?g|webp|pdf)$/i)?.[1].toLowerCase();
+  if (!ext || /[\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name)) return null;
+  return { name, type: mediaTypes[ext] };
+}
+async function fetchAttachment(mid, ref, file, state, status) {
+  const start = performance.now();
+  const result = await api('media', { mid, ref });
+  if (!/^[a-f0-9-]{36}$/.test(result.id)) throw new Error('id');
+  const path = 'media/' + result.id;
+  const auth = state.auth;
+  let finished = false;
+  state.cancel = () => {
+    if (!finished && auth === token) api(path, {}).catch(() => {});
+    finished = true;
+  };
+  if (reading !== state) {
+    state.cancel();
+    return;
+  }
+  while (performance.now() - start < 110000) {
+    await new Promise((done) => setTimeout(done, 2000));
+    if (reading !== state || auth !== token) return;
+    const response = await fetch('/api/' + path, {
+      headers: { Authorization: 'Bearer ' + auth },
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
+    });
+    if (reading !== state) return;
+    if (response.status === 200) {
+      finished = true;
+      const size = Number(response.headers.get('content-length'));
+      if (response.headers.get('content-type') !== file.type || !(size > 0 && size <= 8388608))
+        throw new Error('type');
+      const body = await response.blob();
+      if (body.size !== size) throw new Error('length');
+      return new File([body], file.name, { type: file.type });
+    }
+    const data = await response.json().catch(() => null);
+    if (response.status !== 202) {
+      finished = [404, 409, 410].includes(response.status);
+      const hint = typeof data?.detail === 'string' ? data.detail : '读取失败，请检查项目文件授权。';
+      throw Object.assign(new Error(hint), { status: response.status });
+    }
+    if (data?.size) status.textContent = '正在接收 ' + byteSize(data.received) + ' / ' + byteSize(data.size);
+  }
+  throw new Error('timeout');
+}
+
+async function loadPDF(file, state) {
+  const pdfjs = await import('/api/pdfjs/5.6.205/pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = '/api/pdfjs/5.6.205/pdf.worker.min.mjs';
+  const data = new Uint8Array(await file.arrayBuffer());
+  if (reading !== state) return;
+  const task = pdfjs.getDocument({
+    data, isEvalSupported: false, useWasm: false, useWorkerFetch: false,
+    disableFontFace: true, maxImageSize: 16000000, canvasMaxAreaInBytes: 24000000,
+    enableXfa: false,
+  });
+  state.dispose = () => task.destroy().catch(() => {});
+  task.onPassword = () => {
+    state.locked = true;
+    state.dispose();
+  };
+  state.pdf = await task.promise;
+  if (reading !== state) return;
+  const page = await state.pdf.getPage(1);
+  if (reading !== state) return;
+  return pdfCanvas(page, 1100, 1500000);
+}
+async function pdfCanvas(page, width, maxPixels) {
+  const box = page.getViewport({ scale: 1 });
+  const scale = Math.min(width / box.width, 4096 / Math.max(box.width, box.height),
+    Math.sqrt(maxPixels / (box.width * box.height)));
+  if (!Number.isFinite(scale) || scale <= 0) throw new Error('size');
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(viewport.width);
+  canvas.height = Math.ceil(viewport.height);
+  await page.render({ canvas, viewport, annotationMode: 0 }).promise;
+  return canvas;
+}
+
+function attachmentCard(mid, ref, label, file) {
+  const panel = element('span', 'media-panel attachment', '');
+  const bar = element('span', 'media-bar', '');
+  const pdf = file.type === 'application/pdf';
+  const name = mediaLabel(pdf ? 'file' : 'image', file.name);
+  const status = element('span', 'media-note', '');
+  status.setAttribute('role', 'status');
+  function reset() {
+    bar.replaceChildren(name, mediaButton('cloud', pdf ? '查看 PDF' : '查看图片', request));
+    panel.replaceChildren(bar);
+  }
+  async function request() {
+    releaseMedia();
+    const state = {
+      auth: token, owner: panel, title: file.name,
+      close() {
+        if (reading !== state) return;
+        reading = null;
+        state.cancel?.();
+        state.dispose?.();
+        reset();
+      },
+    };
+    reading = state;
+    bar.replaceChildren(name, button('取消', 'plain', state.close));
+    status.textContent = '等待电脑读取项目文件…';
+    panel.replaceChildren(bar, status);
+    let received = false;
+    try {
+      const original = await fetchAttachment(mid, ref, file, state, status);
+      if (reading !== state) return;
+      received = true;
+      state.file = original;
+      status.textContent = pdf ? '正在排版 PDF…' : '正在打开图片…';
+      const visual = pdf ? await loadPDF(original, state) : await readPicture(original);
+      if (reading !== state) return;
+      state.graphic = visual;
+      const info = pdf ? 'PDF · ' + state.pdf.numPages + ' 页' :
+        file.type.split('/')[1].toUpperCase() + ' · ' + visual.naturalWidth + ' × ' + visual.naturalHeight;
+      state.info = info + ' · ' + byteSize(original.size);
+      const open = () => openViewer(state);
+      bar.replaceChildren(name, button('收起', 'plain', state.close), mediaButton('expand', '全屏', open));
+      const preview = button('', 'media-preview', open);
+      preview.setAttribute('aria-label', '全屏查看' + (label || file.name));
+      preview.append(visual);
+      const footer = element('span', 'media-bottom', '');
+      footer.append(element('span', '', state.info), mediaButton('expand', pdf ? '阅读全文' : '查看原图', open));
+      panel.replaceChildren(bar, preview, footer);
+    } catch (err) {
+      if (reading !== state) return;
+      state.close();
+      if (err.status === 401) {
+        clearLogin();
+        return show('请重新登录。');
+      }
+      status.textContent = state.locked ? '暂不支持加密 PDF，请在电脑查看。' :
+        received ? '预览失败，请检查文件是否完整或更换浏览器。' :
+        err.status === 404 ? '未找到附件，请核对授权并确认两端已升级到 v0.8。' :
+        err.status ? err.message : '读取失败，请确认电脑在线并已开启项目文件授权。';
+      panel.append(status);
+      if (received && pdf)
+        bar.replaceChildren(name, mediaButton('save', '保存 PDF', () => saveFile(state.file, false, status)),
+          button('收起', 'plain', reset));
+    }
+  }
+  reset();
+  return panel;
+}
+
+// One modal surface for vector diagrams, saved plots and the current PDF page.
+// Pan in screen coordinates. Scaling about the gesture midpoint keeps the same
+// data point underneath the user's fingertips, even after a previous pan.
+function openViewer(state) {
+  fullscreen?.close();
+  const dialog = element('dialog', 'media-viewer', '');
+  dialog.setAttribute('aria-label', state.title);
+  const header = element('div', 'viewer-head', '');
+  const title = element('div', '', '');
+  const subtitle = element('small', '', state.info || 'Mermaid');
+  title.append(element('strong', '', state.title), subtitle);
+  const status = element('div', 'viewer-status', '');
+  status.setAttribute('role', 'status');
+  const space = element('div', 'viewer-space', '');
+  const surface = element('div', 'viewer-surface', '');
+  const overview = element('div', 'viewer-map', '');
+  const marker = element('div', '', '');
+  overview.setAttribute('aria-hidden', 'true');
+  overview.hidden = true;
+  space.append(surface, overview, status);
+  const controls = element('div', 'viewer-controls', '');
+  const zoom = element('div', 'viewer-zoom', '');
+  const level = element('b', '', '100%');
+  const points = new Map();
+  let ratio = 1, width = 0, height = 0, x = 0, y = 0, scale = 1;
+  let page = 1, rendering = false, file = state.file;
+  const clamp = (n, max) => Math.min(max, Math.max(-max, n));
+  const active = { owner: state.owner, close: () => dialog.close() };
+  fullscreen = active;
+  function draw() {
+    x = clamp(x, Math.max(0, (width * scale - space.clientWidth) / 2));
+    y = clamp(y, Math.max(0, (height * scale - space.clientHeight) / 2));
+    surface.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + scale + ')';
+    level.textContent = Math.round(100 * scale) + '%';
+    minus.disabled = scale <= 1;
+    plus.disabled = scale >= 6;
+    space.classList.toggle('magnified', scale > 1);
+    overview.hidden = scale <= 1 || !width || !height;
+    if (!overview.hidden) {
+      const w = Math.min(1, space.clientWidth / (width * scale));
+      const h = Math.min(1, space.clientHeight / (height * scale));
+      marker.style.width = (100 * w) + '%';
+      marker.style.height = (100 * h) + '%';
+      marker.style.left = (100 * ((1 - w) / 2 - x / (width * scale))) + '%';
+      marker.style.top = (100 * ((1 - h) / 2 - y / (height * scale))) + '%';
+    }
+  }
+  function fit() {
+    width = Math.min(space.clientWidth, space.clientHeight * ratio);
+    height = width / ratio;
+    surface.style.width = width + 'px';
+    surface.style.height = height + 'px';
+    points.clear();
+    x = y = 0;
+    scale = 1;
+    draw();
+  }
+  function magnify(value, px = 0, py = 0, dx = 0, dy = 0) {
+    const next = Math.max(1, Math.min(6, value));
+    x = px + dx + (x - px) * next / scale;
+    y = py + dy + (y - py) * next / scale;
+    scale = next;
+    draw();
+  }
+  function cursor() {
+    const [a, b = a] = points.values();
+    const rect = space.getBoundingClientRect();
+    return {
+      x: (a.clientX + b.clientX - rect.left - rect.right) / 2,
+      y: (a.clientY + b.clientY - rect.top - rect.bottom) / 2,
+      distance: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)),
+    };
+  }
+  space.onpointerdown = (e) => {
+    if (points.size >= 2 || e.button !== 0) return;
+    points.set(e.pointerId, e);
+    space.setPointerCapture(e.pointerId);
+  };
+  space.onpointermove = (e) => {
+    if (!points.has(e.pointerId)) return;
+    const start = cursor();
+    points.set(e.pointerId, e);
+    const end = cursor();
+    magnify(scale * end.distance / start.distance, start.x, start.y, end.x - start.x, end.y - start.y);
+  };
+  space.onpointerup = space.onpointercancel = space.onlostpointercapture =
+    (e) => points.delete(e.pointerId);
+  space.ondblclick = () => scale > 1 ? fit() : magnify(2);
+  const dismiss = mediaButton('close', '', () => active.close());
+  dismiss.setAttribute('aria-label', '关闭全屏');
+  const share = mediaButton('share', '', () => saveFile(file, true, status));
+  share.setAttribute('aria-label', '分享文件');
+  const save = mediaButton('save', '保存', () => saveFile(file, false, status));
+  save.disabled = !file;
+  share.hidden = !file || !canShare(file);
+  header.append(dismiss, title, share);
+  const minus = mediaButton('minus', '', () => magnify(scale / 1.5));
+  const plus = mediaButton('plus', '', () => magnify(scale * 1.5));
+  minus.setAttribute('aria-label', '缩小');
+  plus.setAttribute('aria-label', '放大');
+  zoom.append(minus, level, plus);
+  controls.append(mediaButton('fit', '适应屏幕', fit), zoom, save);
+  dialog.append(header, space);
+  function showGraphic(graphic, aspect) {
+    ratio = aspect;
+    surface.replaceChildren(graphic);
+    const small = document.createElement('canvas');
+    small.width = Math.max(1, Math.round(Math.min(180, 180 * aspect)));
+    small.height = Math.max(1, Math.round(Math.min(180, 180 / aspect)));
+    // The on-screen overview is intentionally tiny, even for very large originals.
+    if (graphic instanceof SVGElement) {
+      overview.replaceChildren(graphic.cloneNode(true), marker);
+    } else {
+      small.getContext('2d').drawImage(state.pdf ? graphic : state.graphic, 0, 0, small.width, small.height);
+      overview.replaceChildren(small, marker);
+    }
+    overview.style.width = (small.width / 2) + 'px';
+    overview.style.height = (small.height / 2) + 'px';
+    fit();
+  }
+  async function turnPage(number) {
+    if (rendering || number < 1 || number > state.pdf.numPages) return;
+    rendering = true;
+    prev.disabled = next.disabled = true;
+    status.textContent = '正在绘制第 ' + number + ' 页…';
+    try {
+      const pdfPage = await state.pdf.getPage(number);
+      if (fullscreen !== active) return;
+      const canvas = await pdfCanvas(pdfPage, Math.max(1800, space.clientWidth * 4), 6000000);
+      if (fullscreen !== active) return;
+      showGraphic(canvas, canvas.width / canvas.height);
+      page = number;
+      current.textContent = page + ' / ' + state.pdf.numPages;
+      status.textContent = '';
+    } catch {
+      status.textContent = '此页无法显示，可翻页或保存 PDF。';
+    } finally {
+      rendering = false;
+      prev.disabled = page <= 1;
+      next.disabled = page >= state.pdf.numPages;
+    }
+  }
+  const prev = mediaButton('prev', '上一页', () => turnPage(page - 1));
+  const next = mediaButton('next', '下一页', () => turnPage(page + 1));
+  const current = element('span', '', '');
+  if (state.pdf) {
+    const pager = element('div', 'viewer-pages', '');
+    pager.append(prev, current, next);
+    dialog.append(pager);
+  }
+  dialog.append(controls);
+  const resize = new ResizeObserver(fit);
+  function dispose() {
+    if (fullscreen === active) fullscreen = null;
+    resize.disconnect();
+    dialog.remove();
+    if (!fullscreen) document.documentElement.classList.remove('reading-media');
+  }
+  dialog.onclose = dispose;
+  active.close = () => {
+    dialog.close();
+    dispose();
+  };
+  document.body.append(dialog);
+  document.documentElement.classList.add('reading-media');
+  dialog.showModal();
+  resize.observe(space);
+  const graphic = state.graphic;
+  if (state.pdf) {
+    const clone = document.createElement('canvas');
+    clone.width = graphic.width;
+    clone.height = graphic.height;
+    clone.getContext('2d').drawImage(graphic, 0, 0);
+    showGraphic(clone, clone.width / clone.height);
+    turnPage(1);
+  } else if (file) {
+    showGraphic(graphic.cloneNode(), graphic.naturalWidth / graphic.naturalHeight);
+  } else {
+    const box = graphic.viewBox.baseVal;
+    showGraphic(graphic.cloneNode(true), box.width / box.height);
+    diagramFile(graphic).then((png) => {
+      file = png;
+      save.disabled = false;
+      share.hidden = !canShare(file);
+    }).catch(() => {
+      status.textContent = '当前浏览器无法导出流程图，可复制源码。';
+    });
+  }
+}
+
+// Events are plain user-facing summaries. Do not pass them to Markdown or
+// create file requests from progress text. Preserve disclosure state on refresh.
+function progressPanel(events, live, open = live) {
+  const details = element('details', 'run-progress', '');
+  details.open = open;
+  const head = element('summary', '', '');
+  head.append(icon('list'), element('strong', '', '运行过程'), element('span', '', ''), icon('down'));
+  details.append(head);
+  const list = element('ol', '', '');
+  for (const event of events) {
+    const tool = event.kind === 'tool';
+    const step = element('li', tool ? 'tool-step' : '', '');
+    const time = new Date(event.created_at * 1000).toLocaleTimeString('zh-CN', {
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+    });
+    const mark = element('span', 'step-icon', '');
+    mark.append(icon(tool ? 'shell' : 'chat'));
+    step.append(mark, element('time', '', time), element('div', '', event.text));
+    list.append(step);
+  }
+  details.append(list);
+  if (live) details.classList.add('active');
+  return details;
+}
+function currentProgress(container, active) {
+  const previous = container.querySelector('.live-progress');
+  const entries = active.progress;
+  if (!entries?.length) {
+    previous?.remove();
+    return false;
+  }
+  const key = JSON.stringify(entries);
+  const identity = [active.info?.started_at, active.pending?.id, items[0]?.followup?.id].join('.');
+  if (previous && previous.identity === identity && previous.events === key) return false;
+  const block = element('section', 'turn live-progress', '');
+  const label = element('div', 'author', '');
+  const mark = new Image();
+  mark.src = '/icon.svg';
+  mark.alt = '';
+  label.append(mark, element('b', '', 'Codex'));
+  const expanded = previous?.identity === identity ? previous.querySelector('details').open : true;
+  block.append(label, progressPanel(entries, true, expanded));
+  block.events = key;
+  block.identity = identity;
+  if (previous) previous.remove();
+  container.append(block);
+  return expanded;
+}
+
+function markdown(raw, message) {
   const out = element('div', 'markdown', '');
   const lines = raw.replace(/\r\n?/g, '\n').split('\n');
   const lists = [];
   let budget = 2500;
   let formulas = 100;
+  let diagrams = 8;
+  let references = 64;
+  const files = message?.category === 'stop' && !message.history && message.project && message.session;
+  function plain(node, text) {
+    if (!files || references <= 0 || !text.includes('](')) return node.append(text);
+    const local = /(?<![\\\x60])!?\[([^\[\]\x60]{0,256})\]\( *(?:<([^<>\x60]{1,1024})>|([^()<>\s\x60]{1,1024}))(?: +"[^"\x60]{0,256}")? *\)/g;
+    let start = 0;
+    for (const match of text.matchAll(local)) {
+      const ref = match[2] || match[3];
+      const file = localReference(ref);
+      if (!file) continue;
+      node.append(text.slice(start, match.index), attachmentCard(message.id, ref, match[1], file));
+      start = match.index + match[0].length;
+      if (--references <= 0) break;
+    }
+    node.append(text.slice(start));
+  }
   function equation(raw, standalone = false) {
     const open = raw.startsWith('$') && !raw.startsWith('$$') ? '$' : raw.slice(0, 2);
     const display = open === '$$' || open === '\\[';
@@ -212,14 +1134,14 @@ function markdown(raw) {
     let pos = 0;
     for (const { start, end, kind, value } of markdownSpans(text)) {
       if (--budget < 0) break;
-      node.append(text.slice(pos, start));
+      plain(node, text.slice(pos, start));
       if (kind === 'code') node.append(element('code', '', value));
       else if (kind === 'bold') node.append(inline(element('strong', '', ''), value));
       else if (kind === 'math') node.append(equation(value));
       else node.append(value);
       pos = end;
     }
-    node.append(text.slice(pos));
+    plain(node, text.slice(pos));
     return node;
   }
   function cells(line) {
@@ -295,7 +1217,8 @@ function markdown(raw) {
       const pre = element('pre', '', '');
       pre.append(element('code', '', text));
       container.append(bar, pre);
-      out.append(container);
+      const flow = /^mermaid$/i.test(block[2].trim()) && i < lines.length && diagrams-- > 0;
+      out.append(flow ? diagramBlock(text, container) : container);
       budget -= 6;
       continue;
     }
@@ -683,7 +1606,7 @@ function fullControl(root, item, summary, tools) {
       const data = await api('inbox?id=' + encodeURIComponent(item.id));
       if (token !== auth || !root.isConnected) return;
       if (conversationKey(data) !== key || !data.full_text) throw new Error('无法读取');
-      full.replaceChildren(markdown(data.full_text));
+      full.replaceChildren(markdown(data.full_text, data));
       if (data.full_text.length > 1600) {
         const collapse = button('收起全文', 'plain', () => setExpanded(false, true));
         const top = element('div', 'row', '');
@@ -2299,9 +3222,11 @@ function chatTurn(item) {
     if (item.archived) header.append(element('span', '', '已归档'));
     const content = item.full_text || item.body;
     const text = element('div', 'agent-text', '');
-    text.append(markdown(content));
+    text.append(markdown(content, item));
     if (item.truncated) text.append(element('p', 'warn', '内容已截断，完整回答请在原会话中查看。'));
-    block.append(header, text);
+    block.append(header);
+    if (item.progress?.length) block.append(progressPanel(item.progress, false));
+    block.append(text);
     const copy = copyControl(content, '复制回答');
     copy.prepend(icon('copy'));
     block.append(copy);
@@ -2462,6 +3387,7 @@ function drawChat(prepend = false) {
     const signature = JSON.stringify([
       item.category,
       item.duration_seconds,
+      item.progress,
       item.history,
       item.history && item.full_text,
       visibleFollowup(item.followup),
@@ -2488,7 +3414,15 @@ function drawChat(prepend = false) {
     }
     if (container.children[i] !== n.el) container.insertBefore(n.el, container.children[i] || null);
   });
-  $('empty').hidden = !!ordered.length;
+  // In a figure-heavy answer the floating shortcut would obscure labels and
+  // the attachment footer. Give it a fixed slot in the conversation toolbar.
+  const jump = $('jumpLatest');
+  if (container.querySelector('.media-panel')) {
+    if (jump.parentNode !== $('threadBar')) $('chatRefresh').before(jump);
+  } else if (jump.parentNode === $('threadBar')) $('composer').before(jump);
+  const advanced = currentProgress(container, current);
+  discardStaleMedia();
+  $('empty').hidden = !!ordered.length || !!current.progress?.length;
   $('empty').querySelector('p').textContent = current.info?.temporary
     ? task === 'failed'
       ? '本轮已中断，没有生成回答。'
@@ -2509,7 +3443,7 @@ function drawChat(prepend = false) {
   current.opened = true;
   requestAnimationFrame(() => {
     if (thread !== current || !$('panel').hidden) return;
-    if (first || (nearEnd && moved)) {
+    if (first || (nearEnd && (moved || advanced))) {
       const last = container.lastElementChild;
       const height = window.innerHeight - $('threadBar').offsetHeight - $('composer').offsetHeight;
       if (last && last.offsetHeight > height && !items[0]?.followup)
@@ -2559,6 +3493,8 @@ $('older').onclick = async () => {
 };
 
 function unmount(n) {
+  if (reading && n.el.contains(reading.owner)) releaseMedia();
+  if (fullscreen && n.el.contains(fullscreen.owner)) fullscreen.close();
   seenInChat.unobserve(n.el);
   inView.unobserve(n.el);
   n.el.remove();
@@ -2655,6 +3591,7 @@ function render() {
   }
 }
 function clearLogin() {
+  releaseMedia();
   dismissManager();
   closeHistory();
   pendingHistory.clear();
@@ -2738,6 +3675,7 @@ async function sync() {
       thread.historyRevision = result.history_revision;
       if (Object.hasOwn(result, 'conversation')) thread.info = result.conversation;
       thread.pending = result.pending_input || null;
+      thread.progress = result.pending_progress || null;
       const previous = items.findIndex((i) => i.id === result.items.at(-1)?.id);
       // Keep older pages only if the freshly fetched page overlaps our cache.
       if (!resetHistory && result.has_more && previous >= 0 && previous < items.length - 1) {
@@ -2863,6 +3801,7 @@ $('continueLogin').onclick = () => {
   login();
 };
 function changeScope() {
+  releaseMedia();
   composerSignature = '';
   $('composer').replaceChildren();
   $('threadPermission').replaceChildren();
@@ -3111,6 +4050,19 @@ action('testPush', async () => {
 
 // Phone-only preferences. Server time anchors pauses even if this phone travels.
 const icons = {
+  expand: 'M8 4H4v4M16 4h4v4M20 16v4h-4M8 20H4v-4',
+  code: 'M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16',
+  flow: 'M8 3h8v5H8zM3 16h7v5H3zM14 16h7v5h-7zM12 8v4M6.5 16v-4h11v4',
+  image: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M3 17l5-5 4 4 5-6 4 5M10 9a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0',
+  share: 'M12 15V2m-4 4 4-4 4 4M8 10H5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-9a1 1 0 0 0-1-1h-3',
+  save: 'M12 3v12m-4-4 4 4 4-4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4',
+  minus: 'M4 12h16',
+  plus: 'M4 12h16M12 4v16',
+  fit: 'M9 3v6H3m12-6v6h6m0 6h-6v6M3 15h6v6',
+  shell: 'm4 6 6 6-6 6m9 0h7',
+  list: 'M8 5h12M8 12h12M8 19h12M3 5h1M3 12h1M3 19h1',
+  file: 'M5 3h10l4 4v14H5zM14 3v5h5M8 12h8M8 16h8',
+
   cloud: 'M7 18H6a5 5 0 0 1-.2-10 7 7 0 0 1 13 1A4.5 4.5 0 0 1 18 18h-1M12 12v10m-3-3 3 3 3-3',
   storage: 'M4 7a8 3 0 1 1 16 0 8 3 0 1 1-16 0M4 7v10a8 3 0 1 0 16 0V7M4 12a8 3 0 1 0 16 0',
   trash: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',

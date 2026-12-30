@@ -118,6 +118,9 @@ class ClientUpdateTests(unittest.TestCase):
             self.assertIn(b" start ", result.stdout)
             mgr.client_entry("bridge", stop=True)
             launch.assert_called_with(self.python, [*prefix, "bridge", "--stop"])
+            for feature in ("progress", "media"):
+                mgr.client_entry("mobile", mobile=(feature, "on"))
+                launch.assert_called_with(self.python, [*prefix, "mobile", feature, "on"])
             mgr.pending.touch()
             with self.assertRaisesRegex(RuntimeError, "中断"):
                 mgr.client_entry("start")
@@ -128,7 +131,7 @@ class ClientUpdateTests(unittest.TestCase):
             manager.store(mgr.state, {**meta, "role": "client", "version": "0.7.1"})
             with self.assertRaisesRegex(RuntimeError, "升级"):
                 mgr.client_entry("start")
-            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(launch.call_count, 4)
         self.unchanged()
 
     def test_shortcut_never_replaces_or_shadows_an_existing_command(self):
@@ -160,7 +163,7 @@ import secrets, sys
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 import manage, agentnote_hook
-for version in ("0.3", "0.3.01", "0.3.1a", "0.3.2-dev", "0.8.0", "0.7.01", "0.6.01", "0.5.01", "0.4.01", 3, None, "0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1", "0.7.2", "0.7.3"):
+for version in ("0.3", "0.3.01", "0.3.1a", "0.3.2-dev", "0.9.0", "0.8.01", "0.8.0-rc", "0.8.", "0.7.01", "0.6.01", "0.5.01", "0.4.01", 3, None, "0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.8.0", "0.8.42"):
     previous = manage.configuration()
     token = "an_agent_" + secrets.token_urlsafe(32)
     responses = [(200, {"version": version}), (404, {})]
@@ -170,10 +173,10 @@ for version in ("0.3", "0.3.01", "0.3.1a", "0.3.2-dev", "0.8.0", "0.7.01", "0.6.
         try:
             manage.configure()
         except manage.AgentNoteError:
-            assert version not in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1", "0.7.2", "0.7.3")
+            assert version not in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.8.0", "0.8.42")
             assert manage.configuration() == previous
         else:
-            assert version in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1", "0.7.2", "0.7.3")
+            assert version in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.8.0", "0.8.42")
             assert agentnote_hook.configuration()[1] == token
 """
         subprocess.run(

@@ -5,6 +5,7 @@ import hmac
 import json
 import re
 import signal
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -22,6 +23,7 @@ from agentnote_common import (
     permission_mode,
     profile_id,
     project_row,
+    register_progress,
     remember_turn,
     session_key,
 )
@@ -120,6 +122,11 @@ def finish_prompt(project, session, turn):
 
 def clear_observation(session, turn):
     with mobile_db() as db:
+        db.execute(
+            """DELETE FROM progress_runs WHERE session=? AND kind='desktop'
+               AND id IN (SELECT mid FROM desktop_runs WHERE session=? AND turn=?)""",
+            (session, session, turn),
+        )
         db.execute("DELETE FROM desktop_runs WHERE session=? AND turn=?", (session, turn))
 
 
@@ -164,13 +171,15 @@ def activity(cfg, project, event):
                 return
             if not cancelled and policy.get("supports_heartbeat") is True:
                 db.execute("DELETE FROM desktop_runs WHERE started<=?", (started - 30 * 86400,))
-                db.execute(
+                observed = db.execute(
                     """INSERT INTO desktop_runs VALUES(?,?,?,?,?,?)
                        ON CONFLICT(session) DO UPDATE SET
                        turn=excluded.turn,mid=excluded.mid,started=excluded.started
                        WHERE desktop_runs.started<=excluded.started AND desktop_runs.turn!=excluded.turn""",
                     (session, project["scope"], thread, turn, payload["id"], started),
                 )
+                if observed.rowcount and policy.get("progress_sync") is True:
+                    register_progress(db, project["scope"], session, payload["id"], "desktop")
             if project["epoch"] and not cancelled and policy.get("prompt_sync") is True:
                 text = event.get("prompt")
                 if (
@@ -239,6 +248,77 @@ def notify(cfg, payload):
     raise AgentNoteError("未识别的消息回执。")
 
 
+MEDIA_LINK = re.compile(
+    r"(?<![\\\x60])\[[^\[\]\x60]{0,256}\]\( *(?:<([^<>\x60]{1,1024})>|"
+    r'([^()<>\s\x60]{1,1024}))(?: +"[^"\x60]{0,256}")? *\)'
+)
+
+
+def media_links(text):
+    """A conservative subset of inline Markdown. Never scan the filesystem here."""
+    refs = set()
+    fence = ""
+    marker = ""
+    for line in text.splitlines():
+        trimmed = line.lstrip()
+        if not trimmed:
+            marker = ""
+        if fence:
+            if trimmed.startswith(fence) and not trimmed.rstrip().strip(fence[0]):
+                fence = ""
+            continue
+        start = re.match(r"(\x60{3,}|~{3,})", trimmed)
+        if start:
+            fence = start[1]
+            marker = ""
+            continue
+        if line.startswith(("    ", "\t")):
+            continue
+        # Ignore code spans and ambiguous, unclosed inline code.
+        for segment in re.split(r"(\x60+)", line):
+            if segment.startswith(chr(96)):
+                if not marker:
+                    marker = segment
+                elif segment == marker:
+                    marker = ""
+                continue
+            if marker:
+                continue
+            for match in MEDIA_LINK.finditer(segment):
+                ref = match[1] or match[2]
+                if ref.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".pdf")):
+                    refs.add(hashlib.sha256(ref.encode()).hexdigest())
+                    if len(refs) >= 64:
+                        return refs
+    return refs
+
+
+def media_epoch(scope):
+    with mobile_db() as db:
+        if db is None:
+            return None
+        row = db.execute("SELECT media_epoch FROM media_grants WHERE scope=?", (scope,)).fetchone()
+        return row[0] if row else None
+
+
+def remember_media(epoch, session, mid, text):
+    refs = media_links(text)
+    if not refs:
+        return
+    stamp = int(time.time())
+    with mobile_db() as db:
+        if db is None:
+            return
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM media_grants WHERE media_epoch=?", (epoch,)).fetchone():
+            return
+        db.execute("DELETE FROM media_refs WHERE stamp<=?", (stamp - 30 * 86400,))
+        db.executemany(
+            "INSERT OR IGNORE INTO media_refs VALUES(?,?,?,?,?)",
+            ((epoch, mid, session, ref, stamp) for ref in refs),
+        )
+
+
 def send_turn(cfg, project, thread, turn, mid, text, job_id=None):
     with keep_alive(cfg[0]):
         return _send_turn(cfg, project, thread, turn, mid, text, job_id)
@@ -248,6 +328,12 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
     cutoff = None if job_id else time.monotonic() + 3.5
     category, title, body = MESSAGES["Stop"]
     session = session_key(project["scope"], thread)
+    media = None
+    if isinstance(text, str) and "](" in text:
+        try:
+            media = media_epoch(project["scope"])
+        except (sqlite3.Error, OSError, AgentNoteError):
+            pass
     if job_id:
         sync, reply = content_policy(cfg, project)
     else:
@@ -305,6 +391,13 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
         turn,
         replyable=payload["can_reply"] and delivery in ("push", "silent"),
     )
+    if media and sync and delivery in ("push", "silent"):
+        # A link grant may not outlive its epoch or break the normal delivery receipt.
+        shared = payload.get("full_text") or text.strip()[: payload.get("chunks", 0) * 5000]
+        try:
+            remember_media(media, session, mid, shared)
+        except (sqlite3.Error, OSError, AgentNoteError):
+            pass
     return delivery
 
 

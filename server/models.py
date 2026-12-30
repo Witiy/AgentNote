@@ -1,5 +1,6 @@
 """Small wire types. Keep v0.2 message field order and omit new absent fields on retries."""
 
+import re
 from typing import Annotated, Literal
 
 import prefs
@@ -105,6 +106,35 @@ class Chunk(Strict):
     project: Project | None = None
 
 
+MEDIA_BYTES = 8 * 1024 * 1024
+MEDIA_CHUNK = 23 * 1024  # Fits the original JSON body cap after base64.
+
+
+class MediaRequest(Strict):
+    mid: UUID4
+    ref: str = Field(min_length=1, max_length=1024)
+
+
+class MediaClaim(Strict):
+    source: Source
+
+
+class MediaRevoke(MediaClaim):
+    project: Project
+
+
+class MediaUpload(Strict):
+    id: UUID4
+    index: int = Field(ge=0, le=MEDIA_BYTES // MEDIA_CHUNK, strict=True)
+    size: int = Field(gt=0, le=MEDIA_BYTES, strict=True)
+    data: str = Field(min_length=1, max_length=4 * ((MEDIA_CHUNK + 2) // 3))
+
+
+class MediaError(Strict):
+    id: UUID4
+    error: Literal["denied", "unavailable", "format", "size", "transfer"]
+
+
 class Claim(Strict):
     action: Literal["claim"]
     sessions: list[Session] = Field(min_length=1, max_length=100)
@@ -119,12 +149,44 @@ class Receipt(Strict):
     steerable: Flag = False
 
 
+class RunStep(Strict):
+    kind: Literal["commentary", "tool"]
+    text: str = Field(min_length=1, max_length=180)
+
+    @model_validator(mode="after")
+    def public_only(self):
+        if re.search(
+            r"(?i)(?:anp_|an_(?:phone|agent|invite|pair)_|sk-)[\w-]{12,}"
+            r"|(?<![a-z])(?:password|bearer|api[-_ ]?key|secret|token)(?![a-z])"
+            r"|密钥|密码|令牌|验证码|配对码|[a-z0-9_-]{30,}",
+            self.text,
+        ):
+            raise ValueError("运行过程包含可能的敏感内容")
+        if (
+            not self.text.strip()
+            or not self.text.isprintable()
+            or any(p in self.text for p in ("/", "\\", chr(96), "<", ">"))
+        ):
+            raise ValueError("仅接受简短的公开运行过程")
+        if self.kind == "tool" and self.text not in (
+            "执行命令",
+            "处理文件更改",
+            "调用工具",
+            "检索网页",
+            "查看图片",
+            "生成图片",
+        ):
+            raise ValueError("未知工具类别")
+        return self
+
+
 class TrackedTask(Strict):
     kind: Literal["reply", "desktop"]
     id: UUID4
     session: Session
     project: Project
     state: Literal["running", "approval"] | None = None
+    progress: list[RunStep] | None = Field(default=None, min_length=1, max_length=12)
 
 
 class Heartbeat(Strict):
@@ -132,12 +194,23 @@ class Heartbeat(Strict):
     source: Source
     tasks: list[TrackedTask] = Field(min_length=1, max_length=100)
     probe: Flag = False
+    progress_only: Flag = False
 
     @model_validator(mode="after")
     def unique(self):
         if len({item.id for item in self.tasks}) != len(self.tasks):
             raise ValueError("请勿重复提交任务")
+        if self.probe and (self.progress_only or any(item.progress for item in self.tasks)):
+            raise ValueError("只读核对不能上报运行过程")
+        if self.progress_only and any(not item.progress or item.state for item in self.tasks):
+            raise ValueError("单独上报运行过程不能更改任务状态")
         return self
+
+
+class ProgressOff(Strict):
+    action: Literal["progress_off"]
+    project: Project
+    source: Source
 
 
 class Policy(Strict):

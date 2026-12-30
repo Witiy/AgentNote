@@ -8,8 +8,8 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/style.css?v=0.7.3" />
-    <script src="/app.js?v=0.7.3" defer></script>
+    <link rel="stylesheet" href="/style.css?v=0.8.0" />
+    <script src="/app.js?v=0.8.0" defer></script>
   </head>
   <body>
     <main>
@@ -116,7 +116,7 @@
         <button id="importOlder" class="plain" hidden><span data-icon="history"></span>从电脑同步历史记录</button>
         <p id="offline" role="status" hidden>同步失败。请检查连接后刷新。</p>
         <div id="cards"></div>
-        <button id="jumpLatest" hidden><span data-icon="down"></span>回到最新</button>
+        <button id="jumpLatest" aria-label="回到最新" title="回到最新" hidden><span data-icon="down"></span>回到最新</button>
         <div id="composer" hidden></div>
         <section id="empty" class="sheet" hidden>
           <span data-icon="inbox"></span>

@@ -224,6 +224,23 @@ def mobile_db(create=False):
             db.execute("""CREATE TABLE IF NOT EXISTS history_grants (
                 scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
                 history_epoch TEXT UNIQUE NOT NULL)""")
+            # Only fingerprints of links from delivered answers. No file content,
+            # names, arbitrary filesystem requests or additional reply bindings.
+            db.execute("""CREATE TABLE IF NOT EXISTS media_grants (
+                scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
+                media_epoch TEXT UNIQUE NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS media_refs (
+                media_epoch TEXT REFERENCES media_grants(media_epoch) ON DELETE CASCADE,
+                mid TEXT NOT NULL, session TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                stamp INTEGER NOT NULL, PRIMARY KEY(media_epoch,mid,session,fingerprint))""")
+            db.execute("CREATE INDEX IF NOT EXISTS media_age ON media_refs(stamp)")
+            # Changing this opt-in must not invalidate a live reply or history binding.
+            db.execute("""CREATE TABLE IF NOT EXISTS progress_grants (
+                scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS progress_runs (
+                scope TEXT REFERENCES progress_grants(scope) ON DELETE CASCADE,
+                session TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL,
+                PRIMARY KEY(scope,session,kind))""")
             # Send one final empty advertisement even after the last project is removed.
             db.execute("""CREATE TABLE IF NOT EXISTS history_advertised (
                 profile TEXT PRIMARY KEY)""")
@@ -273,6 +290,16 @@ def project_rows(db, profile, *, history=False):
 
 def permission_mode(project):
     return "inherit" if project["project_key"] is not None else "readonly"
+
+
+def register_progress(db, scope, session, identifier, kind):
+    # One opt-in per exact active turn. An off/on cycle deletes these rows, so
+    # enabling the project later cannot collect an already running conversation.
+    db.execute(
+        """INSERT OR REPLACE INTO progress_runs
+           SELECT scope,?,?,? FROM progress_grants WHERE scope=?""",
+        (session, identifier, kind, scope),
+    )
 
 
 def grant(cfg, cwd):

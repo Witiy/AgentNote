@@ -1,0 +1,310 @@
+"""Real loopback Hook → Bridge → service → phone, no account or external network."""
+
+import argparse
+import base64
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_mobile_client import MobileTests, manage  # noqa: E402
+
+FLOW = """flowchart TD
+A["输入矩阵"] --> B["特征<br/>8 × 16"]
+C["细胞类型"] --> D["分组"]
+B --> E["模型预测"]
+D --> E
+E --> F["分布"]
+E --> G["预测值"]"""
+
+
+def documents(browser, example):
+    page = browser.new_page()
+    try:
+        if example:
+            plot = example.read_bytes()
+        else:
+            plot = base64.b64decode(
+                page.evaluate("""() => {
+                const canvas=document.createElement('canvas');
+                canvas.width=640; canvas.height=480;
+                const ctx=canvas.getContext('2d');
+                ctx.fillStyle='#07594f';ctx.fillRect(8,8,480,320);
+                return canvas.toDataURL().split(',')[1];
+            }""")
+            )
+        page.set_content(
+            '<!doctype html><meta charset="utf-8"><style>'
+            "@page{size:500px 640px;margin:30px}"
+            'body{font:16px Arial,"Noto Sans CJK SC";color:#1b3633;margin:0}'
+            "h1{font-size:24px;margin:5px 0 12px}small{color:#147263;letter-spacing:1px}"
+            "p{line-height:1.5;margin:10px 0;font-size:15px}img{width:100%}</style>"
+            "<small>FIGURE 01　/　SIMULATED DATA</small><h1>细胞分化轨迹</h1>"
+            '<img src="data:image/png;base64,' + base64.b64encode(plot).decode() + '">'
+            "<p>图 1　不同颜色代表不同细胞群，箭头表示预测的分化方向。图中数据仅用于界面演示。</p>"
+            '<section style="break-before:page"><h1>分组说明</h1><p>第二页 · 模拟数据</p></section>'
+        )
+        page.evaluate("document.fonts.ready")
+        return plot, page.pdf(prefer_css_page_size=True)
+    finally:
+        page.close()
+
+
+def test_reader(page, case, plot, pdf, output, graph=FLOW):
+    def snap(key):
+        if output:
+            output.mkdir(exist_ok=True, parents=True)
+            page.screenshot(path=output / (key + ".png"))
+            page.screenshot(path=output / (key + "-small.png"), scale="css")
+
+    errors = []
+    media = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.on("request", lambda r: media.append(r.url) if "/api/media" in r.url else None)
+    page.set_default_timeout(9500)
+    page.add_init_script("""window.violations = [];
+    document.addEventListener('securitypolicyviolation',e=>violations.push(e.violatedDirective))""")
+    phone = case.server()
+    case.enable(project="Demo", steer=True)
+    case.mobile("media", "on", confirm="MEDIA")
+    case.mobile("progress", "on", confirm="PROGRESS")
+    case.prompts_on()
+    (case.cwd / "cell_fate_umap.png").write_bytes(plot)
+    (case.cwd / "Figure 1.pdf").write_bytes(pdf)
+    case.trigger(
+        hook_event_name="UserPromptSubmit",
+        prompt="请画出模型的计算流程，再用 UMAP 展示细胞分化轨迹。",
+    )
+    info = phone.get("/api/inbox?catalog=1").json()["catalog"][0]
+    with manage.mobile_db() as db:
+        mid = db.execute("SELECT mid FROM desktop_runs").fetchone()[0]
+    brief = [
+        dict(kind="commentary", text="我先核对两份矩阵中的细胞编号和排列顺序。"),
+        dict(kind="tool", text="执行命令"),
+        dict(kind="commentary", text="细胞顺序一致。流程图已经画好，正在检查各分支的连线。"),
+        dict(kind="tool", text="查看图片"),
+        dict(
+            kind="commentary", text="我正在给 UMAP 加上分化方向箭头，并调整标签位置，避免遮住散点。"
+        ),
+    ]
+    ref = dict(kind="desktop", id=mid, project=info["project"], session=info["session"])
+    manage.heartbeat(case.cfg, [dict(ref, state="running", progress=brief)])
+    page.goto(case.url)
+    page.fill("#token", phone.headers["Authorization"].split()[1])
+    page.click("#loginSubmit")
+    page.click("#recentRows .session-row")
+    page.wait_for_selector(".live-progress li")
+    snap("progress")
+    page.click(".live-progress summary")
+    page.click("#chatRefresh")
+    assert not page.locator(".live-progress details").evaluate("d => d.open")
+    case.trigger(
+        last_assistant_message=(
+            "## 1. 整体计算流\n\n~~~mermaid\n" + graph + "\n~~~\n\n"
+            "## 2. 细胞分化轨迹\n每个点代表一个细胞，颜色表示细胞类型。箭头指向模型预测的分化方向。"
+            "\n\n![细胞分化轨迹](cell_fate_umap.png)\n\n"
+            "[图 1](<Figure 1.pdf>)\n\n"
+            "![附图](supplement.png)\n\n"
+            "![远端](https://example.invalid/invisible.png)\n\n"
+            "`[代码](secret.pdf)`\n\n~~~mermaid\nunknownDiagram\n~~~"
+        )
+    )
+    page.click("#chatRefresh")
+    page.wait_for_selector(".diagram-preview svg")
+    assert not page.locator(".live-progress").count()
+    assert page.locator(".turn .run-progress:not([open])").count() == 1
+    assert page.locator(".attachment").count() == 3 and not media
+    assert "unknownDiagram" in page.locator(".code-block:visible pre").inner_text()
+    page.locator(".mermaid").get_by_text("源码", exact=True).click()
+    assert "flowchart TD" in page.locator(".mermaid pre").inner_text()
+    page.locator(".mermaid").get_by_text("图表", exact=True).click()
+
+    def align(selector, margin=4):
+        page.locator(selector).first.evaluate(
+            """(node, margin) => {
+          const top = document.getElementById('threadBar').getBoundingClientRect().bottom;
+          window.scrollBy(0, node.getBoundingClientRect().top - top - margin);
+        }""",
+            margin,
+        )
+
+    def save(expected):
+        with page.expect_download() as result:
+            page.locator(".viewer-controls").get_by_text("保存").click()
+        data = result.value.path().read_bytes()
+        if expected is not None:
+            assert data == expected
+        else:
+            assert data.startswith(b"\x89PNG")
+
+    def ios_save(expected, name, mime):
+        # Exercise the share-sheet path independently of Playwright's download.
+        # This checks the handoff, not the native UI or the Photos library.
+        page.evaluate("""() => {
+          window.shared = [];
+          window.shareMode = 'normal';
+          Object.defineProperties(navigator, {
+            userAgent: {configurable:true, value:'Mozilla/5.0 (iPhone)'},
+            canShare: {configurable:true, value:({files}) =>
+              files.length === 1 && files[0] instanceof File},
+            share: {configurable:true, value:async ({files:[file]}) => {
+              if (shareMode === 'cancel') throw new DOMException('cancel','AbortError');
+              if (shareMode === 'blocked') throw new DOMException('blocked','NotAllowedError');
+              const bytes = await crypto.subtle.digest('SHA-256',await file.arrayBuffer());
+              shared.push([file.name,file.type,Array.from(new Uint8Array(bytes))
+                .map(n=>n.toString(16).padStart(2,'0')).join('')]);
+            }},
+          });
+        }""")
+        button = page.locator(".viewer-controls").get_by_text("保存")
+        button.click()
+        page.wait_for_function("shared.length === 1")
+        assert page.evaluate("shared[0]") == [name, mime, hashlib.sha256(expected).hexdigest()]
+        downloads = []
+        on_download = downloads.append
+        page.on("download", on_download)
+        page.evaluate("shareMode = 'cancel'")
+        button.click()
+        page.evaluate("shareMode = 'blocked'")
+        save(expected)
+        assert len(downloads) == 1 and page.evaluate("shared.length") == 1
+        page.remove_listener("download", on_download)
+        page.evaluate("""() => {
+          for (const key of ['userAgent','canShare','share']) delete navigator[key];
+        }""")
+
+    def pdf_has_content():
+        # A page counter alone would pass even with a completely blank canvas.
+        assert page.locator(".viewer-surface canvas").evaluate("""canvas => {
+          const ctx = canvas.getContext('2d');
+          const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+          let ink = 0;
+          for (let i = 0; i < data.length; i += 64) {
+            if (data[i+3] > 128 && data[i] < 190 && ++ink > 100) return true;
+          }
+          return false;
+        }""")
+
+    align(".markdown h4")
+    if output:
+        page.wait_for_selector("#message", state="hidden")
+    snap("diagram")
+    page.click(".diagram-preview")
+    page.wait_for_selector(".viewer-controls > button:last-child:enabled")
+    snap("flow")
+    save(None)
+    page.click(".viewer-head button")
+    page.wait_for_selector(".media-viewer", state="detached")
+    for index, kind in enumerate(("image", "pdf", "missing")):
+        owner = page.locator(".attachment").nth(index)
+        with page.expect_response(
+            lambda r: r.url.endswith("/api/media") and r.request.method == "POST"
+        ) as request:
+            owner.locator("button").first.click()
+        assert request.value.ok, request.value.text()
+        manage.media_once(case.cfg)
+        if kind == "missing":
+            owner.get_by_text("查看图片").wait_for()
+            assert owner.locator(".media-note").is_visible()
+            break
+        try:
+            owner.locator(".media-preview").wait_for()
+        except Exception:
+            print(owner.inner_text(), errors, page.evaluate("violations"))
+            raise
+        if not index:
+            align(".markdown h4:nth-of-type(2)")
+        else:
+            align(".markdown h4:nth-of-type(2)", -160)
+        snap(kind)
+        owner.locator(".media-preview").click()
+        if index:
+            page.get_by_text("1 / 2", exact=True).wait_for()
+            pdf_has_content()
+            snap("pdf-full")
+            page.get_by_text("下一页").click()
+            page.get_by_text("2 / 2", exact=True).wait_for()
+            pdf_has_content()
+            page.get_by_text("上一页").click()
+            page.get_by_text("1 / 2", exact=True).wait_for()
+        else:
+            snap("image-full")
+        page.get_by_label("放大", exact=True).click()
+        assert "150%" in page.locator(".viewer-zoom").inner_text()
+        page.get_by_label("放大", exact=True).click()
+        if not index:
+            assert page.locator(".viewer-map").is_visible()
+            snap("detail")
+            transform = page.locator(".viewer-surface").evaluate("el => el.style.transform")
+            page.mouse.move(188, 420)
+            page.mouse.down()
+            page.mouse.move(235, 397, steps=4)
+            page.mouse.up()
+            assert page.locator(".viewer-surface").evaluate("el => el.style.transform") != transform
+        page.get_by_text("适应屏幕").click()
+        assert "100%" in page.locator(".viewer-zoom").inner_text()
+        save(pdf if index else plot)
+        if index:
+            ios_save(pdf, "Figure 1.pdf", "application/pdf")
+        else:
+            ios_save(plot, "cell_fate_umap.png", "image/png")
+        page.keyboard.press("Escape")
+        page.wait_for_selector(".media-viewer", state="detached")
+    # Cancel before claim. A subsequent Bridge poll must not pick this up.
+    with page.expect_response(lambda r: r.url.endswith("/api/media")):
+        page.locator(".attachment").first.get_by_text("查看图片").click()
+    with page.expect_response(lambda r: "/api/media/" in r.url and r.request.method == "POST"):
+        page.locator(".attachment").first.get_by_text("取消", exact=True).click()
+    assert page.locator(".attachment").first.get_by_text("查看图片").is_visible()
+    for width in (320, 375, 430):
+        page.set_viewport_size(dict(width=width, height=750))
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+    assert not errors and not page.evaluate("violations"), (errors, page.evaluate("violations"))
+    print(
+        "PASS live + completed progress, diagram, image, PDF, zoom, save, iOS handoff, missing file, narrow widths"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--plot", type=Path)
+    parser.add_argument("--diagram", type=Path)
+    parser.add_argument("--webkit", action="store_true")
+    args = parser.parse_args()
+    with sync_playwright() as playwright:
+        chromium = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+        plot, pdf = documents(chromium, args.plot)
+        browser = (
+            playwright.webkit.launch(executable_path=os.getenv("WEBKIT_PATH"))
+            if args.webkit
+            else chromium
+        )
+        page = browser.new_page(
+            viewport={"width": 390, "height": 844},
+            device_scale_factor=3,
+            is_mobile=True,
+            has_touch=True,
+            locale="zh-CN",
+            timezone_id="Asia/Shanghai",
+            service_workers="block",
+        )
+        fixture = MobileTests("test_roundtrip")
+        graph = args.diagram.read_text() if args.diagram else FLOW
+        output = args.output.resolve() if args.output else None
+        try:
+            fixture.setUp()
+            test_reader(page, fixture, plot, pdf, output, graph)
+        finally:
+            page.close()
+            fixture.doCleanups()
+            browser.close()
+            if chromium != browser:
+                chromium.close()
+
+
+if __name__ == "__main__":
+    main()

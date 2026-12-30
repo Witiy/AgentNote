@@ -306,7 +306,12 @@ class Access:
             if role == "agent" and self.networks is not None:
                 if not any(peer in net for net in self.networks):
                     raise HTTPException(403, "当前网络未获发送端权限。")
-            self.limit("api", peer, 90, 180)
+            # Up to 357 authenticated 23 KiB parts per 8 MiB attachment.
+            # Do not exhaust heartbeat / approval budgets during a transfer.
+            if role == "agent" and request.scope["path"] == "/api/media/upload":
+                self.limit("media-upload", peer, 720, 720)
+            else:
+                self.limit("api", peer, 90, 180)
             auth = request.headers.getlist("authorization")
             token = auth[0][7:] if len(auth) == 1 and auth[0].startswith("Bearer ") else ""
             if token.startswith(("an_pair_", "an_invite_")):

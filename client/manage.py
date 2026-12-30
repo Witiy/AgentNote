@@ -21,8 +21,10 @@ import threading
 import time
 import warnings
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import unquote
 from uuid import UUID, uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,6 +44,7 @@ from agentnote_common import (
     project_row,
     project_rows,
     read_owned,
+    register_progress,
     remember_turn,
     session_key,
     validate,
@@ -55,6 +58,7 @@ from agentnote_hook import (
     deliver,
     desktop_policy,
     event_id,
+    media_epoch,
     post,
     send_turn,
 )
@@ -109,6 +113,19 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
+CLIENT_VERSION = "0.8.0"
+
+
+def compatible_service(number, minimum=2):
+    """Recognize only canonical, tested service lines. v0.2 had no patch suffix."""
+    if not isinstance(number, str):
+        return False
+    if number == "0.2":
+        return minimum <= 2
+    match = re.fullmatch(r"0\.([3-8])\.(?:0|[1-9][0-9]{0,5})", number)
+    return bool(match and int(match[1]) >= minimum)
+
+
 def configure(pair=False):
     dest = config_file()
     directory(dest.parent, private=True)
@@ -125,17 +142,15 @@ def configure(pair=False):
     code, data = api(url, "/api/version")
     version = data.get("version")
     require(
-        code == 200
-        and isinstance(version, str)
-        and re.fullmatch(r"0\.(?:2|[3-7]\.(?:0|[1-9][0-9]{0,5}))", version),
-        f"需要兼容的 AgentNote 服务（0.2 至 0.7.x），HTTP {code}。",
+        code == 200 and compatible_service(version),
+        f"需要兼容的 AgentNote 服务（0.2 至 0.8.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
             require(
-                version.startswith(("0.4.", "0.5.", "0.6.", "0.7.")),
-                "配对需要 0.4.x 至 0.7.x 服务。",
+                compatible_service(version, 4),
+                "配对需要 0.4.x 至 0.8.x 服务。",
             )
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
@@ -161,7 +176,14 @@ def configure(pair=False):
         if db is not None:
             # Switching accounts must also invalidate pending prompt hooks.
             db.execute("BEGIN IMMEDIATE")
-            for table in ("prompt_grants", "history_grants", "tracking", "desktop_runs"):
+            for table in (
+                "prompt_grants",
+                "history_grants",
+                "progress_grants",
+                "media_grants",
+                "tracking",
+                "desktop_runs",
+            ):
                 db.execute(
                     f"""DELETE FROM {table}
                        WHERE scope IN (SELECT scope FROM projects WHERE profile<>?)""",
@@ -329,6 +351,12 @@ def project_list(db, profile):
             mode += "，可追加"
         mode += "，电脑提示词已授权" if row["epoch"] else "，电脑提示词关闭"
         mode += "，可按需查找历史" if row["history_epoch"] else "，历史同步关闭"
+        if db.execute("SELECT 1 FROM progress_grants WHERE scope=?", (row["scope"],)).fetchone():
+            mode += "，运行过程已授权"
+        else:
+            mode += "，运行过程关闭"
+        shared = db.execute("SELECT 1 FROM media_grants WHERE scope=?", (row["scope"],)).fetchone()
+        mode += "，可按需取图和 PDF" if shared else "，图片和 PDF 关闭"
         print(row["project"], mode, row["cwd"])
 
 
@@ -405,6 +433,89 @@ def history_permission(cfg, row, enabled):
         print("已停止读取本项目历史。已上传的内容可在手机清理。")
 
 
+def progress_permission(cfg, row, enabled):
+    require(row is not None, "请先在当前项目执行 mobile enable 授权同步。")
+    if enabled:
+        require_private_terminal("请在交互终端核对并授权同步运行过程。")
+        print(f"仅限「{row['project']}」{row['cwd']}，同步至 {cfg[0]}。")
+        print("新回合最多保留 12 条公开进展和工具类别，每条最多 180 字。")
+        print("进展可能包含项目内容。服务器管理员和收件箱读者能查看，敏感信息过滤无法保证完整。")
+        if input("确认授权请输入 PROGRESS  ") != "PROGRESS":
+            print("已取消，未修改授权。")
+            return
+    with mobile_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        require(
+            configuration() == cfg and project_row(db, profile_id(cfg), row["cwd"]) == row,
+            "项目或账户已更改，请核对后重试。",
+        )
+        if enabled:
+            db.execute("INSERT OR IGNORE INTO progress_grants VALUES(?)", (row["scope"],))
+        else:
+            db.execute("DELETE FROM progress_grants WHERE scope=?", (row["scope"],))
+    if enabled:
+        print("已允许新版 Bridge 同步新回合的运行过程。电脑发起的任务还需安装并信任附加 Hook。")
+    else:
+        stop_progress(cfg, row)
+        print("已停止同步运行过程，已完成回合的内容可在手机清理。")
+
+
+def stop_progress(cfg, row):
+    # Revocation is local first, even when the computer has no connection.
+    try:
+        post(cfg, dict(action="progress_off", source=cfg[2], project=row["project"]))
+    except BRIDGE_ERRORS:
+        print("尚未确认云端清除当前进展。已关闭本机运行过程同步。")
+
+
+def stop_media(cfg, row):
+    # Local revocation has already committed. Purging outstanding, short-lived
+    # tickets is best effort even when the relay is unreachable.
+    try:
+        code, _ = api(
+            cfg[0], "/api/media/revoke", cfg[1], dict(source=cfg[2], project=row["project"])
+        )
+        if code == 200:
+            return
+    except BRIDGE_ERRORS:
+        pass
+    print("未确认云端清除预览请求。临时文件将在 108 秒内自动过期。")
+
+
+def media_permission(cfg, row, enabled):
+    require(row is not None, "请先在当前项目执行 mobile enable 授权同步。")
+    epoch = media_epoch(row["scope"])
+    if bool(epoch) == enabled:
+        print("已允许按需查看图片和 PDF。" if enabled else "图片和 PDF 已关闭。")
+        return
+    if enabled:
+        require_private_terminal("请在交互终端核对并授权按需查看图片和 PDF。")
+        print(f"项目「{row['project']}」仅限 {row['cwd']} 及其子目录，目标 {cfg[0]}。")
+        print("手机可按需读取新回答中 Markdown 链接指向的当前文件，单个最大 8 MiB。")
+        print("支持 PNG、JPEG、WebP 和 PDF。收件箱用户和服务器管理员可能看到原文件。")
+        print("回答可能引用已有文件。请勿在含敏感材料或不可信内容的目录开启。")
+        if input("确认授权请输入 MEDIA  ") != "MEDIA":
+            print("已取消，未修改授权。")
+            return
+    with mobile_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        require(
+            configuration() == cfg and project_row(db, profile_id(cfg), row["cwd"]) == row,
+            "项目或账户已更改，请核对后重试。",
+        )
+        if enabled:
+            db.execute(
+                "INSERT OR IGNORE INTO media_grants VALUES(?,?)", (row["scope"], uuid4().hex)
+            )
+        else:
+            db.execute("DELETE FROM media_grants WHERE scope=?", (row["scope"],))
+    if enabled:
+        print("已开启按需预览，请保持新版 Bridge 运行。仅在手机请求时发送文件。")
+    else:
+        stop_media(cfg, row)
+        print("已停止发送图片和 PDF，已同步或已保存的文件不受影响。")
+
+
 def mobile_project(args):
     cfg = configuration()
     profile = profile_id(cfg)
@@ -413,14 +524,36 @@ def mobile_project(args):
         if args.operation == "list":
             return project_list(db, profile)
         old = project_row(db, profile, cwd)
+        media = (
+            old
+            and db.execute("SELECT 1 FROM media_grants WHERE scope=?", (old["scope"],)).fetchone()
+        )
+        progress = (
+            old
+            and db.execute(
+                "SELECT 1 FROM progress_grants WHERE scope=?", (old["scope"],)
+            ).fetchone()
+        )
         if args.operation == "disable":
             db.execute("DELETE FROM projects WHERE profile=? AND cwd=?", (profile, cwd))
-            print("已关闭此目录的授权。已开始的任务请在原 Codex 检查。")
-            return
+    if args.operation == "disable":
+        if media:
+            stop_media(cfg, old)
+        if progress:
+            stop_progress(cfg, old)
+        print("已关闭此目录的授权。已开始的任务请在原 Codex 检查。")
+        return
     if args.operation == "prompts":
         return prompt_permission(cfg, old, args.mode == "on")
     if args.operation == "history":
         return history_permission(cfg, old, args.mode == "on")
+    if args.operation == "progress":
+        if bool(progress) == (args.mode == "on"):
+            print("已允许同步运行过程。" if progress else "运行过程同步已关闭。")
+            return
+        return progress_permission(cfg, old, args.mode == "on")
+    if args.operation == "media":
+        return media_permission(cfg, old, args.mode == "on")
     if args.operation == "enable":
         name = args.project.strip()
         require(
@@ -464,6 +597,10 @@ def mobile_project(args):
         print("允许向手机发起的进行中轮次追加输入。")
     if old:
         print("切换或重新授权会使旧绑定和验证码失效。请等当前任务结束后再操作。")
+        if progress:
+            print("将同时关闭运行过程，如需继续，请重新运行 mobile progress on。")
+        if media:
+            print("将同时关闭图片和 PDF 查看，如需继续，请重新运行 mobile media on。")
         if old["epoch"]:
             print("将同时关闭本机提示词同步，如需继续，请重新运行 mobile prompts on。")
         if old["history_epoch"]:
@@ -491,6 +628,10 @@ def mobile_project(args):
         if inherit:
             key = "anp_" + secrets.token_urlsafe(18)
             db.execute("INSERT INTO inherited_grants(scope,project_key) VALUES(?,?)", (scope, key))
+    if media:
+        stop_media(cfg, old)
+    if progress:
+        stop_progress(cfg, old)
     if inherit:
         print(
             "已开启继承电脑权限。以下验证码长期有效。仅在自己的手机验证项目，勿发给 Codex 或他人。"
@@ -573,6 +714,8 @@ def validate_job(cfg, job, mode, expected, running_id=None):
             (job["id"], row["session"], int(time.time())),
         )
         require(result.rowcount == 1, "已处理相同消息，请在原 Codex 核对。")
+        if mode == "reply" and job.get("progress_sync") is True:
+            register_progress(db, row["scope"], row["session"], job["id"], "reply")
     return row
 
 
@@ -703,6 +846,7 @@ class LocalCodex:
         self.thread = thread
         self.index = 0
         self.events = deque(maxlen=64)
+        self.progress = None
 
     def write(self, message):
         self.conn.send(json.dumps(message, ensure_ascii=False))
@@ -718,6 +862,18 @@ class LocalCodex:
         # Even a JSON-RPC error could preempt the original terminal's approval.
         if "method" in obj and "id" in obj:
             return obj
+        elif self.progress is not None and obj.get("method") == "item/started":
+            # Show a long-running tool before it returns. Only accept complete
+            # public commentary via item/completed, never partial assistant text.
+            params = obj.get("params") or {}
+            item = params.get("item")
+            if (
+                params.get("threadId") == self.thread
+                and isinstance(item, dict)
+                and isinstance(item.get("type"), str)
+                and item["type"] in TOOL_STEPS
+            ):
+                self.progress.observe(params.get("turnId"), item)
         elif obj.get("method") in ("item/completed", "turn/completed"):
             params = obj["params"]
             if params.get("threadId") == self.thread:
@@ -725,6 +881,8 @@ class LocalCodex:
                     self.events.append(("turn", params["turn"]["id"], params["turn"]["status"]))
                 else:
                     item = params["item"]
+                    if self.progress is not None:
+                        self.progress.observe(params.get("turnId"), item)
                     if item.get("type") == "agentMessage" and item.get("phase") in (
                         "final_answer",
                         None,
@@ -732,10 +890,10 @@ class LocalCodex:
                         self.events.append(("message", params["turnId"], item["text"]))
         return obj
 
-    def call(self, method, **params):
+    def call(self, method, *, _timeout=20, **params):
         self.index += 1
         self.write(dict(id=self.index, method=method, params=params))
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + _timeout
         while time.monotonic() < deadline:
             response = self.read(deadline)
             if response is None:
@@ -758,7 +916,8 @@ class LocalCodex:
 
     def initialize(self):
         self.call(
-            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.7.3")
+            "initialize",
+            clientInfo=dict(name="agentnote", title="AgentNote", version=CLIENT_VERSION),
         )
         self.write({"method": "initialized"})
 
@@ -865,10 +1024,14 @@ class LocalCodex:
                 else:
                     if data != "completed":
                         raise TurnEnded("Codex 回合已中断或失败，请在原终端核对。")
+                    if self.progress is not None:
+                        self.progress.flush(turn, final=True)
                     if isinstance(answer, str) and answer.strip():
                         return answer
                     return self.final_text(turn)
             now = time.monotonic()
+            if self.progress is not None:
+                self.progress.flush(turn)
             if now >= beat or (recovering and now >= check):
                 verify_tracking(cfg, row)
                 latest, state = self.snapshot(row)
@@ -910,6 +1073,7 @@ class LocalCodex:
 
 
 HEARTBEAT = 60
+PROGRESS_INTERVAL = 15
 MAX_PARALLEL = 6
 BRIDGE_ERRORS = (
     AgentNoteError,
@@ -932,14 +1096,119 @@ def task_ref(row, mid, kind, state=None):
     return task
 
 
-def heartbeat(cfg, tasks, *, probe=False):
-    # Backwards-compatible while upgrading the service. No paths, thread IDs,
-    # model output, local grant keys or prompts are part of this protocol.
+TOOL_STEPS = {
+    "commandExecution": "执行命令",
+    "fileChange": "处理文件更改",
+    "mcpToolCall": "调用工具",
+    "dynamicToolCall": "调用工具",
+    "webSearch": "检索网页",
+    "imageView": "查看图片",
+    "imageGeneration": "生成图片",
+}
+# Exclude code, paths, raw identifiers, credentials and likely command lines
+# from otherwise public prose. This is a conservative filter, not a secret scanner.
+PRIVATE_PROGRESS = re.compile(
+    r"[/\\\x60<>{}@|$;=]|(?<![a-z])(?:token|password|secret|api[-_ ]?key|bearer)(?![a-z])"
+    r"|(?:密钥|密码|令牌|验证码|配对码)|[a-z0-9_-]{30,}|\b(?:\d{1,3}\.){3}\d{1,3}\b"
+    r"|(?<![a-z])(?:bash|sh|zsh|curl|wget|ssh|scp|sudo|sbatch|srun|git|pip|python\d*|rscript|node|npm|chmod|rm|cd|ls|cat|echo|grep|sed|awk)\s+\S"
+    r"|--[a-z0-9]|(?:^|\s)[\w.-]+\.(?:sh|py|txt|log|json|csv|pdf|tsv|png|jpg|sql)\b",
+    re.I,
+)
+
+
+def progress_step(item):
+    """Project an allowlisted observation. Never serialize any RPC item itself."""
+    if not isinstance(item, dict) or item.get("delivery") is not None or item.get("questions"):
+        return None
+    kind = item.get("type")
+    if isinstance(kind, str) and kind in TOOL_STEPS:
+        return dict(kind="tool", text=TOOL_STEPS[kind])
+    if kind != "agentMessage" or item.get("phase") != "commentary":
+        return None
+    moderation = item.get("moderation")
+    if moderation is not None:
+        if not isinstance(moderation, dict) or moderation.get("moderated") is not False:
+            return None
+        display = moderation.get("display")
+        if display is not None and (not isinstance(display, dict) or display.get("mode") != "show"):
+            return None
+    text = item.get("text")
+    if not isinstance(text, str) or len(text) > 4096 or not text.isprintable():
+        return None
+    if not text.strip() or PRIVATE_VALUE.search(text) or PRIVATE_PROGRESS.search(text):
+        return None
+    text = " ".join(text.split())
+    return dict(kind="commentary", text=text if len(text) <= 180 else text[:179] + "…")
+
+
+def progress_active(row, identifier, kind):
+    try:
+        with mobile_db() as db:
+            return (
+                db is not None
+                and db.execute(
+                    """SELECT 1 FROM progress_runs WHERE scope=? AND session=? AND id=? AND kind=?""",
+                    (row["scope"], row["session"], identifier, kind),
+                ).fetchone()
+                is not None
+            )
+    except BRIDGE_ERRORS:
+        return False
+
+
+class ReplyProgress:
+    """Independent, bounded buffer. A burst must not displace a completion event."""
+
+    def __init__(self, cfg, row, jid):
+        self.cfg, self.row, self.jid = cfg, row, jid
+        self.pending = deque(maxlen=12)
+        self.sent = deque(maxlen=12)
+        self.deadline = 0
+        self.disabled = False
+
+    def observe(self, turn, item):
+        if self.disabled:
+            return
+        step = progress_step(item)
+        if step and step not in self.sent and (turn, step) not in self.pending:
+            self.pending.append((turn, step))
+
+    def flush(self, turn, *, final=False):
+        if self.disabled or not self.pending or (not final and time.monotonic() < self.deadline):
+            return
+        steps = [step for tid, step in self.pending if tid == turn]
+        self.pending.clear()
+        if not steps:
+            return
+        self.deadline = time.monotonic() + PROGRESS_INTERVAL
+        try:
+            verify_tracking(self.cfg, self.row)
+            if not progress_active(self.row, self.jid, "reply"):
+                self.disabled = True
+                return
+            task = dict(task_ref(self.row, self.jid, "reply"), progress=steps)
+            result = heartbeat(self.cfg, [task], progress_only=True)
+            if not result or self.jid not in result.get("progress_received", []):
+                self.disabled = True
+            else:
+                self.sent.extend(steps)
+        except (TypeError, *BRIDGE_ERRORS):
+            # Progress is best-effort. Never block the normal result or replay an input.
+            pass
+
+
+def heartbeat(cfg, tasks, *, probe=False, progress_only=False):
+    # A probe is always metadata-only. Downgrades can still accept the base heartbeat.
     data = dict(action="heartbeat", source=cfg[2], tasks=tasks)
     if probe:
         data["probe"] = True
+    if progress_only:
+        data["progress_only"] = True
     code, result = api(cfg[0], "/api/messages", cfg[1], data)
     if code == 422 and not probe:
+        if not progress_only and any("progress" in item for item in tasks):
+            plain = [{k: v for k, v in item.items() if k != "progress"} for item in tasks]
+            return heartbeat(cfg, plain)
         return None
     require(code == 200 and isinstance(result.get("active"), list), "未确认任务跟踪状态。")
     return result
@@ -955,6 +1224,7 @@ def verify_tracking(cfg, row):
 def release_tracking(jid):
     with mobile_db() as db:
         db.execute("DELETE FROM tracking WHERE id=?", (jid,))
+        db.execute("DELETE FROM progress_runs WHERE id=? AND kind='reply'", (jid,))
 
 
 def track_turn(job, turn):
@@ -976,6 +1246,8 @@ def run_job(cfg, job, expected):
     with daemon() as conn:
         agent = LocalCodex(conn, row["thread"])
         agent.attach(row)
+        if job.get("progress_sync") is True and progress_active(row, job["id"], "reply"):
+            agent.progress = ReplyProgress(cfg, row, job["id"])
         check_before_submit(cfg, job, row)
         # The recovery marker precedes the only start attempt. A lost ACK
         # can only trigger a read by exact clientUserMessageId, never replay.
@@ -1044,19 +1316,87 @@ def recover_job(cfg, job, row):
     finish_tracked(cfg, row, job, turn, text)
 
 
-def observe_desktop(cfg):
+def progress_page(agent, turn):
+    """Read only this turn's recent items, with no resume or permission response."""
+    try:
+        page = agent.call(
+            "thread/items/list",
+            threadId=agent.thread,
+            turnId=turn,
+            sortDirection="desc",
+            limit=12,
+            deferOutput={},
+            _timeout=2,
+        )
+    except AgentNoteError:
+        # Older stores may only expose the most recent assistant item in a
+        # summary. Do not resume, fetch full logs or assume the latest turn is ours.
+        page = agent.call(
+            "thread/turns/list",
+            threadId=agent.thread,
+            itemsView="summary",
+            limit=1,
+            sortDirection="desc",
+            _timeout=1,
+        )
+        latest = page["data"][0] if page.get("data") else {}
+        if latest.get("id") != turn or latest.get("status") != "inProgress":
+            return []
+        items = latest.get("items")
+        if not isinstance(items, list):
+            return []
+        for item in reversed(items[-12:]):
+            step = progress_step(item)
+            if step and step["kind"] == "commentary":
+                return [step]
+        return []
+    entries = page["data"]
+    if not isinstance(entries, list) or len(entries) > 12:
+        return []
+    result = []
+    for entry in reversed(entries):
+        if not isinstance(entry, dict) or entry.get("turnId") != turn:
+            continue
+        step = progress_step(entry.get("item"))
+        if step and step not in result:
+            result.append(step)
+    return result
+
+
+def heartbeat_batches(tasks):
+    # Preserve the original 40-task bound and account for optional UTF-8 text.
+    batch, used = [], 0
+    for task in tasks:
+        size = len(json.dumps(task, ensure_ascii=False).encode()) + 2
+        if batch and (len(batch) == 40 or used + size > 32000):
+            yield batch
+            batch, used = [], 0
+        batch.append(task)
+        used += size
+    if batch:
+        yield batch
+
+
+def observe_desktop(cfg, *, refresh=True, sent=None):
     """Only observe exact desktop turns reported by a local Hook."""
     with mobile_db() as db:
         if db is None:
             return
         rows = db.execute(
-            """SELECT d.*,p.cwd,p.project FROM desktop_runs d JOIN projects p USING(scope)
-               WHERE p.profile=? AND d.started>? ORDER BY d.started DESC""",
-            (profile_id(cfg), int(time.time()) - 30 * 86400),
+            """SELECT d.*,p.cwd,p.project,r.id AS share FROM desktop_runs d JOIN projects p USING(scope)
+               LEFT JOIN progress_runs r ON r.scope=p.scope AND r.session=d.session
+                 AND r.id=d.mid AND r.kind='desktop'
+               WHERE p.profile=? AND d.started>? AND (? OR r.id IS NOT NULL)
+               ORDER BY d.started DESC""",
+            (profile_id(cfg), int(time.time()) - 30 * 86400, refresh),
         ).fetchall()
+    if sent is None:
+        sent = {}
+    for key in sent.keys() - {r["mid"] for r in rows}:
+        del sent[key]
     if not rows:
         return
-    tasks = []
+    observations = []
     with daemon() as conn:
         agent = LocalCodex(conn, None)
         agent.initialize()
@@ -1083,11 +1423,43 @@ def observe_desktop(cfg):
             elif state:
                 current = grant(cfg, row["cwd"])
                 if current and current["scope"] == row["scope"]:
-                    tasks.append(task_ref(row, row["mid"], "desktop", state))
-    # Even escaped, full-length project labels fit the existing HTTPS gateway.
-    for i in range(0, len(tasks), 40):
+                    task = task_ref(row, row["mid"], "desktop", state if refresh else None)
+                    observations.append((row, task))
+        # Status checks have priority. An optional read failure or an oversized
+        # item must not prevent heartbeats for the other active conversations.
+        until = time.monotonic() + 3
+        for row, task in observations:
+            if not row["share"] or time.monotonic() >= until:
+                continue
+            agent.thread = row["thread"]
+            try:
+                entries = progress_page(agent, row["turn"])
+                if entries and sent.get(row["mid"]) != entries:
+                    task["progress"] = entries
+            except Exception:
+                # A WebSocket size error may have closed this optional read.
+                # Keep the statuses already collected on the same connection.
+                continue
+    tasks = []
+    for row, task in observations:
+        if "progress" in task and not progress_active(row, task["id"], "desktop"):
+            task.pop("progress")
+        if refresh or "progress" in task:
+            tasks.append(task)
+    for batch in heartbeat_batches(tasks):
         require(configuration() == cfg, "配置已变化。")
-        heartbeat(cfg, tasks[i : i + 40])
+        result = heartbeat(cfg, batch) if refresh else heartbeat(cfg, batch, progress_only=True)
+        for task in batch:
+            if "progress" not in task:
+                continue
+            if result and task["id"] in result.get("progress_received", []):
+                sent[task["id"]] = task["progress"]
+            else:
+                # Permission was withdrawn or the server downgraded during the turn.
+                with mobile_db() as db:
+                    db.execute(
+                        "DELETE FROM progress_runs WHERE id=? AND kind='desktop'", (task["id"],)
+                    )
 
 
 def stop_id(cfg, thread, turn):
@@ -1641,6 +2013,216 @@ def history_once(cfg):
         )
 
 
+MEDIA_CHUNK = 23 * 1024
+MEDIA_BYTES = 8 * 1024 * 1024
+
+
+class MediaFailure(AgentNoteError):
+    """Only fixed codes may cross the relay boundary."""
+
+
+def media_dimensions(data, extension):
+    """Inspect raster dimensions without decoding pixels on the research server."""
+    if extension == ".png":
+        if data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") and len(data) >= 33:
+            return int.from_bytes(data[16:20]), int.from_bytes(data[20:24])
+    if extension == ".webp" and len(data) >= 30:
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            kind = data[12:16]
+            if kind == b"VP8X" and not data[20] & 2:
+                return int.from_bytes(data[24:27], "little") + 1, int.from_bytes(
+                    data[27:30], "little"
+                ) + 1
+            if kind == b"VP8L" and data[20] == 47:
+                dims = int.from_bytes(data[21:25], "little")
+                return (dims & 0x3FFF) + 1, ((dims >> 14) & 0x3FFF) + 1
+            if kind == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+                return tuple(int.from_bytes(data[i : i + 2], "little") & 0x3FFF for i in (26, 28))
+    if extension in (".jpg", ".jpeg") and data.startswith(b"\xff\xd8"):
+        pos = 2
+        while pos + 9 <= len(data) and data[pos] == 255:
+            marker = data[pos + 1]
+            if marker == 255:
+                pos += 1
+                continue
+            segment = int.from_bytes(data[pos + 2 : pos + 4])
+            if marker == 0xDA or segment < 2 or pos + 2 + segment > len(data):
+                break
+            if marker in (0xC0, 0xC1, 0xC2) and segment >= 8:
+                return int.from_bytes(data[pos + 7 : pos + 9]), int.from_bytes(
+                    data[pos + 5 : pos + 7]
+                )
+            pos += 2 + segment
+    raise MediaFailure("format")
+
+
+def media_file(cwd, ref):
+    """Descend by directory descriptor, including *all* ancestors of the grant.
+
+    No canonicalize-then-open race, intermediate symlinks, magic files, hidden
+    credentials or additional hard links. Resolve encoded characters only once.
+    """
+    decoded = unquote(ref, errors="strict")
+    if (
+        not decoded.isprintable()
+        or decoded.startswith("//")
+        or PRIVATE_VALUE.search(decoded)
+        or any(c in decoded for c in ("\\", ":", "#", "?"))
+    ):
+        raise MediaFailure("unavailable")
+    root = Path(cwd)
+    name = Path(decoded)
+    relative = name.relative_to(root) if name.is_absolute() else name
+    if (
+        not root.is_absolute()
+        or not relative.parts
+        or any(part.startswith(".") for part in relative.parts)
+        or any(part in (".ssh", ".config", ".codex", ".gnupg", ".git") for part in root.parts)
+    ):
+        raise MediaFailure("unavailable")
+    extension = relative.suffix.lower()
+    if extension not in (".png", ".jpg", ".jpeg", ".webp", ".pdf"):
+        raise MediaFailure("format")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open("/", flags | os.O_DIRECTORY)
+    try:
+        for component in (root / relative).parent.parts[1:]:
+            child = os.open(component, flags | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        before = os.stat(relative.name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_uid != os.getuid():
+            raise MediaFailure("unavailable")
+        if not 0 < before.st_size <= MEDIA_BYTES:
+            raise MediaFailure("size")
+        with os.fdopen(os.open(relative.name, flags, dir_fd=fd), "rb") as stream:
+            if not os.path.samestat(before, os.fstat(stream.fileno())):
+                raise MediaFailure("unavailable")
+            data = stream.read(before.st_size + 1)
+            if (
+                len(data) != before.st_size
+                or os.fstat(stream.fileno()).st_ctime_ns != before.st_ctime_ns
+            ):
+                raise MediaFailure("unavailable")
+    finally:
+        os.close(fd)
+    if extension == ".pdf":
+        if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
+            raise MediaFailure("format")
+    else:
+        width, height = media_dimensions(data, extension)
+        if not (0 < width <= 8192 and 0 < height <= 8192 and width * height <= 16_000_000):
+            raise MediaFailure("format")
+    return data
+
+
+def media_grant(cfg, job):
+    ref = job.get("ref")
+    if not (
+        canonical_id(job.get("mid"))
+        and isinstance(job.get("session"), str)
+        and isinstance(job.get("project"), str)
+        and isinstance(ref, str)
+        and 0 < len(ref) <= 1024
+        and ref.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".pdf"))
+        and configuration() == cfg
+    ):
+        raise MediaFailure("denied")
+    with mobile_db() as db:
+        row = db.execute(
+            """SELECT p.cwd,p.scope,g.media_epoch FROM projects p
+            JOIN media_grants g USING(scope) JOIN media_refs r USING(media_epoch)
+            WHERE p.profile=? AND p.project=? AND r.session=? AND r.mid=?
+            AND r.fingerprint=? AND r.stamp>?""",
+            (
+                profile_id(cfg),
+                job["project"],
+                job["session"],
+                job["mid"],
+                hashlib.sha256(ref.encode()).hexdigest(),
+                int(time.time()) - 30 * 86400,
+            ),
+        ).fetchone()
+    if not row:
+        raise MediaFailure("denied")
+    return row
+
+
+def upload_media(cfg, job, grant_row, data):
+    # Three bounded keep-alive lanes cover higher-latency links without blocking
+    # receipt, history or approval traffic. Validate the epoch before every part.
+    lanes = min(3, (len(data) + MEDIA_CHUNK - 1) // MEDIA_CHUNK)
+    stopped = threading.Event()
+
+    def upload(lane):
+        with keep_alive(cfg[0]):
+            try:
+                for offset in range(lane * MEDIA_CHUNK, len(data), lanes * MEDIA_CHUNK):
+                    if stopped.is_set():
+                        return
+                    if (
+                        configuration() != cfg
+                        or media_epoch(grant_row["scope"]) != grant_row["media_epoch"]
+                    ):
+                        raise MediaFailure("denied")
+                    part = dict(
+                        id=job["id"],
+                        size=len(data),
+                        index=offset // MEDIA_CHUNK,
+                        data=base64.b64encode(data[offset : offset + MEDIA_CHUNK]).decode("ascii"),
+                    )
+                    code, result = api(cfg[0], "/api/media/upload", cfg[1], part)
+                    if code != 200 or result.get("ok") is not True:
+                        raise MediaFailure("transfer")
+            except BRIDGE_ERRORS:
+                stopped.set()
+                raise
+
+    with ThreadPoolExecutor(max_workers=lanes) as pool:
+        list(pool.map(upload, range(lanes)))
+
+
+def media_once(cfg):
+    with mobile_db() as db:
+        if (
+            db is None
+            or not db.execute(
+                "SELECT 1 FROM projects JOIN media_grants USING(scope) WHERE profile=? LIMIT 1",
+                (profile_id(cfg),),
+            ).fetchone()
+        ):
+            return
+    require(configuration() == cfg, "账户已变化。")
+    code, result = api(cfg[0], "/api/media/claim", cfg[1], {"source": cfg[2]})
+    if code != 200:
+        # A temporary rollback or an older server must not trigger rapid retry.
+        return 120 if code in (404, 405) else 30
+    job = result.get("job")
+    if not isinstance(job, dict) or not valid_job_id(job):
+        return
+    try:
+        row = media_grant(cfg, job)
+        try:
+            data = media_file(row["cwd"], job["ref"])
+        except (ValueError, OSError):
+            raise MediaFailure("unavailable") from None
+        upload_media(cfg, job, row, data)
+    except BRIDGE_ERRORS as exc:
+        error = exc.args[0] if isinstance(exc, MediaFailure) else "transfer"
+        api(cfg[0], "/api/media/upload", cfg[1], dict(id=job["id"], error=error))
+
+
+def media_worker(cfg, watch):
+    while bridge_continue(watch):
+        try:
+            if configuration() != cfg:
+                return
+            delay = media_once(cfg)
+        except BRIDGE_ERRORS:
+            delay = 30
+        time.sleep(delay or 6)
+
+
 def history_worker(cfg, watch=None):
     while watch is None or bridge_continue(watch):
         try:
@@ -1660,14 +2242,19 @@ def history_worker(cfg, watch=None):
 
 
 def observe_worker(cfg, watch):
+    sent = {}
+    next_beat = 0
     while bridge_continue(watch):
         try:
             if cfg != configuration():
                 return
-            observe_desktop(cfg)
+            refresh = time.monotonic() >= next_beat
+            if refresh:
+                next_beat = time.monotonic() + HEARTBEAT
+            observe_desktop(cfg, refresh=refresh, sent=sent)
         except BRIDGE_ERRORS:
             print("暂时无法确认电脑任务状态，将稍后重试。", file=sys.stderr)
-        time.sleep(HEARTBEAT)
+        time.sleep(PROGRESS_INTERVAL)
 
 
 def handle_task(cfg, job, row, recovery):
@@ -1765,13 +2352,15 @@ def bridge(once=False, check=False, *, background=False):
     if check:
         code, data = api(cfg[0], "/api/version")
         require(
-            code == 200
-            and str(data.get("version", "")).startswith(("0.4.", "0.5.", "0.6.", "0.7.")),
+            code == 200 and compatible_service(data.get("version"), 4),
             "请检查云端版本与 HTTPS。",
         )
         with mobile_db() as db:
             history_count = len(list(project_rows(db, profile_id(cfg), history=True))) if db else 0
-        require(not history_count or data["version"].startswith("0.7."), "历史同步需要 v0.7 云端。")
+        require(
+            not history_count or compatible_service(data["version"], 7),
+            "历史同步需要 v0.7 或 v0.8 云端。",
+        )
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
         require(code == 404, f"发送端权限检查失败，HTTP {code}。")
         print("已连接 Codex daemon 和 AgentNote 服务，发送端鉴权通过。")
@@ -1786,7 +2375,7 @@ def bridge(once=False, check=False, *, background=False):
         print("手机会话桥接已启动。等待已授权目录的手机请求，按 Ctrl+C 停止。", flush=True)
         workers = BridgeWorkers(cfg)
         if not once:
-            for worker in (history_worker, observe_worker):
+            for worker in (history_worker, observe_worker, media_worker):
                 threading.Thread(target=worker, args=(cfg, watch), daemon=True).start()
         while bridge_continue(watch):
             require(cfg == configuration(), "配置已变化，请核对后重启桥接。")
@@ -1794,6 +2383,7 @@ def bridge(once=False, check=False, *, background=False):
                 claimed = workers.poll(once=once)
                 if once and not claimed:
                     history_once(cfg)
+                    media_once(cfg)
             except BRIDGE_ERRORS:
                 if once:
                     raise
@@ -1854,7 +2444,7 @@ def bridge_watch(fp, background):
     )
     ticket = uuid4().hex if background else None
     fp.seek(0)
-    fp.write(encode(dict(host=bridge_host(), ticket=ticket, recover=True)))
+    fp.write(encode(dict(host=bridge_host(), ticket=ticket, recover=True, version=CLIENT_VERSION)))
     fp.truncate()
     fp.flush()
     return (ticket, bridge_files()) if background else None
@@ -1906,7 +2496,10 @@ def bridge_control(stop=False):
         print("已请求后台桥接退出，可用 bridge --status 核对。")
         print("不会停止 Codex。进行中的任务将暂停跟踪，重启桥接后再核对。")
     else:
-        print("后台桥接正在运行。")
+        if state.get("version") == CLIENT_VERSION:
+            print(f"后台桥接正在运行，版本 v{CLIENT_VERSION}。")
+        else:
+            print("旧版后台桥接正在运行，请在任务结束后停止并重启。")
 
 
 def current_bridge():
@@ -1925,12 +2518,12 @@ def current_bridge():
             "后台桥接正在退出，请稍后重试。",
         )
         require(
-            state.get("recover") is True,
+            state.get("recover") is True and state.get("version") == CLIENT_VERSION,
             "旧版后台桥接仍在运行，请先执行 agentnote-client bridge --stop，退出后再启动。",
         )
     else:
         require(
-            state.get("recover") is True,
+            state.get("recover") is True and state.get("version") == CLIENT_VERSION,
             "旧版前台桥接仍在运行，请先在原终端按 Ctrl+C 停止，再重新启动。",
         )
     return True
@@ -2068,7 +2661,7 @@ def start():
         require(configuration() == cfg, "发送端配置已变化，请重新核对。")
         version = check_start()
         if old is None:
-            require(version.startswith("0.7."), "按需读取历史需要 v0.7 云端。")
+            require(compatible_service(version, 7), "按需读取历史需要 v0.7 或 v0.8 云端。")
             require(
                 post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
                 "服务器不支持继承电脑权限，请先升级。",
@@ -2111,6 +2704,10 @@ def main():
     prompts.add_argument("mode", choices=["on", "off"])
     history = operation.add_parser("history", help="允许手机按需查找并读取本项目历史")
     history.add_argument("mode", choices=["on", "off"])
+    progress = operation.add_parser("progress", help="是否同步本项目新回合的公开运行过程")
+    progress.add_argument("mode", choices=["on", "off"])
+    media = operation.add_parser("media", help="允许手机按需查看新回答引用的项目图片和 PDF")
+    media.add_argument("mode", choices=["on", "off"])
     operation.add_parser("key", help="查看当前项目的手机验证码")
     operation.add_parser("disable")
     operation.add_parser("list")

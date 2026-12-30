@@ -26,6 +26,17 @@ python3 -m venv .venv
 
 已有 Chromium 时可以用 `CHROMIUM_PATH` 指定可执行文件。测试模拟推送权限和订阅，不会给真实设备发消息。加 `--screenshots` 会使用演示数据重新生成文档截图。装齐开发依赖会额外启动临时服务测试设备和项目隔离、对话搜索、历史分页、聊天草稿和 Markdown 渲染、只读追问、继承权限的项目验证与签名、刷新和退出登录、追加、归档和配对。可显式加 `--conversations` 强制运行。修改推送逻辑后，请另用 iPhone 主屏幕应用验证订阅、锁屏提醒、点击定位与回复。
 
+### 图表、运行过程和文件预览
+
+```bash
+.venv/bin/python -IB tests/diagram_smoke.py
+.venv/bin/python -IB tests/reader_smoke.py
+```
+
+第一项验证流程图布局、恶意或不支持的输入、导出和 CSP。第二项在独立本机服务上走 Hook、Bridge 和手机界面，验证下载原件和模拟分享接口收到的文件，覆盖运行过程、PDF 页面绘制与翻页、缺失文件和窄屏。加 `--output /临时目录` 保存模拟数据截图。已安装 Playwright WebKit 时可加 `--webkit` 复测，生成测试 PDF 仍需 Chromium。真机另验主屏幕应用和「存储图像」。
+
+PDF 阅读器使用 Mozilla PDF.js 5.6.205（Apache-2.0）。同源许可见 `/api/pdfjs/5.6.205/LICENSE`。部署不需要 npm 或额外文件。仅在维护内嵌资源时，取可信的同版 `pdfjs-dist` 解包目录，运行 `python -IB deploy/embed_pdfjs.py /path/to/pdfjs-dist`。脚本校验两个 legacy 模块与 LICENSE 的 SHA-256，压缩后替换 `server/app.py` 尾部生成区。变更版本时同步审查依赖、摘要、许可和浏览器兼容性，检查 1 MiB 单文件上限及更新器兼容性，再重建清单。不要手工编辑生成区或整文件格式化前端资源。
+
 ### 可选的本机 HTTPS 检查
 
 在 Linux 系统上将 Caddy 2.11+ 放入 PATH，确保本机 18765–18767 端口空闲。执行 `.venv/bin/python -IB tests/https_smoke.py`。脚本使用临时证书机构验证反向代理、手机鉴权和发送端网络限制，不申请公网证书，也不向系统安装根证书。

@@ -52,6 +52,21 @@ class LauncherTests(unittest.TestCase):
         ):
             manage.start()
 
+    def test_upgrade_keeps_grants_with_history_on_both_servers(self):
+        self.launch()
+        before = common.grant(self.cfg, str(self.cwd))
+        with patch.object(manage, "daemon"), patch.object(manage, "LocalCodex"):
+            for number in ("0.7.3", "0.8.0"):
+                with patch.object(
+                    manage, "api", side_effect=[(200, {"version": number}), (404, {})]
+                ):
+                    self.assertEqual(manage.bridge(check=True), number)
+            for number in ("0.6.1", "0.7.", "0.8.evil", "0.8.01", "0.9.0", "1.0.0", None):
+                with patch.object(manage, "api", return_value=(200, {"version": number})):
+                    with self.assertRaises(manage.AgentNoteError):
+                        manage.bridge(check=True)
+        self.assertEqual(before, common.grant(self.cfg, str(self.cwd)))
+
     def test_single_consent_then_reuse_and_preserve_bindings(self):
         self.launch()
         self.answer.assert_called_once()
@@ -195,7 +210,9 @@ class LauncherTests(unittest.TestCase):
             for ticket in ("", None, uuid4().hex):
                 if ticket != "":
                     fp.seek(0)
-                    fp.write(manage.encode(dict(host=manage.bridge_host(), ticket=ticket)))
+                    fp.write(
+                        manage.encode(dict(host=manage.bridge_host(), ticket=ticket, recover=True))
+                    )
                     fp.truncate()
                     fp.flush()
                 hint = "bridge --stop" if ticket else r"Ctrl\+C"

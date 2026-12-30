@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.7.3"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.8.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -47,6 +47,9 @@
 | GET `/api/inbox` | 手机 | 最多 200 条，未过期的待答问题优先。附 VAPID 公钥与设置版本 |
 | POST `/api/questions/{id}/reply` | 手机 | 提交一次回复 |
 | GET、POST `/api/preferences` | 手机 | 获取设置、按版本写入完整设置 |
+| POST `/api/media`，GET、POST `/api/media/{id}` | 手机 | 按回答请求一个附件、领取一次或取消 |
+| POST `/api/media/claim`、`/api/media/upload`、`/api/media/revoke` | 发送端 | 领取附件请求、上传或按项目清理 |
+| GET `/api/pdfjs/5.6.205/{asset}` | 公开 | 仅限阅读器模块、worker 和许可文件 |
 | POST `/api/subscribe` | 手机 | 登记浏览器生成的订阅对象，最多 5 个 |
 | POST `/api/unsubscribe`、`/api/test-push` | 手机 | 参数为只含 endpoint 的对象。测试只发送到已登记的该设备，忽略静音策略 |
 
@@ -160,6 +163,24 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 ```
 
 `action` 为 `continue`（对应任务的 `mode=reply`）或 `steer`。`id` 是本条追问或补充说明的编号，`mid` 是原消息编号（任务的 `parent_id`），`session` 取自原卡片，UUID 使用小写带连字符的标准形式。`text` 为去掉首尾空白后实际提交的文本。签名只验证本条输入，不加密消息内容。
+
+## v0.8 运行过程
+
+`POST /api/messages` 沿用发送端凭据。`policy` 带 `source` 时可返回 `supports_progress` 与 `progress_sync`，`claim` 返回的追问任务也带有 `progress_sync`。仍需本地项目授权和当前回合绑定。旧端缺少能力标记时保持原有行为。
+
+- `action=heartbeat` 的 `tasks[].progress` 可携带 1–12 个 `{"kind":"commentary","text":"正在核对图例。"}` 或 `kind=tool` 的条目。每条 1–180 字，工具名称限 [RunStep](../server/models.py) 的固定类别。服务端按类型和内容去重，保存最近 12 条，加上服务端时间 `created_at`。响应中 `progress_received` 列出已接受进展的任务编号。
+- 仅上报变化时使用 `progress_only=true`，每个任务须有进展且不带 `state`，不能更新联系时间、审批或任务期限。`probe=true` 禁止携带进展。旧端拒收扩展字段时正常心跳可去掉这些字段重试。`action=progress_off` 携带 `source,project`，禁止本轮继续写入。
+- 手机 `GET /api/inbox?chat=1` 带原对话定位参数，最新一页的 `pending_progress` 返回运行中的进展，已完成记录用 `items[].progress`。无数据时可省略。列表摘要、单条通知、推送和历史导入不携带这些字段。
+
+## v0.8 图片与 PDF
+
+1. 手机 `POST /api/media`，发送 `{"mid":"原回答 UUID","ref":"figures/Figure%201.pdf"}`。`ref` 保持原 Markdown 目标文本，去掉外围尖括号，保留原有百分号编码。只接受仍有全文、具备同步资格的原回答。返回 `id` 和 `status=pending`。
+2. 发送端 `POST /api/media/claim` 携带 `source`，返回 `job=null` 或含 `id,mid,ref,session,project` 的任务。Bridge 必须在本地核对已登记的链接和授权，不接受手机直接指定的任意路径。
+3. 发送端 `POST /api/media/upload` 按 `{id,index,size,data}` 回传。`size` 是原文件总字节数，最大 8 MiB。`index` 从零开始，每片编码前为 23 KiB，末片可短，`data` 是 Base64。可乱序，重复索引返回 409。保留 32768 字节请求上限。失败时发送 `{id,error}`，取值 `denied`、`unavailable`、`format`、`size` 或 `transfer`。
+4. 原手机约每 2 秒 `GET /api/media/{id}`，202 返回 `status,received,size`。完成后 200 返回原始二进制附件，禁止缓存，消费一次即释放。无法提供时可返回 409，已过期或无权访问可返回 404、410 或 403。取消时向同一路径 POST `{}`。
+5. 发送端 `POST /api/media/revoke` 带 `source,project`，清除此范围的在途请求。每次操作均须使用原角色凭据。中转限额与过期时间见[安全说明](../SECURITY.md)。
+
+公开静态资源名称只允许 `pdf.min.mjs`、`pdf.worker.min.mjs` 和 `LICENSE`。这些资源不包含任何用户 PDF。
 
 ## 参考实现
 
