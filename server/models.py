@@ -131,6 +131,46 @@ class MediaTicketID(Strict):
     id: UUID4
 
 
+class ApprovalRequest(Strict):
+    action: Literal["approval_request"]
+    id: UUID4
+    source: Source
+    project: Project
+    session: Session
+    key_id: KeyID
+    tool: Literal["Bash", "apply_patch"]
+    command: str = Field(min_length=1, max_length=6000)
+    reason: str = Field(max_length=500)
+
+    @model_validator(mode="after")
+    def visible(self):
+        if not self.command.strip() or any(
+            not ch.isprintable() and ch not in "\n\t" for ch in self.command + self.reason
+        ):
+            raise ValueError("操作文字无法完整显示，请在电脑核对")
+        return self
+
+
+class ApprovalPoll(Strict):
+    action: Literal["approval_poll"]
+    id: UUID4
+    source: Source
+
+
+class ApprovalClose(Strict):
+    action: Literal["approval_close"]
+    id: UUID4
+    source: Source
+    handled: Flag
+
+
+class ApprovalDecision(Strict):
+    action: Literal["approval_decide"]
+    id: UUID4
+    decision: Literal["allow", "deny"]
+    proof: Proof
+
+
 class MediaClaim(Strict):
     source: Source
 
@@ -367,8 +407,8 @@ class Sub(Endpoint):
     expiration_time: Timestamp | None = Field(default=None, alias="expirationTime", exclude=True)
 
 
-# The history channel accepts only a project label and opaque identifiers.
-# No model/permission options, raw paths, tool events or reply targets.
+# The phone may only select an existing scope and opaque records. Only the
+# original Bridge can attest to the latest local turn and its permission mode.
 Device = Annotated[str, StringConstraints(min_length=1, max_length=48)]
 
 
@@ -461,8 +501,9 @@ class HistoryRequest(Strict):
     source: Source
     project: Project
     session: Session | None = None
-    kind: Literal["discover", "sync", "recover"]
+    kind: Literal["discover", "sync", "recover", "connect"]
     recover_id: UUID4 | None = None
+    latest_id: UUID4 | None = None
     prompts: Flag = False
     titles: Flag = False
     limit: Literal[0, 10, 30, 100] = 10
@@ -475,6 +516,17 @@ class HistoryRequest(Strict):
             raise ValueError("同步需指定对话，查找只需指定项目")
         if (self.kind == "recover") != bool(self.recover_id):
             raise ValueError("找回回答需要原追问编号")
+        if (self.kind == "connect") != bool(self.latest_id):
+            raise ValueError("连接原会话需要当前显示的最新历史回答")
+        if self.kind == "connect" and self.model_fields_set & {
+            "limit",
+            "prompts",
+            "titles",
+            "from_ts",
+            "to_ts",
+            "recover_id",
+        }:
+            raise ValueError("连接原会话不能同步内容或指定执行参数")
         if self.kind == "recover" and (
             self.prompts
             or self.from_ts is not None
@@ -494,6 +546,27 @@ class HistoryRequest(Strict):
 class HistoryStatus(Strict):
     action: Literal["history_status"]
     id: UUID4
+
+
+class HistoryConnect(Strict):
+    action: Literal["history_connect"]
+    id: UUID4
+    source: Source
+    latest_id: UUID4
+    permission_mode: PermissionMode
+    key_id: KeyID | None = None
+
+    @model_validator(mode="after")
+    def check_mode(self):
+        if (self.permission_mode == "inherit") != bool(self.key_id):
+            raise ValueError("项目验证标识与权限模式不符")
+        return self
+
+
+class HistoryConnectStatus(Strict):
+    action: Literal["history_connect_status"]
+    id: UUID4
+    source: Source
 
 
 class Storage(Strict):

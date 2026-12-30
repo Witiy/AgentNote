@@ -199,7 +199,7 @@ class Manager:
         except (OSError, RuntimeError):
             print(f"未安装 anc，命令冲突或目录不可写。请用 {self.command} start。", flush=True)
 
-    def client_entry(self, action, *, stop=False, mobile=(), bridge=None):
+    def client_entry(self, action, *, stop=False, mobile=(), bridge=None, hook=None):
         require(self.role == "client", "此命令仅用于客户端。")
         with lock(self.root):
             require(not self.pending.exists(), "上次操作中断，请先核对并执行 rollback。")
@@ -212,6 +212,9 @@ class Manager:
             args = [target.python, "-IB", target.root / "manage.py", action]
             if action == "start":
                 self.shortcut()
+            elif action == "hooks":
+                require(release.version(current["version"]) >= (0, 9, 4), "请升级至 v0.9.4。")
+                args.append(hook)
             elif action == "mobile":
                 require(release.version(current["version"]) >= (0, 8, 0), "请升级至 v0.8。")
                 if mobile and mobile[0] in ("manage", "create"):
@@ -368,6 +371,9 @@ def main():
     start = commands.add_parser("start", help="在当前项目启动手机桥接和 Codex（仅客户端）")
     # Installed anc shortcuts forward all arguments to start. Preserve their bytes.
     start.add_argument("option", nargs="?", choices=["manage"], help="仅管理手机授权")
+    commands.add_parser("hooks", help="管理当前 Codex 账号的 Hook（仅客户端）").add_argument(
+        "hook", choices=["approvals", "approvals-rollback"]
+    )
     mobile = commands.add_parser("mobile", help="查看项目或管理手机授权（仅客户端）")
     feature = mobile.add_subparsers(dest="feature", required=True)
     feature.add_parser("list")
@@ -392,7 +398,7 @@ def main():
             command.add_argument("--source", type=Path, help="可信的本地发布目录")
     args = parser.parse_args()
     require(sys.version_info >= (3, 11), "请使用 Python 3.11 或更高版本。")
-    if args.action not in ("start", "bridge", "mobile"):
+    if args.action not in ("start", "bridge", "mobile", "hooks"):
         os.umask(0o077)
     require(
         (args.role == "server") == (os.getuid() == 0),
@@ -403,6 +409,8 @@ def main():
     mgr = Manager(args.role)
     if args.action == "start" and args.option == "manage":
         mgr.client_entry("mobile", mobile=["manage"])
+    elif args.action == "hooks":
+        mgr.client_entry("hooks", hook=args.hook)
     elif args.action == "bridge" and args.bridge:
         mgr.client_entry("bridge", bridge=args.bridge)
     elif args.action in ("start", "bridge"):

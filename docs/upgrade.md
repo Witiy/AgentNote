@@ -1,5 +1,31 @@
 # 升级与回退
 
+## 从 v0.9.2 或 v0.9.3 升至 v0.9.4
+
+核对目标提交和备份。等任务、审批、同步、文件传输结束，退出交互式 Codex。前台 Bridge 在原终端按 Ctrl+C。以下命令适用于已启用在线升级的安装，按提示输入 `UPDATE`。预检不通过时先停止后续步骤。
+
+1. 在各台运行 Codex 的原节点，使用安装时的普通账号。确认桥接已停止再更新。
+
+   ```bash
+   ~/.local/bin/agentnote-client bridge --stop
+   ~/.local/bin/agentnote-client bridge --status
+   ~/.local/bin/agentnote-client update --dry-run
+   ~/.local/bin/agentnote-client update
+   ~/.local/bin/agentnote-client status --offline
+   ```
+
+2. 在云服务器核对后端和 HTTPS 已运行。使用独立 agentnote-https 的安装可先执行 `sudo systemctl start agentnote agentnote-https`。
+
+   ```bash
+   sudo /usr/local/bin/agentnote update --dry-run
+   sudo /usr/local/bin/agentnote update
+   sudo /usr/local/bin/agentnote status --offline
+   ```
+
+3. 原电脑按需配置[单次手机审批](mobile-client.md#单次手机审批)，运行 `~/.local/bin/agentnote-client bridge --start`，核对 `bridge --status`。重开 Codex 和手机主屏幕应用。核对两端版本。先验证附件，再试[连接原会话](iphone.md#导入后继续原对话)。保留配对、授权和历史，不需要重发旧问题。
+
+原有 Hook 默认不变。SQLite 增加可空字段和本机辅助表。旧网页和旧 Bridge 无法使用新入口。若需回退，先停止任务和桥接。若安装了同步审批 Hook，先按附加 Hook 安装的逆序执行回退，其中 `~/.local/bin/agentnote-client hooks approvals-rollback` 撤销所有项目的手机审批，恢复普通提醒。再按下方说明先回退云端、再回退电脑，重开 Codex。旧版保留新增表和字段，不应在旧版对新连接记录发起操作。
+
 ## 从 v0.9.2 升至 v0.9.3
 
 确认 `stable` 指向目标版本后再操作。此次修复由云端和随附网页提供，v0.9.2 电脑端可继续使用。无需重新配对、轮换令牌、修改 Caddy 配置或重新授权已有项目。双端低于 v0.9.2 或版本混用时，先核对下方相应升级顺序。

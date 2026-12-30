@@ -197,6 +197,42 @@ class ManageTests(unittest.TestCase):
         self.assertIsNone(self.row()["resume_access"])
         self.assertFalse(self.row()["reply"])
 
+    def test_approval_requires_explicit_extra_consent_and_never_changes_other_grants(self):
+        with common.mobile_db(create=True) as db:
+            db.execute("DROP TABLE approval_grants")
+        self.cli("1", "A", "4", "a", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["approval_epoch"])
+        before = self.row()
+        text = self.cli("6", "A", "S", "INHERIT", "no", "q")
+        self.assertIn("沙箱外", text)
+        self.assertIn("补丁原文", text)
+        self.assertEqual(self.row(), before)
+        self.cli("6", "S", "INHERIT", "q")
+        before = self.row()
+        self.assertIsNone(before["approval_epoch"])
+        text = self.cli("A", "s", "SAVE", "APPROVE", "q")
+        self.assertIn("hooks approvals", text)
+        first = self.row()
+        self.assertRegex(first["approval_epoch"], "^[0-9a-f]{32}$")
+        self.assertEqual(before["project_key"], first["project_key"])
+        self.assertEqual(before["scope"], first["scope"])
+        self.assertIn("手机审批已授权", self.cli(command=("list",)))
+        self.cli("8", "s", "SAVE", "q")
+        self.assertEqual(self.row()["approval_epoch"], first["approval_epoch"])
+        self.cli("A", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["approval_epoch"])
+        self.cli("A", "s", "SAVE", "APPROVE", "q")
+        self.assertNotEqual(self.row()["approval_epoch"], first["approval_epoch"])
+        self.cli("6", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["approval_epoch"])
+        self.cli("6", "a", "s", "INHERIT", "APPROVE", "q")
+        self.assertTrue(self.row()["approval_epoch"])
+        self.cli("4", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["approval_epoch"])
+        self.cli("46", "a", "s", "INHERIT", "APPROVE", "q")
+        self.cli("p", "2", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["approval_epoch"])
+
     def test_project_picker_presets_and_account_isolation(self):
         with common.mobile_db(create=True) as db:
             db.execute(

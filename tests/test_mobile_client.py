@@ -169,7 +169,7 @@ class MobileTests(unittest.TestCase):
                 patch.object(
                     manage,
                     "daemon",
-                    lambda: connect(
+                    lambda *, history=False: connect(
                         f"ws://127.0.0.1:{server.socket.getsockname()[1]}",
                         proxy=None,
                         compression=None,

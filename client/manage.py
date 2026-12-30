@@ -117,7 +117,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.9.3"
+CLIENT_VERSION = "0.9.4"
 
 
 def compatible_service(number, minimum=2):
@@ -240,6 +240,44 @@ def group(event):
     return {"hooks": [{"type": "command", "command": cmd, "async": True, "timeout": timeout}]}
 
 
+def approval_command():
+    hook = group("PermissionRequest")["hooks"][0]
+    hook["command"] += " --mobile-approval"
+    hook["async"] = False
+    hook["timeout"] = 135
+    return hook
+
+
+def handlers(entries, event):
+    for item in entries.get(event, []):
+        if isinstance(item, dict) and isinstance(item.get("hooks"), list):
+            yield from (h for h in item["hooks"] if isinstance(h, dict))
+
+
+def approval_installed(entries):
+    return approval_command() in handlers(entries, "PermissionRequest")
+
+
+def install_approval(entries):
+    # School installations predate timeout/async fields. Match exact argv
+    # without changing matchers, sibling commands or unrelated definitions.
+    candidates = [
+        h
+        for h in handlers(entries, "PermissionRequest")
+        if "agentnote_hook.py" in str(h.get("command", "")).lower()
+    ]
+    expected = group("PermissionRequest")["hooks"][0]
+    require(
+        len(candidates) == 1
+        and candidates[0].get("type") == "command"
+        and candidates[0].keys() <= expected.keys()
+        and isinstance(candidates[0].get("command"), str)
+        and shlex.split(candidates[0]["command"]) == shlex.split(expected["command"]),
+        "未找到唯一且命令匹配的 AgentNote PermissionRequest。请核对原 Hook 和客户端路径。",
+    )
+    candidates[0].update(approval_command())
+
+
 def unique(pairs):
     obj = dict(pairs)
     require(len(obj) == len(pairs), "hooks.json 中存在重复键，停止写入。")
@@ -263,20 +301,39 @@ def digest(data):
 def hooks(action):
     directory(CODEX)
     optional = action in ("prompts", "prompts-rollback")
-    events = PROMPT_EVENTS if optional else tuple(EVENTS.values())
+    approvals = action in ("approvals", "approvals-rollback")
+    events = (
+        ("PermissionRequest",)
+        if approvals
+        else PROMPT_EVENTS
+        if optional
+        else tuple(EVENTS.values())
+    )
     extra_backup = CODEX / "agentnote-prompts.backup.json"
-    path = extra_backup if optional else BACKUP
+    approval_backup = CODEX / "agentnote-approvals.backup.json"
+    path = approval_backup if approvals else extra_backup if optional else BACKUP
     fd = os.open(CODEX / ".agentnote-hooks.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+b") as fp:
         fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
         raw = read(HOOKS)
         backup = read(path)
-        if not optional and read(extra_backup) is not None:
-            if action == "install" and all(group(e) in parse(raw)["hooks"][e] for e in events):
+        other = read(extra_backup if approvals else approval_backup)
+        if not (optional or approvals) and (read(extra_backup) is not None or other is not None):
+            existing = parse(raw)["hooks"]
+            if (
+                action == "install"
+                and group("Stop") in existing["Stop"]
+                and (
+                    approval_installed(existing)
+                    or group("PermissionRequest") in existing["PermissionRequest"]
+                )
+            ):
                 print("原有两条 Hook 已安装。")
                 return
-            raise AgentNoteError("请先执行 hooks prompts-rollback 还原附加 Hook。")
-        if action in ("rollback", "prompts-rollback"):
+            raise AgentNoteError(
+                "请按安装逆序先执行 hooks approvals-rollback 或 hooks prompts-rollback。"
+            )
+        if action in ("rollback", "prompts-rollback", "approvals-rollback"):
             if backup is None:
                 print("无需回滚。")
                 return
@@ -289,8 +346,17 @@ def hooks(action):
             )
             if raw != before:
                 require(
-                    digest(raw) == saved["after"], "hooks.json 后续有修改，保留备份，请手动合并。"
+                    digest(raw) == saved["after"],
+                    "hooks.json 后续有修改，保留备份。请按安装逆序回退附加 Hook 或手动合并。",
                 )
+            if approvals:
+                print("将恢复普通权限提醒，并清除此客户端所有项目的手机审批授权。其他授权不变。")
+                # Cached Codex sessions can still run the old command. Revoke
+                # its capability before replacing the file, including on retry.
+                with mobile_db() as db:
+                    if db is not None:
+                        db.execute("DELETE FROM approval_grants")
+            if raw != before:
                 if before is None:
                     HOOKS.unlink()
                 else:
@@ -304,32 +370,41 @@ def hooks(action):
         configuration()
         obj = parse(raw)
         entries = obj["hooks"]
-        if optional:
+        if optional or approvals:
             require(
                 any(
-                    isinstance(h, dict) and h.get("command") == group("Stop")["hooks"][0]["command"]
-                    for g in entries["Stop"]
-                    if isinstance(g, dict) and isinstance(g.get("hooks"), list)
-                    for h in g.get("hooks", [])
+                    h.get("command") == group("Stop")["hooks"][0]["command"]
+                    for h in handlers(entries, "Stop")
                 ),
                 "请先安装原有 Stop 和 PermissionRequest 两条 Hook。",
             )
         for event in events:
             require(isinstance(entries.setdefault(event, []), list), "原有事件组结构异常。")
         if backup is not None:
+            # An optional hook can be the lower layer of two valid snapshots.
+            after = json.loads(backup)["after"]
+            if other is not None and json.loads(other)["before"] == after:
+                after = json.loads(other)["after"]
             require(
-                json.loads(backup)["after"] == digest(raw)
-                and all(group(e) in entries[e] for e in events),
+                after == digest(raw)
+                and (
+                    approval_installed(entries)
+                    if approvals
+                    else all(group(e) in entries[e] for e in events)
+                ),
                 "有未还原的备份或已有改动，请核对 hooks.json 和对应备份。",
             )
             print("已安装", "、".join(events))
             return
-        for event in events:
-            require(
-                "agentnote_hook.py" not in json.dumps(entries[event]).lower(),
-                "检测到已有 AgentNote Hook，未重复添加。",
-            )
-            entries[event].append(group(event))
+        if approvals:
+            install_approval(entries)
+        else:
+            for event in events:
+                require(
+                    "agentnote_hook.py" not in json.dumps(entries[event]).lower(),
+                    "检测到已有 AgentNote Hook，未重复添加。",
+                )
+                entries[event].append(group(event))
         after = encode(obj)
         info = {
             "raw": None if raw is None else base64.b64encode(raw).decode("ascii"),
@@ -345,6 +420,11 @@ def hooks(action):
         print("请重启 Codex CLI，在 /hooks 中核对并信任", "、".join(events))
         if optional:
             print("仅为已授权项目报告任务状态。电脑提示词还需在具体目录运行 mobile prompts on。")
+        if approvals:
+            print("仅已在项目中通过 anc manage 的 A 单独授权的目录可以申请手机审批。")
+            print(
+                "执行 hooks approvals-rollback 将还原普通提醒并清除本客户端所有项目的手机审批授权。"
+            )
 
 
 def project_list(db, profile):
@@ -362,6 +442,7 @@ def project_list(db, profile):
         mode += "，恢复原会话" + CREATE_LABELS[row["resume_access"]]
         if row["resume_node"]:
             mode += f"（节点 {row['resume_node']}）"
+        mode += "，手机审批已授权" if row["approval_epoch"] else "，手机审批关闭"
         print(row["project"], mode, row["cwd"])
 
 
@@ -545,6 +626,7 @@ PERMISSIONS = {
     "media": "图片和 PDF",
     "create": "新建对话",
     "resume": "恢复原会话",
+    "approval": "手机审批（单次）",
 }
 CREATE_LABELS = {None: "关闭", "readonly": "只读", "workspace": "项目写入"}
 
@@ -561,22 +643,27 @@ def permission_settings(row):
         media=bool(row and row["media_epoch"]),
         create=row and row["access"],
         resume=row and row["resume_access"],
+        approval=bool(row and row["approval_epoch"]),
     )
 
 
 def toggle_permission(settings, number):
-    field = tuple(PERMISSIONS)[(int(number) or 10) - 1]
+    field = "approval" if number == "a" else tuple(PERMISSIONS)[(int(number) or 10) - 1]
     if field == "sync" and settings["sync"]:
         settings.update(permission_settings(None))
     elif field != "sync" and not settings["sync"]:
         print("请先用 1 开启同步全文。")
-    elif field in ("steer", "inherit", "create", "resume") and not settings["reply"]:
+    elif field in ("steer", "inherit", "create", "resume", "approval") and not settings["reply"]:
         print("请先用 4 开启手机追问。")
+    elif field == "approval" and not settings["inherit"]:
+        print("手机审批需要先用 6 明确开启继承电脑权限。")
     elif field == "reply" and settings["reply"]:
-        settings.update(reply=False, steer=False, inherit=False, create=None, resume=None)
+        settings.update(
+            reply=False, steer=False, inherit=False, create=None, resume=None, approval=False
+        )
     elif field == "inherit" and settings["inherit"]:
         # Never turn a signed create grant into an unsigned one implicitly.
-        settings.update(inherit=False, create=None, resume=None)
+        settings.update(inherit=False, create=None, resume=None, approval=False)
     elif field in ("create", "resume"):
         modes = [None, "readonly"]
         if settings["inherit"]:
@@ -639,7 +726,16 @@ def review_permissions(cfg, name, cwd, old, new, rotate):
         confirm = "INHERIT"
     if any(new[k] == "workspace" and old[k] != "workspace" for k in ("create", "resume")):
         confirm = "WRITE"
-    return input(f"应用以上变更请输入 {confirm}，其他输入取消  ") == confirm
+    if input(f"应用以上变更请输入 {confirm}，其他输入取消  ") != confirm:
+        return False
+    if new["approval"] and not old["approval"]:
+        print(f"再次确认手机审批 · {name} · 仅限 {cwd!r} · 同步至 {cfg[0]}")
+        print("审批时会向云端发送命令或补丁原文，可能包含密钥和敏感数据，服务器管理员可读取。")
+        print("持有项目验证码的手机可人工批准单次操作，包括在沙箱外执行命令。只对可信项目开启。")
+        return (
+            input("接受以上风险并授权手机审批请输入 APPROVE，其他输入取消全部变更  ") == "APPROVE"
+        )
+    return True
 
 
 def add_create_grant(db, profile, scope, access):
@@ -676,7 +772,7 @@ def write_permissions(db, profile, cwd, name, row, old, new, rotate):
             (new["reply"], new["steer"], scope),
         )
     # Keep untouched epochs, pending prompts and file references intact.
-    for field in ("prompt", "progress", "history", "media", "create", "resume"):
+    for field in ("prompt", "progress", "history", "media", "create", "resume", "approval"):
         if old[field] == new[field]:
             continue
         if old[field]:
@@ -710,6 +806,10 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
     require(
         "workspace" not in (new["create"], new["resume"]) or new["inherit"],
         "项目写入需要先明确授权继承电脑权限。",
+    )
+    require(
+        not new["approval"] or (new["sync"] and new["reply"] and new["inherit"]),
+        "手机审批需要同步全文、手机追问和继承电脑权限。",
     )
     rotate = old["sync"] and (
         new["inherit"] != old["inherit"] or (old["reply"] and not new["reply"])
@@ -747,6 +847,10 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
     print("已保存本机授权。已上传内容不受影响。")
     if new["inherit"] and not old["inherit"]:
         print("请在管理菜单按 K 查看项目验证码。仅在自己的手机输入，勿发给 Codex 或他人。")
+    if new["approval"] and not old["approval"]:
+        print(
+            "手机审批需要另行安装同步 Hook。运行 agentnote-client hooks approvals 后重启 Codex，在 /hooks 核对并信任。"
+        )
     return True
 
 
@@ -787,10 +891,12 @@ def manage_permissions(mode=None):
             print(f"\n手机授权 · {cfg[2]} / {name} · {cfg[0]}\n仅限 {cwd!r}")
             for i, (field, title) in enumerate(PERMISSIONS.items(), 1):
                 marker = "*" if old[field] != new[field] else " "
-                print(f"{marker}{i % 10}  {permission_label(field, new[field])}  {title}")
+                key = "A" if field == "approval" else i % 10
+                print(f"{marker}{key}  {permission_label(field, new[field])}  {title}")
             if old["resume"]:
                 print(f"已授权恢复节点 {row['resume_node']}，本机 {node_label()}。")
             print("9 和 0 需开启追问，可切换关闭 / 只读。开启 6 后可选项目写入。")
+            print("A 需开启 4 和 6，并单独安装和信任同步审批 Hook。")
             print("T 切换项目   P 预设   D 本机诊断   K 显示验证码")
             action = input("数字多选  * 未保存   S 保存   R 重置   Q 退出不保存  ").strip().lower()
             if action == "q":
@@ -811,7 +917,9 @@ def manage_permissions(mode=None):
                     )
             elif action == "d":
                 bridge_control()
-                start_hooks(new["prompt"] or new["progress"])
+                start_hooks(new["prompt"] or new["progress"], approvals=new["approval"])
+            elif action == "a":
+                toggle_permission(new, action)
             elif action in ("t", "k") and old != new:
                 print("请先保存或按 R 重置更改。")
             elif action == "t":
@@ -2317,7 +2425,7 @@ def original_thread(info, row):
     )
 
 
-def saved_threads(agent, row):
+def saved_threads(agent, row, *, connecting=None):
     # Rebuild the mapping locally on demand. The server never supplies a path,
     # Codex ID or cursor and cannot select a thread outside this exact grant.
     seen = set()
@@ -2335,7 +2443,10 @@ def saved_threads(agent, row):
         ):
             if original_thread(info, row) and info["id"] not in seen:
                 seen.add(info["id"])
-                yield session_key(row["scope"], info["id"]), info
+                session = session_key(row["scope"], info["id"])
+                if session == connecting and (archived or info.get("archived")):
+                    raise HistoryError("connect_archived")
+                yield session, info
 
 
 def discovery_label(value):
@@ -2412,14 +2523,17 @@ def history_text(items, prompts):
     return result
 
 
-def saved_thread(agent, row, wanted):
-    thread = next((info["id"] for key, info in saved_threads(agent, row) if key == wanted), None)
+def saved_thread(agent, row, wanted, *, connect=False):
+    candidates = saved_threads(agent, row, connecting=wanted if connect else None)
+    thread = next((info["id"] for key, info in candidates if key == wanted), None)
     if not thread:
         raise HistoryError("not_found")
     with history_step("read"):
         info = agent.call("thread/read", threadId=thread, includeTurns=False)["thread"]
     if not original_thread(info, row) or info["id"] != thread:
         raise HistoryError("changed")
+    if connect and info.get("archived"):
+        raise HistoryError("connect_archived")
     return info
 
 
@@ -2582,11 +2696,96 @@ def resolve_receipt(cfg, task, recovered_id=None):
     return match
 
 
+def history_generation(row, resume_epoch):
+    # Include reply and resume consent without adding fields to the legacy
+    # claim. Changing either invalidates a connection queued before the change.
+    material = row["history_epoch"] + (row["epoch"] or "")
+    if row["reply"]:
+        material += ":reply:" + (resume_epoch or "")
+    return digest(material.encode())[:32]
+
+
+def connection_slot(db, cfg, task):
+    """Compare local consent and the parent before staging and committing."""
+    if configuration() != cfg:
+        raise HistoryError("access")
+    row = management_row(db, profile_id(cfg), task["cwd"])
+    if (
+        not row
+        or not row["reply"]
+        or row["scope"] != task["scope"]
+        or not row["history_epoch"]
+        or history_generation(row, row["resume_epoch"]) != task["generation"]
+    ):
+        raise HistoryError("access")
+    if db.execute(
+        """SELECT 1 FROM desktop_runs WHERE session=:session
+           UNION ALL SELECT 1 FROM recovery_receipts WHERE session=:session
+           UNION ALL SELECT 1 FROM tracking JOIN runs USING(id) WHERE session=:session""",
+        dict(session=task["session"]),
+    ).fetchone():
+        raise HistoryError("connect_busy")
+    old = db.execute("SELECT * FROM bindings WHERE session=?", (task["session"],)).fetchone()
+    if old and (old["scope"] != task["scope"] or old["thread"] != task["thread"]):
+        raise HistoryError("connect_changed")
+    guard = db.execute("SELECT * FROM resume_checks WHERE session=?", (task["session"],)).fetchone()
+    if guard and (
+        not old
+        or guard["parent"] != old["mid"]
+        or not resume_allowed(row)
+        or guard["epoch"] != row["resume_epoch"]
+    ):
+        raise HistoryError("connect_resume")
+    return row, old["mid"] if old else None
+
+
+def confirm_connection(cfg, task, receipt=None):
+    # The process may have stopped between cloud commit and local promotion.
+    # A status probe can only confirm this reservation, never replay the request.
+    if receipt is None:
+        receipt = post(cfg, dict(action="history_connect_status", id=task["id"], source=cfg[2]))
+    require(
+        receipt.get("ok") is True and receipt.get("connected_id", "") in (None, task["id"]),
+        "无法确认连接回执。",
+    )
+    with mobile_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("DELETE FROM connection_receipts WHERE id=?", (task["id"],)).rowcount:
+            return
+        if not receipt["connected_id"]:
+            return
+        try:
+            _, prior = connection_slot(db, cfg, task)
+        except HistoryError:
+            return
+        if prior != task["prior"]:
+            return
+        # Preserve a pending cold-resume cap. Reject a delayed Stop already
+        # represented by this anchor, but never authorize its attachments.
+        stamp = int(time.time())
+        for mid in (prior, stop_id(cfg, task["thread"], task["turn"])):
+            if mid:
+                db.execute(
+                    "INSERT OR IGNORE INTO delivered_turns VALUES(?,?,?,?)",
+                    (task["scope"], task["session"], mid, stamp),
+                )
+        db.execute(
+            "UPDATE resume_checks SET parent=? WHERE session=?",
+            (task["id"], task["session"]),
+        )
+        db.execute(
+            """INSERT OR REPLACE INTO bindings(session,scope,thread,turn,mid,updated)
+               VALUES(:session,:scope,:thread,:turn,:id,:stamp)""",
+            dict(task, stamp=stamp),
+        )
+
+
 class HistoryUpload:
     """One phone request. Recheck the original grants before every upload."""
 
-    def __init__(self, cfg, row, job):
+    def __init__(self, cfg, row, job, generation):
         self.cfg, self.row, self.job = cfg, row, job
+        self.generation = generation
         self.budget = 12
         self.tick = time.monotonic()
         self.check_at = 0
@@ -2597,7 +2796,7 @@ class HistoryUpload:
                 policy = desktop_policy(self.cfg, self.row)
             if not (
                 policy.get("sync") is True
-                and (self.job["kind"] != "recover" or allowed(self.row, policy)[1])
+                and (self.job["kind"] not in ("recover", "connect") or allowed(self.row, policy)[1])
                 and (
                     self.job.get("prompts") is not True
                     or (
@@ -2607,7 +2806,7 @@ class HistoryUpload:
                     )
                 )
             ):
-                raise HistoryError("access")
+                raise HistoryError("connect_access" if self.job["kind"] == "connect" else "access")
             self.check_at = time.monotonic() + 12
         with history_step("access"):
             if configuration() != self.cfg or self.row != grant(self.cfg, self.row["cwd"]):
@@ -2651,6 +2850,84 @@ class HistoryUpload:
                 used += size
         if batch:
             self.send("history_batch", **{key: batch})
+
+    def connect(self, agent):
+        """Prepare an independent composer. No thread/resume or model calls here."""
+        cfg, row, job = self.cfg, self.row, self.job
+        session = job.get("session")
+        if (
+            not isinstance(session, str)
+            or not re.fullmatch("[0-9a-f]{64}", session)
+            or not valid_job_id({"id": job.get("latest_id")})
+            or job.get("prompts")
+            or set(job) - {"id", "project", "kind", "session", "prompts", "latest_id", "limit"}
+        ):
+            raise HistoryError("connect_changed")
+
+        info = saved_thread(agent, row, session, connect=True)
+        agent.thread = info["id"]
+        task = dict(
+            id=job["id"],
+            cwd=row["cwd"],
+            scope=row["scope"],
+            session=session,
+            thread=agent.thread,
+            generation=self.generation,
+            stamp=int(time.time()),
+        )
+        with mobile_db() as db:
+            project, task["prior"] = connection_slot(db, cfg, task)
+
+        def check_idle(info):
+            state = info.get("status") or {}
+            if state.get("activeFlags") or state.get("type") not in ("idle", "notLoaded"):
+                raise HistoryError("connect_busy")
+            if state["type"] == "notLoaded" and not resume_allowed(project):
+                raise HistoryError("connect_resume")
+            agent.check_thread(info, project, allow_saved=True)
+
+        check_idle(info)
+        turn = agent.latest_turn("summary")
+        if turn.get("status") != "completed":
+            raise HistoryError("connect_latest")
+        if not history_text(turn["items"], False):
+            raise HistoryError("no_answer")
+        task["turn"] = turn["id"]
+        data = dict(
+            source=cfg[2],
+            latest_id=stop_id(cfg, agent.thread, task["turn"]),
+            permission_mode=permission_mode(row),
+        )
+        if row["project_key"]:
+            data["key_id"] = digest(row["project_key"].encode())[:24]
+
+        self.check_at = 0
+        self.check()
+        check_idle(saved_thread(agent, row, session, connect=True))
+        with history_step("connect_latest"):
+            agent.check_latest(task)
+        with mobile_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            _, prior = connection_slot(db, cfg, task)
+            if (
+                prior != task["prior"]
+                or not db.execute(
+                    """INSERT OR IGNORE INTO connection_receipts
+                   VALUES(:id,:scope,:session,:thread,:turn,:prior,:generation,:stamp)""",
+                    task,
+                ).rowcount
+            ):
+                raise HistoryError("connect_changed")
+        try:
+            receipt = self.send("history_connect", **data)
+        except HistoryError as exc:
+            if exc.args[0] == "upload":
+                # Unknown outcome. Keep the reservation until the next status probe.
+                return
+            with mobile_db() as db:
+                db.execute("DELETE FROM connection_receipts WHERE id=?", (task["id"],))
+            raise
+        confirm_connection(cfg, task, receipt)
 
     def recover(self, agent):
         cfg, row, job = self.cfg, self.row, self.job
@@ -2740,6 +3017,9 @@ class HistoryUpload:
             if self.job["kind"] == "recover":
                 with history_step("turns"):
                     return self.recover(agent)
+            if self.job["kind"] == "connect":
+                with history_step("connect_changed"):
+                    return self.connect(agent)
             if self.job["kind"] == "discover":
                 with history_step("list"):
                     entries = discover_history(
@@ -2765,7 +3045,20 @@ def history_once(cfg):
             ).fetchone()
         ):
             return
+        db.execute("BEGIN")
         rows = {row["project"]: row for row in project_rows(db, profile, history=True)}
+        resumes = dict(
+            db.execute(
+                """SELECT scope,resume_epoch FROM resume_grants JOIN projects USING(scope)
+               WHERE profile=?""",
+                (profile,),
+            )
+        )
+        connections = db.execute(
+            """SELECT a.*,p.cwd FROM connection_receipts a JOIN projects p USING(scope)
+               WHERE p.profile=? AND p.reply=1 LIMIT 8""",
+            (profile,),
+        ).fetchall()
         receipts = db.execute(
             """SELECT a.*,p.project,b.thread FROM recovery_receipts a
                JOIN projects p USING(scope) JOIN bindings b USING(scope,session)
@@ -2773,6 +3066,16 @@ def history_once(cfg):
             (profile,),
         ).fetchall()
     require(configuration() == cfg, "配置已变化，请核对后重启桥接。")
+    for task in connections:
+        # Jobs expire after an hour. A downgraded server may not understand
+        # the receipt probe. It must not prevent unrelated history requests.
+        if task["stamp"] <= int(time.time()) - 3600:
+            confirm_connection(cfg, task, {"ok": True, "connected_id": None})
+            continue
+        try:
+            confirm_connection(cfg, task)
+        except BRIDGE_ERRORS:
+            continue
     for task in receipts:
         resolve_receipt(cfg, task)
     # An off-on cycle, even entirely between polls, invalidates requests from
@@ -2781,7 +3084,7 @@ def history_once(cfg):
         dict(
             project=label,
             prompts=bool(row["epoch"]),
-            generation=digest((row["history_epoch"] + (row["epoch"] or "")).encode())[:32],
+            generation=history_generation(row, resumes.get(row["scope"])),
         )
         for label, row in rows.items()
     ]
@@ -2801,12 +3104,12 @@ def history_once(cfg):
         row = rows.get(job.get("project"))
         require(
             row is not None
-            and job.get("kind") in ("discover", "sync", "recover")
+            and job.get("kind") in ("discover", "sync", "recover", "connect")
             and type(job.get("prompts", False)) is bool,
             "未授权该历史请求。",
         )
         with keep_alive(cfg[0]):
-            HistoryUpload(cfg, row, job).run()
+            HistoryUpload(cfg, row, job, history_generation(row, resumes.get(row["scope"]))).run()
     except Exception as exc:
         # Report only our own fixed codes, never free-form exception text.
         code = exc.args[0] if isinstance(exc, HistoryError) else "unknown"
@@ -3259,7 +3562,14 @@ class BridgeWorkers:
         # receipt is being reconciled. Leave its next question queued.
         with mobile_db() as db:
             blocked = (
-                {r[0] for r in db.execute("SELECT session FROM recovery_receipts")} if db else set()
+                {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT session FROM recovery_receipts UNION ALL SELECT session FROM connection_receipts"
+                    )
+                }
+                if db
+                else set()
             )
         current = bindings(self.cfg)
         pending = pending_tasks(self.cfg)
@@ -3797,7 +4107,7 @@ def authorize_start(cfg, cwd, name):
     print(key, flush=True)
 
 
-def start_hooks(prompts):
+def start_hooks(prompts, *, approvals=False):
     # Registration is not proof of trust. Preserve existing Codex choices and
     # point to the appropriate installer only when the expected command is absent.
     try:
@@ -3822,6 +4132,8 @@ def start_hooks(prompts):
         print(f"未检测到此客户端的 Stop，自动同步回答需要安装并信任 Hook。可运行 {cmd} install")
     if prompts and not all(installed(e) for e in PROMPT_EVENTS):
         print(f"同步电脑输入需要附加 Hook，请在安装 Stop 后运行 {cmd} prompts")
+    if approvals and not approval_installed(entries):
+        print(f"手机审批需要同步 Hook，请在安装普通权限提醒后运行 {cmd} approvals")
     print("请在 Codex /hooks 核对并信任所需命令。")
 
 
@@ -3853,8 +4165,14 @@ def start():
     with mobile_db() as db:
         old = project_row(db, profile, str(cwd)) if db is not None else None
         name = old["project"] if old else project_name(cwd, db, profile)
+        approvals = bool(
+            old
+            and db.execute(
+                "SELECT 1 FROM approval_grants WHERE scope=?", (old["scope"],)
+            ).fetchone()
+        )
     print(f"当前项目「{name}」 · 仅限 {str(cwd)!r} · 同步至 {cfg[0]}。")
-    start_hooks(old is None or bool(old["epoch"]))
+    start_hooks(old is None or bool(old["epoch"]), approvals=approvals)
     if old is None:
         print("将公开项目简称，同步最终回答和电脑输入（每轮最多 4000 字，可能实时上传）。")
         print("手机可按需查找标题和提问预览、读取历史问答，包括以前未上传或已从云端删除的输入。")
@@ -3894,7 +4212,15 @@ def main():
     for cmd in ("configure", "pair", "register", "status"):
         commands.add_parser(cmd)
     commands.add_parser("hooks").add_argument(
-        "action", choices=["install", "rollback", "prompts", "prompts-rollback"]
+        "action",
+        choices=[
+            "install",
+            "rollback",
+            "prompts",
+            "prompts-rollback",
+            "approvals",
+            "approvals-rollback",
+        ],
     )
     commands.add_parser("test").add_argument("kind", choices=list(EVENTS))
     mobile = commands.add_parser("mobile", help="当前目录的手机同步授权")
@@ -3969,6 +4295,7 @@ def main():
         entries = parse(read(HOOKS))["hooks"]
         for event in (*EVENTS.values(), *PROMPT_EVENTS):
             print(event, "配置数 =", entries.get(event, []).count(group(event)))
+        print("PermissionRequest 手机审批已安装 =", approval_installed(entries))
         print("仅核对本机文件，信任和启用状态请在 /hooks 查看。")
     else:
         event = EVENTS[args.kind]

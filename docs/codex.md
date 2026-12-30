@@ -71,7 +71,7 @@ codex mcp list
 重启 Codex CLI，输入 `/hooks`，检查命令是否指向当前虚拟环境以及本仓库的 `client/agentnote_hook.py`。核对后只信任新增的两条命令。其他通知工具有独立开关。详见 [Codex Hooks 官方说明](https://developers.openai.com/codex/hooks/)。
 
 - **Stop** 表示本轮回复结束，不保证后台任务已经完成。
-- **PermissionRequest** 只发送提醒，仍需在原 Codex 界面确认操作。手机无法审批命令。
+- **PermissionRequest** 默认只发送提醒。需要在手机处理命令或补丁时，另行配置[单次手机审批](mobile-client.md#单次手机审批)。
 - 未授权的项目中，Hook 发送设备简称、消息编号和固定提示，省略工作路径、命令、工具输入和对话内容。服务端决定是否入箱、是否推送。若希望停止 Hook 联网，请在 `/hooks` 禁用对应项。
 - 这些通知按尽力送达处理。连不上服务或提前结束 Codex 会话时可能丢失，不会替你作出决定。
 

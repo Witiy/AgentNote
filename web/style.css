@@ -1904,6 +1904,47 @@ main:has(#inbox.chatting:not([hidden])) {
 .chat-notice p {
   width: 100%;
 }
+.approval-card > button {
+  background: #fff;
+  color: #864b07;
+  border-color: #efd5ac;
+  width: 100%;
+  font-size: 15px;
+}
+.approval-clock {
+  color: #864b07;
+  background: #fff3de;
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.approval-review > p {
+  line-height: 1.6;
+  font-size: 15px;
+  white-space: pre-wrap;
+  margin-top: 9px;
+}
+.approval-review .history-command {
+  line-height: 1.55;
+  font-variant-ligatures: none;
+  tab-size: 4;
+  overflow-wrap: anywhere;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+.approval-review .context-note {
+  background: #fff6e6;
+  color: #784513;
+  margin: 12px 0;
+}
+.approval-review .context-note svg {
+  color: inherit;
+}
+.approval-confirm {
+  font-weight: 600;
+  text-align: center;
+}
 #jumpLatest {
   position: sticky;
   z-index: 2;
@@ -1976,7 +2017,7 @@ main:has(#inbox.chatting:not([hidden])) {
 body:has(#inbox.chatting:not([hidden]) #composer) #message {
   bottom: var(--compose-height, calc(112px + env(safe-area-inset-bottom)));
 }
-#composer :is(.recover-turn, .retry-turn) {
+#composer :is(.recover-turn, .retry-turn, .connect-turn) {
   display: flex;
   width: 100%;
   justify-content: center;
@@ -1988,6 +2029,18 @@ body:has(#inbox.chatting:not([hidden]) #composer) #message {
   font-size: 16px;
   border-radius: 15px;
   min-height: 46px;
+}
+.history-connected {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  color: var(--green);
+  font-size: 13px;
+}
+.history-connected svg {
+  width: 17px;
+  height: 17px;
 }
 #composer .recover-hint {
   text-align: center;
@@ -2834,6 +2887,31 @@ body:has(#historyDialog[open]) {
   color: var(--muted);
   font-size: 13px;
   padding: 12px;
+}
+.media-tally {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+  color: var(--green);
+  font-weight: 600;
+}
+.media-note progress {
+  display: block;
+  width: 100%;
+  margin: 8px 0 6px;
+  height: 6px;
+  border: none;
+  border-radius: 6px;
+  overflow: hidden;
+  accent-color: var(--green);
+  background: var(--mint);
+}
+.media-note progress::-webkit-progress-bar {
+  background: var(--mint);
+}
+.media-note progress::-webkit-progress-value {
+  background: var(--green);
 }
 .media-preview {
   display: grid;

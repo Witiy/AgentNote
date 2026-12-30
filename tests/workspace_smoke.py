@@ -775,6 +775,313 @@ def retry_loopback(page, origin, tokens, http):
     assert page.locator(".user-message").all_text_contents() == [text, text, next_job["text"]]
 
 
+def connect_history_loopback(page, origin, tokens, http, output=None):
+    """Imported text stays read-only. Only the separate verified anchor can accept a new turn."""
+    errors, connects = [], []
+    page.set_default_timeout(8500)
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    source, project, session = "实验室服务器", "图表分析", uuid4().hex
+    scope = dict(device="owner", source=source, project=project)
+
+    def send(action, **body):
+        return post_api(http, origin, "messages", tokens["agent"], action=action, **body)
+
+    def claim():
+        return send("history_claim", source=source, projects=[dict(project=project, prompts=True)])[
+            "job"
+        ]
+
+    def request(kind, **options):
+        result = post_api(
+            http,
+            origin,
+            "preferences",
+            tokens["phone"],
+            action="history_request",
+            kind=kind,
+            **scope,
+            **options,
+        )
+        assert claim()["id"] == result["id"]
+        return result["id"]
+
+    def snap(name):
+        check_widths(page)
+        if output:
+            output.mkdir(parents=True, exist_ok=True)
+            page.evaluate("document.fonts.ready")
+            page.screenshot(path=output / f"v094-{name}.png")
+
+    def capture(req):
+        if req.method == "POST" and req.url.endswith("/preferences"):
+            if req.post_data_json.get("action") == "history_request":
+                connects.append(req.post_data_json)
+
+    def legacy(route):
+        result = route.fetch()
+        data = result.json()
+        data.pop("history_connect", None)
+        route.fulfill(response=result, json=data)
+
+    assert claim() is None
+    past = SECONDS - 14 * 86400
+    discovery = request("discover")
+    send(
+        "history_batch",
+        id=discovery,
+        entries=[dict(id=str(uuid4()), session=session, updated=past)],
+    )
+    send("history_finish", id=discovery, status="completed")
+    sync_id = request("sync", session=session, prompts=True)
+    latest = str(uuid4())
+    send(
+        "history_batch",
+        id=sync_id,
+        turns=[
+            dict(
+                id=latest,
+                created_at=past,
+                desktop_prompt="组会汇报怎么展示模型对比结果？",
+                full_text=(
+                    "## 模型对比与结果展示\n\n"
+                    "建议用一页展示整体表现，另一页解释各组之间的差异。\n\n"
+                    "**第一页 · 整体表现**\n\n"
+                    "- 左侧放三种模型的准确率对比图。\n"
+                    "- 右侧用表格列出各项指标，保留两位小数。\n\n"
+                    "**第二页 · 分组结果**\n\n"
+                    "各组使用相同的坐标范围和配色，便于直接比较。"
+                ),
+            )
+        ],
+    )
+    send("history_finish", id=sync_id, status="completed")
+    presence = dict(source=source, node="b" * 12, daemon=True, sessions={})
+    assert send("claim", sessions=[], presence=presence)["job"] is None
+    page.on("request", capture)
+    page.route("**/api/inbox*", legacy)
+    page.goto(origin)
+    page.fill("#token", tokens["phone"])
+    page.click("#loginSubmit")
+    page.click("#deviceRows .device-row")
+    page.click("#projectRows .project-row")
+    page.click("#sessionRows .session-row")
+    page.wait_for_selector("#cards .source-history")
+    assert "仅可查看" in page.inner_text("#composer")
+    assert not page.locator("#composer button, #composer textarea").count()
+    title = "模型对比结果 · 汇报排版"
+    post_api(
+        http,
+        origin,
+        "preferences",
+        tokens["phone"],
+        action="organize",
+        id=page.evaluate("thread.info.id"),
+        title=title,
+    )
+    page.unroute("**/api/inbox*", legacy)
+    page.evaluate("sync()")
+    action = page.get_by_role("button", name="连接原会话", exact=True)
+    action.wait_for()
+    assert not connects and not page.locator("#composer textarea").count()
+    snap("connect")
+
+    def connect():
+        with page.expect_response(
+            lambda r: (
+                r.url.endswith("/preferences")
+                and r.request.post_data_json.get("action") == "history_request"
+            )
+        ) as issued:
+            action.click()
+        job = claim()
+        assert job["kind"] == "connect" and job["id"] == issued.value.json()["id"]
+        assert job["latest_id"] == latest
+        assert connects[-1] == dict(
+            action="history_request", kind="connect", session=session, latest_id=latest, **scope
+        )
+        return job["id"]
+
+    failed = connect()
+    send("history_finish", id=failed, status="failed", error="connect_latest")
+    page.wait_for_selector("#historyError:visible")
+    assert "同步" in page.inner_text("#historyError")
+    assert not page.locator("#composer textarea").count()
+    page.click("#historyClose")
+    linked = connect()
+    page.click("#historyClose")
+    action.click()
+    page.wait_for_selector(".history-progress")
+    assert len(connects) == 2 and claim() is None
+    presence["sessions"][session] = "loaded"
+    assert send("claim", sessions=[session], presence=presence)["job"] is None
+    send("history_connect", source=source, id=linked, latest_id=latest, permission_mode="readonly")
+    page.wait_for_selector("#historyDialog", state="hidden")
+    page.wait_for_selector("#composer textarea")
+    assert page.inner_text("#threadName") == title
+    assert not page.input_value("#composer textarea") and action.count() == 0
+    assert page.locator("#cards .source-history").count() == 1
+    assert page.locator("#cards .author").count() == 1
+    assert page.locator("#cards .history-connected").count() == 1
+    assert send("claim", sessions=[session])["job"] is None
+    snap("connected")
+    question = "请列出要展示的指标。"
+    page.fill("#composer textarea", question)
+    page.click("#composer .solid")
+    page.wait_for_selector(".user-status.queued")
+    job = send("claim", sessions=[session])["job"]
+    assert job["text"] == question and job["parent_id"] == linked
+    assert not errors, errors
+    page.close()
+
+
+def approvals_loopback(page, origin, tokens, http, output=None):
+    """Explicit single-operation signatures. No approvals from plain text or stale requests."""
+    source, project, session = "实验室服务器", "图表分析", uuid4().hex
+    errors, decisions = [], []
+    page.set_default_timeout(8500)
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+    def capture(req):
+        if req.method == "POST" and req.url.endswith("/preferences"):
+            if req.post_data_json.get("action") == "approval_decide":
+                decisions.append(req.post_data_json)
+
+    def send(**body):
+        return post_api(http, origin, "messages", tokens["agent"], source=source, **body)
+
+    def request(tool, command, reason, push=False):
+        mid = str(uuid4())
+        assert (
+            send(
+                action="approval_request",
+                id=mid,
+                project=project,
+                session=session,
+                tool=tool,
+                command=command,
+                reason=reason,
+                key_id=INHERIT["key_id"],
+            )["state"]
+            == "waiting"
+        )
+        if push:
+            page.evaluate("(id) => { location.hash = id }", mid)
+        else:
+            page.evaluate("sync()")
+        page.locator(f'.turn[data-id="{mid}"] .approval-card button').click()
+        assert page.text_content(".approval-review pre") == command
+        assert page.locator(".approval-review pre *").count() == 0
+        assert reason in page.inner_text(".approval-review")
+        assert "沙箱" in page.inner_text(".approval-review")
+        return mid
+
+    def snap(name):
+        check_widths(page)
+        if output:
+            output.mkdir(parents=True, exist_ok=True)
+            page.evaluate("document.fonts.ready")
+            page.screenshot(path=output / f"v094-{name}.png")
+
+    def verify(mid, tool, command, reason, decision, count):
+        payload = json.dumps(
+            ["agentnote.approval.v1", mid, session, project, tool, command, reason, decision],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+        proof = hmac.digest(CODE.encode(), payload, "sha256").hex()
+        assert decisions[-1] == dict(
+            action="approval_decide", id=mid, decision=decision, proof=proof
+        )
+        assert len(decisions) == count
+        assert send(action="approval_poll", id=mid) == dict(
+            state="decided", decision=decision, proof=proof
+        )
+        send(action="approval_close", id=mid, handled=True)
+        page.click("#historyClose")
+        page.evaluate("sync()")
+        card = page.locator(f'.turn[data-id="{mid}"] .approval-card')
+        assert "电脑已核验" in card.inner_text() and not card.locator("button").count()
+
+    page.on("request", capture)
+    send(
+        id=str(uuid4()),
+        kind="notify",
+        category="stop",
+        project=project,
+        session=session,
+        title="汇报图表",
+        body="汇报图表",
+        full_text="图表已整理，下一步导出 PDF。",
+        can_reply=True,
+        **INHERIT,
+    )
+    send(
+        id=str(uuid4()),
+        kind="notify",
+        category="permission",
+        project=project,
+        session=session,
+        title="权限申请",
+        body="这是上一版电脑端的权限通知。",
+    )
+    page.goto(origin)
+    page.fill("#token", tokens["phone"])
+    page.click("#loginSubmit")
+    page.click("#deviceRows .device-row")
+    page.click("#projectRows .project-row")
+    page.click("#sessionRows .session-row")
+    page.wait_for_selector("#cards .chat-notice")
+    assert not page.locator(".approval-card").count()
+
+    command = "python scripts/export_report.py --input figures --output reports/summary.pdf"
+    reason = "将本次汇报的图表合并成一份 PDF，保存到报告目录。"
+    mid = request("Bash", command, reason, push=True)
+    code = page.locator(".approval-review .project-verify input")
+    code.wait_for()
+    snap("approval")
+    page.get_by_role("button", name="仅允许这一次", exact=True).click()
+    confirm = page.get_by_role("button", name="确认允许一次", exact=True)
+    assert confirm.is_disabled()
+    code.fill("anp_" + "z" * 24)
+    confirm.click()
+    page.wait_for_selector("#historyError:visible")
+    assert not decisions
+    code.fill(CODE)
+    confirm.click()
+    page.wait_for_selector("#historyContent:has-text('已提交，等待电脑核验')")
+    verify(mid, "Bash", command, reason, "allow", 1)
+
+    patch = (
+        "*** Begin Patch\n*** Update File: report.md\n@@\n-草稿\n+<img src=x> 完成\n*** End Patch"
+    )
+    reason = "修改报告标题。"
+    mid = request("apply_patch", patch, reason)
+    assert not code.is_visible()
+    page.get_by_role("button", name="拒绝", exact=True).click()
+    assert len(decisions) == 1
+    page.get_by_role("button", name="确认拒绝", exact=True).click()
+    page.wait_for_selector("#historyContent:has-text('已提交，等待电脑核验')")
+    verify(mid, "apply_patch", patch, reason, "deny", 2)
+
+    mid = request("Bash", "ls -l figures", "核对文件名。")
+    page.get_by_role("button", name="仅允许这一次", exact=True).click()
+    send(action="approval_close", id=mid, handled=False)
+    page.evaluate("sync()")
+    page.wait_for_selector("#historyContent:has-text('核对')")
+    assert confirm.count() == 0 and len(decisions) == 2
+    page.click("#historyClose")
+
+    mid = request("Bash", "echo " + "a" * 5000, "长命令也应完整展示。")
+    check_widths(page)
+    page.get_by_role("button", name="仅允许这一次", exact=True).click()
+    page.evaluate("() => { taskClock += 121; tickTasks() }")
+    page.wait_for_selector("#historyContent:has-text('已过期')")
+    assert confirm.count() == 0 and len(decisions) == 2
+    send(action="approval_close", id=mid, handled=False)
+    assert not errors, errors
+    page.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screenshots", type=Path)
@@ -795,9 +1102,18 @@ def main():
             test(page, args.screenshots)
             page.close()
         loopback(browser.new_page(service_workers="block"), creation_loopback)
+        loopback(
+            browser.new_page(**phone),
+            lambda *args_: connect_history_loopback(*args_, output=args.screenshots),
+        )
+        loopback(
+            browser.new_page(**phone),
+            lambda *args_: approvals_loopback(*args_, output=args.screenshots),
+        )
         browser.close()
     print(
-        "PASS workspace, push routing, model choices, drafts, creation, Bridge status and safe retry"
+        "PASS workspace, push routing, model choices, drafts, creation, Bridge status, "
+        "safe retry, imported conversation connection and single-use approval"
     )
 
 

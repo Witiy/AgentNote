@@ -21,6 +21,7 @@
 | 追问、追加、心跳与断线恢复 | [Bridge](client/manage.py)、[服务端](server/app.py) | `test_bridge_tracking.py`、`test_mobile_client.py`、`test_history_recovery.py` |
 | 后台服务、恢复和重试 | [后台指南](docs/background.md)、[Bridge](client/manage.py)、[队列](server/app.py) | `test_background.py`、`test_resume_bridge.py`、`test_reply_retry.py`、`workspace_smoke.py` |
 | 历史、清理、账号隔离 | [数据层](server/database.py)、[请求模型](server/models.py)、[鉴权](server/access.py) | `test_history*.py`、`test_accounts.py`、`test_conversations.py`、`test_legacy_api.py` |
+| 连接导入对话和单次审批 | [本机 Hook](client/agentnote_hook.py)、[Bridge](client/manage.py)、[接口](docs/api.md) | `test_history_connect_client.py`、`test_history_server.py`、`test_approval*.py`、`workspace_smoke.py` |
 | 手机界面、公式和推送 | [页面](web/index.html)、[交互](web/app.js)、[样式](web/style.css)、[通知](web/sw.js) | `browser_smoke.py --conversations`，推送另看 [iPhone 指南](docs/iphone.md) |
 | 运行过程、图表与项目文件 | [Bridge](client/manage.py)、[Hook](client/agentnote_hook.py)、[接口](docs/api.md)、[阅读界面](web/app.js) | `test_progress.py`、`test_media.py`、`diagram_smoke.py`、`reader_smoke.py` |
 | 安装、更新、回退 | [发布清单](deploy/release.py)、[管理器](deploy/manager.py)、[升级指南](docs/upgrade.md) | `test_*update.py`、`test_manager.py`、`test_deploy.py`，代理改动可加 `https_smoke.py` |
@@ -28,7 +29,7 @@
 ## 保持这些行为
 
 - 权限按账号、设备和项目隔离。沿用原项目授权，新能力单独核对授权范围。禁止通过放宽目录、套接字校验或自动提权解决连接问题。
-- 新建必须单独按项目授权。不能把手机提交的路径、模型配置或原会话编号传给 Codex。新建丢失回执时只查状态。追问只进原会话。断线恢复、历史同步和找回答复不能重发问题。历史只读，迟到的事件不能覆盖新的续聊位置。保留去重、撤权、删除和并发测试。
+- 新建必须单独按项目授权。不能把手机提交的路径、模型配置或原会话编号传给 Codex。新建丢失回执时只查状态。追问只进原会话。断线恢复、历史同步和找回答复不能重发问题。历史只读，显式连接需单独核对原会话。审批仅限已验证的单次决定。迟到的事件不能覆盖新的续聊位置。保留去重、撤权、删除和并发测试。
 - 遵循 [安全说明](SECURITY.md)。不提交真实主机信息、令牌、配对码、订阅端点、消息正文或生产数据库。服务端测试使用独立的 `AGENTNOTE_HOME`。手动测试客户端另设临时 `HOME` 和 `CODEX_HOME`，避免读写真实授权与会话。
 - 表结构变更提供幂等迁移、旧库测试与回退说明。保留单进程部署约束，原因见架构文档。
 - 前端无需打包。保留 `web/app.js` 尾部的 KaTeX 和 `server/app.py` 尾部的 PDF.js 生成区及许可，避免整文件格式化。保持本地渲染和 CSP。排查源码可用 `rg --max-columns 200`。
@@ -68,6 +69,8 @@ python -IB tests/browser_smoke.py --conversations
 python -IB tests/workspace_smoke.py
 python -IB tests/diagram_smoke.py
 python -IB tests/reader_smoke.py
+# 弱网附件专项
+python -IB tests/reader_smoke.py --slow
 ```
 
 CI 在 Python 3.12 上跑 Chromium。模拟推送无法验证真机订阅、锁屏通知、点击唤起和 iOS 前后台切换。单独标明真机验证情况。

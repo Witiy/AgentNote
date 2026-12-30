@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.9.3"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.9.4"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -260,3 +260,18 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 ## 参考实现
 
 路由在 [server/app.py](../server/app.py)，输入结构在 [server/models.py](../server/models.py)，偏好策略在 [server/prefs.py](../server/prefs.py)。具体 MCP 工具参数、超时与返回值见 [client/agentnote_mcp.py](../client/agentnote_mcp.py)。
+
+## v0.9.4 连接导入对话
+
+使用现有路径及角色。收件箱 `history_connect: true` 表明云端支持连接。普通 `sync`、`recover` 语义保持不变。
+
+1. 手机向 `POST /api/preferences` 发 `history_request`，指定 `kind=connect`、设备、来源、项目、会话代号及 `latest_id`（正在查看的最新历史消息 UUID）。禁止携带同步范围、输入、标题和找回参数。用 `history_status` 查进度。
+2. 发送端从 `POST /api/messages` 的 `history_claim` 取得请求。校验项目、原会话、最新完成回合与授权后，提交 `history_connect`，包含任务 `id`、`source`、本机最新回合的消息 `latest_id`、`permission_mode`，仅继承模式携带 `key_id`。服务器核对当前最新历史及别名，只能为仅有历史的对话创建独立续聊入口。
+3. `connected_id` 等于任务编号时才确认绑定。回执不明可提交 `history_connect_status` 和 `id`、`source` 查询，未提交的连接关闭并返回空编号，不重放。连接不会提交模型输入。后续消息使用原追问流程。
+
+## v0.9.4 单次权限申请
+
+- 发送端通过带来源的 `policy` 查看 `supports_approvals`，同时核对本机授权。同步 Hook 向 `POST /api/messages` 发 `approval_request`，包含新的 UUID v4 `id`、`source`、`project`、`session`、`key_id`、`tool`（`Bash` 或 `apply_patch`）、`command`（1–6000 字符）、`reason`（至多 500 字符）。返回 `waiting` 和 Unix 秒数 `expires_at`。最长 120 秒，单账户最多 6 条，全局最多 32 条。
+- 只有有效对话详情包含 `approval` 的操作、验证标识、到期时间和状态。手机明确确认后向 `POST /api/preferences` 提交 `approval_decide`、`id`、`decision`（`allow` 或 `deny`）、`proof`。签名内容为紧凑 UTF-8 JSON 数组 `["agentnote.approval.v1",id,session,project,tool,command,reason,decision]`，不转义中文。使用项目验证码作为 HMAC-SHA256 密钥，输出小写十六进制。手机不传密钥。
+- 原发送端向消息接口发 `approval_poll`、`id`、`source`，返回 `waiting`、`expired` 或带决定与签名的 `decided`。原 Hook 复核签名与授权后，以 `approval_close`、`id`、`source`、`handled` 确认消费。仅收到明确成功回执且本机仍有效时才输出决定。`approval_handled` 记录电脑确认的决定，不代表命令已成功运行。
+- 操作与签名仅短时留在服务进程内存。过期、撤权、重复、服务重启或回执不明不产生新的许可。普通权限提醒不带操作详情。附件沿用原有一次性接口，手机端将等待上传和下载停滞分开计时。

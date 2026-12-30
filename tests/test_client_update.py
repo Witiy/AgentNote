@@ -125,10 +125,15 @@ class ClientUpdateTests(unittest.TestCase):
             launch.assert_called_with(self.python, [*prefix, "mobile", "manage"])
             mgr.client_entry("mobile", mobile=("create", "readonly"))
             launch.assert_called_with(self.python, [*prefix, "mobile", "create", "readonly"])
+            for operation in ("approvals", "approvals-rollback"):
+                mgr.client_entry("hooks", hook=operation)
+                launch.assert_called_with(self.python, [*prefix, "hooks", operation])
             for option in ("--start", "--check", "--install-service", "--remove-service"):
                 mgr.client_entry("bridge", bridge=option)
                 launch.assert_called_with(self.python, [*prefix, "bridge", option])
             manager.store(mgr.state, {**meta, "role": "client", "version": "0.9.0"})
+            with self.assertRaisesRegex(RuntimeError, "升级"):
+                mgr.client_entry("hooks", hook="approvals")
             with self.assertRaisesRegex(RuntimeError, "升级"):
                 mgr.client_entry("bridge", bridge="--start")
             manager.store(mgr.state, {**meta, "role": "client", "version": "0.8.2"})
@@ -145,7 +150,7 @@ class ClientUpdateTests(unittest.TestCase):
             manager.store(mgr.state, {**meta, "role": "client", "version": "0.7.1"})
             with self.assertRaisesRegex(RuntimeError, "升级"):
                 mgr.client_entry("start")
-            self.assertEqual(launch.call_count, 10)
+            self.assertEqual(launch.call_count, 12)
         self.unchanged()
 
     def test_background_commands_use_the_installed_client(self):
@@ -157,6 +162,16 @@ class ClientUpdateTests(unittest.TestCase):
             ):
                 manager.main()
                 entry.assert_called_once_with("bridge", bridge=flag)
+
+    def test_approval_hooks_cli_reaches_installed_client(self):
+        for operation in ("approvals", "approvals-rollback"):
+            with (
+                patch.object(os, "getuid", return_value=1000),
+                patch.object(sys, "argv", ["manager.py", "client", "hooks", operation]),
+                patch.object(manager.Manager, "client_entry") as entry,
+            ):
+                manager.main()
+                entry.assert_called_once_with("hooks", hook=operation)
 
     def test_existing_anc_and_mobile_reach_the_same_menu(self):
         for argv in (["start", "manage"], ["mobile", "manage"], ["mobile", "create", "off"]):

@@ -792,6 +792,66 @@ function localReference(ref) {
   if (!ext || /[\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name)) return null;
   return { name, type: mediaTypes[ext] };
 }
+class AttachmentIssue extends Error {}
+const attachmentLimit = 8 * 1024 * 1024;
+function attachmentProgress(status, label, size) {
+  const row = element('span', 'media-tally', '');
+  const count = element('span', '', '');
+  const meter = element('progress', '', '');
+  meter.setAttribute('aria-label', label);
+  if (size) meter.max = size;
+  const speed = element('span', '', '');
+  row.append(element('span', '', label), speed);
+  status.replaceChildren(row, meter, count);
+  const start = performance.now();
+  let last = 0, first;
+  return (received) => {
+    const now = performance.now();
+    if (first !== undefined && now - last < 250 && received !== size) return;
+    first ??= received;
+    last = now;
+    if (size) meter.value = received;
+    count.textContent = byteSize(received) + (size ? ' / ' + byteSize(size) : '');
+    if (now - start >= 1000)
+      speed.textContent = byteSize(Math.round((received - first) * 1000 / (now - start))) + '/s';
+  };
+}
+
+async function downloadAttachment(response, file, expected, status, heartbeat) {
+  const header = response.headers.get('content-length');
+  const size = header === null ? expected : Number(header);
+  if (response.headers.get('content-type') !== file.type)
+    throw new AttachmentIssue('下载的文件类型不符，请检查云端服务和网络。');
+  if (header !== null && (!Number.isSafeInteger(size) || size <= 0 || (expected && expected !== size)))
+    throw new AttachmentIssue('文件大小与电脑上报的不一致，请重新下载。');
+  if (size > attachmentLimit) throw new AttachmentIssue('文件超过 8 MiB，请导出较小的版本。');
+  if (!response.body?.getReader) throw new AttachmentIssue('无法读取下载数据，请检查浏览器和网络。');
+  // A proxy can omit Content-Length. Bound the actual stream even then.
+  const bytes = new Uint8Array(size || attachmentLimit);
+  const update = attachmentProgress(status, '正在下载到手机', size);
+  const reader = response.body.getReader();
+  let received = 0;
+  update(0);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value.byteLength) continue;
+      if (received + value.byteLength > bytes.length)
+        throw new AttachmentIssue('下载数据超出文件大小限制，已停止接收。');
+      bytes.set(value, received);
+      received += value.byteLength;
+      heartbeat();
+      update(received);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (!received || (size && size !== received))
+    throw new AttachmentIssue('文件下载不完整，请重新下载。');
+  return new File([bytes.subarray(0, received)], file.name, { type: file.type });
+}
+
 async function fetchAttachment(mid, ref, file, state, status) {
   const start = performance.now();
   // Choose one protocol for the entire transfer, including cancellation.
@@ -799,11 +859,20 @@ async function fetchAttachment(mid, ref, file, state, status) {
   const result = state.actions
     ? await api('preferences', { action: 'media_request', mid, ref })
     : await api('media', { mid, ref });
-  if (!/^[a-f0-9-]{36}$/.test(result.id)) throw new Error('id');
+  if (!/^[a-f0-9-]{36}$/.test(result.id)) throw new AttachmentIssue('附件服务响应异常，请刷新后重试。');
   const path = state.actions ? 'preferences' : 'media/' + result.id;
   const auth = state.auth;
-  let finished = false;
+  const controller = new AbortController();
+  let finished = false, idle, stalled = false;
+  function heartbeat() {
+    clearTimeout(idle);
+    idle = setTimeout(() => {
+      stalled = true;
+      controller.abort();
+    }, 30000);
+  }
   state.cancel = () => {
+    controller.abort();
     if (!finished && auth === token)
       api(path, state.actions ? { action: 'media_cancel', id: result.id } : {}).catch(() => {});
     finished = true;
@@ -812,38 +881,59 @@ async function fetchAttachment(mid, ref, file, state, status) {
     state.cancel();
     return;
   }
+  let uploaded, expected = 0;
+  // The ticket deadline only applies until the server starts its one-shot
+  // response. A slow phone can keep reading while bytes are arriving.
   while (performance.now() - start < 110000) {
     await new Promise((done) => setTimeout(done, 2000));
     if (reading !== state || auth !== token) return;
     const headers = { Authorization: 'Bearer ' + auth };
     if (state.actions) headers['Content-Type'] = 'application/json';
-    const response = await fetch('/api/' + path, {
-      method: state.actions ? 'POST' : 'GET',
-      body: state.actions ? JSON.stringify({ action: 'media_fetch', id: result.id }) : undefined,
-      headers,
-      cache: 'no-store',
-      redirect: 'error',
-      signal: AbortSignal.timeout(30000),
-    });
-    if (reading !== state) return;
-    if (response.status === 200) {
-      finished = true;
-      const size = Number(response.headers.get('content-length'));
-      if (response.headers.get('content-type') !== file.type || !(size > 0 && size <= 8388608))
-        throw new Error('type');
-      const body = await response.blob();
-      if (body.size !== size) throw new Error('length');
-      return new File([body], file.name, { type: file.type });
+    heartbeat();
+    try {
+      const response = await fetch('/api/' + path, {
+        method: state.actions ? 'POST' : 'GET',
+        body: state.actions ? JSON.stringify({ action: 'media_fetch', id: result.id }) : undefined,
+        headers,
+        cache: 'no-store',
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (reading !== state) return;
+      if (response.status === 200) {
+        finished = true;
+        state.downloading = true;
+        heartbeat();
+        return await downloadAttachment(response, file, expected, status, heartbeat);
+      }
+      const data = await response.json().catch((err) => {
+        if (stalled) throw err;
+        return null;
+      });
+      if (reading !== state) return;
+      if (response.status !== 202) {
+        finished = [404, 409, 410].includes(response.status);
+        const hint = attachmentError(response.status, data) || '附件服务异常（' + response.status + '），请稍后重试。';
+        throw Object.assign(new Error(hint), { status: response.status });
+      }
+      if (data?.size) {
+        if (!Number.isSafeInteger(data.size) || data.size <= 0 || data.size > attachmentLimit ||
+            (expected && expected !== data.size) || !Number.isSafeInteger(data.received) ||
+            data.received < 0 || data.received > data.size)
+          throw new AttachmentIssue('电脑上报的文件进度异常，请重新读取。');
+        expected = data.size;
+        uploaded ??= attachmentProgress(status, '电脑正在上传到云端', expected);
+        uploaded(data.received);
+      }
+    } catch (err) {
+      if (stalled) throw new AttachmentIssue(state.downloading ?
+        '下载已停滞 30 秒，请检查手机网络后重试。' : '云端响应超时，请检查网络后重试。');
+      throw err;
+    } finally {
+      clearTimeout(idle);
     }
-    const data = await response.json().catch(() => null);
-    if (response.status !== 202) {
-      finished = [404, 409, 410].includes(response.status);
-      const hint = attachmentError(response.status, data) || '读取失败，请检查项目文件授权。';
-      throw Object.assign(new Error(hint), { status: response.status });
-    }
-    if (data?.size) status.textContent = '正在接收 ' + byteSize(data.received) + ' / ' + byteSize(data.size);
   }
-  throw new Error('timeout');
+  throw new AttachmentIssue('等待电脑上传超时，请检查电脑和桥接状态后重试。');
 }
 
 function attachmentError(status, data) {
@@ -945,8 +1035,11 @@ function attachmentCard(mid, ref, label, file) {
       }
       status.textContent = state.locked ? '暂不支持加密 PDF，请在电脑查看。' :
         received ? '预览失败，请检查文件是否完整或更换浏览器。' :
-        err.status ? err.message : '读取失败，请确认电脑在线并已开启项目文件授权。';
+        err.status || err instanceof AttachmentIssue ? err.message :
+        state.downloading ? '下载中断，请检查手机网络后重试。' : '附件请求中断，请检查网络后重试。';
       panel.append(status);
+      if (!received && !err.status)
+        bar.replaceChildren(name, mediaButton('refresh', '重试', request), button('收起', 'plain', reset));
       if (received && pdf)
         bar.replaceChildren(name, mediaButton('save', '保存 PDF', () => saveFile(state.file, false, status)),
           button('收起', 'plain', reset));
@@ -1641,8 +1734,9 @@ function projectVerifier(item, form, update, feedback = show) {
       projectKeys.set(cacheKey, key);
       if (persistentId) keyTransaction((store) => store.put(key, persistentId));
     }
-    const payload = JSON.stringify(
-      request.action === 'create'
+    const fields = request.action === 'approval_decide'
+      ? approvalFields(item, request.decision)
+      : request.action === 'create'
         ? [
             'agentnote.create.v1',
             request.id,
@@ -1662,8 +1756,8 @@ function projectVerifier(item, form, update, feedback = show) {
             request.running_id || '',
             request.text,
             ...(request.continue_after ? [request.continue_after] : []),
-          ],
-    );
+          ];
+    const payload = JSON.stringify(fields);
     request.proof = hex(await crypto.subtle.sign('HMAC', key, utf8.encode(payload)));
     return current();
   }
@@ -2232,8 +2326,11 @@ function tickBridges() {
       hint = '可在原节点运行 ~/.local/bin/agentnote-client bridge --start。';
       state = 'offline';
     } else if (row.stub) {
-      label = '仅供查看';
-      hint = '同步的历史记录为只读。';
+      const connect = historyConnect && row.history_count > 0;
+      label = connect ? '尚未连接' : '仅供查看';
+      hint = connect
+        ? '连接原会话后可从最新一轮继续，已导入的记录仍为只读。'
+        : '同步的历史记录为只读。';
     } else if (status === 'loaded') {
       label = '已加载';
       hint = '原会话已加载，发送时会核对是否空闲。';
@@ -2303,6 +2400,7 @@ function tickTask(badge) {
 function tickTasks() {
   if (document.hidden || $('inbox').hidden) return;
   tickBridges();
+  tickApprovals();
   const root = thread?.chat ? $('threadTask') : directory && catalog ? $('directory') : null;
   if (root) root.querySelectorAll('.task-status[data-task]').forEach(tickTask);
 }
@@ -2375,6 +2473,7 @@ function projectEntry(group, home = false) {
 // --- On-demand history ---
 let historyEnabled = false,
   historyTitles = false,
+  historyConnect = false,
   historyProjects = [],
   sheetID = 0;
 const historySheet = $('historyDialog'),
@@ -2410,6 +2509,7 @@ function primary(label, run, destructive = false) {
   return b;
 }
 function closeHistory() {
+  approvalReview = null;
   sheetID++;
   historySheet.close();
   if (catalog && directory && !thread) drawDirectory();
@@ -2422,6 +2522,7 @@ function closeHistory() {
       '';
 }
 function sheet(title, sub, back) {
+  approvalReview = null;
   if (manager.open) dismissManager();
   const id = ++sheetID;
   $('historyTitle').textContent = title;
@@ -2445,6 +2546,167 @@ function report(id, e) {
   }
   $('historyError').textContent = e.status ? e.message : '连接中断，请刷新后再试。';
   $('historyError').hidden = false;
+}
+
+// Only the structured, time-limited request in a live chat is actionable.
+// Never infer a tool or an approval from notification text or imported history.
+let approvalReview = null;
+const submittedApprovals = new Map();
+function approvalFields(item, decision) {
+  const a = item.approval;
+  return ['agentnote.approval.v1', item.id, item.session, item.project,
+    a.tool, a.command, a.reason, decision];
+}
+function approvalSeconds(item) {
+  const a = item?.approval;
+  if (!a || taskClock === null || !Number.isSafeInteger(a.expires_at)) return 0;
+  return Math.max(0, Math.ceil(a.expires_at - taskClock - performance.now() / 1000));
+}
+function actionable(item) {
+  const a = item?.approval;
+  return item?.category === 'permission' && !item.history && item.device && item.project &&
+    item.session && a?.state === 'waiting' && !item.approval_handled &&
+    (a.tool === 'Bash' || a.tool === 'apply_patch') &&
+    typeof a.command === 'string' && a.command.trim() && typeof a.reason === 'string' &&
+    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(a.command + a.reason) &&
+    /^[a-f0-9]{24}$/.test(a.key_id) && approvalSeconds(item) > 0 &&
+    !submittedApprovals.has(item.id);
+}
+function approvalStatus(item) {
+  if (item?.approval_handled === 'allow') return '电脑已核验 · 仅允许本次';
+  if (item?.approval_handled === 'deny') return '电脑已核验 · 已拒绝';
+  if (item?.approval && !approvalSeconds(item)) return '申请已过期，请在电脑核对。';
+  if (item?.approval?.state === 'decided') return '已提交，等待电脑核验';
+  const state = submittedApprovals.get(item?.id);
+  if (state) return state.text;
+  if (!item?.approval) return '申请已失效，请在电脑核对。';
+  return '请在电脑核对权限申请。';
+}
+function tickApprovals() {
+  for (const [id, record] of submittedApprovals)
+    if (performance.now() >= record.until) submittedApprovals.delete(id);
+  if (thread?.chat) {
+    for (const control of $('cards').querySelectorAll('[data-approval]')) {
+      const item = items.find((i) => i.id === control.dataset.approval);
+      const active = actionable(item);
+      const text = active ? '核对申请 · 剩余 ' + approvalSeconds(item) + ' 秒' : approvalStatus(item);
+      control.disabled = !active;
+      if (control.textContent !== text) control.textContent = text;
+    }
+  }
+  approvalReview?.();
+}
+function approvalCard(item) {
+  const box = element('aside', 'chat-notice approval-card', '');
+  box.append(icon('lock'), element('b', '', '权限申请'));
+  if (actionable(item)) {
+    const a = item.approval;
+    const open = button('核对申请', '', () => reviewApproval(item));
+    open.dataset.approval = item.id;
+    box.append(element('b', '', a.tool), element('p', '', a.reason), open);
+  } else box.append(element('span', '', approvalStatus(item)));
+  return box;
+}
+function reviewApproval(item) {
+  if (!actionable(item)) return show(approvalStatus(item));
+  const auth = token, chat = thread, a = item.approval;
+  const view = sheet('核对权限申请', sessionLabel(item));
+  const current = () => view === sheetID && auth === token && chat === thread;
+  const deadline = element('span', 'approval-clock', '');
+  const header = element('div', 'row', '');
+  header.append(element('b', '', a.tool), deadline);
+  const form = element('div', 'approval-review', '');
+  const patch = a.tool === 'apply_patch';
+  const risk = note(patch
+    ? '允许后，电脑可能放宽沙箱限制并按补丁修改文件。请核对路径和所有改动。'
+    : '允许执行可能放宽沙箱限制，命令可联网或修改文件。请核对命令、路径和参数。');
+  form.append(header, element('p', '', a.reason || '电脑未提供操作说明。'),
+    element('pre', 'history-command', a.command), risk);
+  content.append(form);
+  let busy = false, decision = null;
+  const fail = (message) => report(view, { status: 409, message });
+  const verifier = projectVerifier({ ...item, key_id: a.key_id }, form, update, fail);
+  const choose = button('拒绝', '', () => confirm('deny'));
+  const allow = button('仅允许这一次', 'solid', () => confirm('allow'));
+  const cancel = button('返回核对', 'plain', () => confirm(null));
+  const send = button('', 'solid', submit);
+  const question = element('p', 'approval-confirm', '');
+  form.append(question);
+  function unchanged() {
+    const now = items.find((i) => i.id === item.id);
+    return current() && actionable(now) && sameChat(now, item) && now.approval.key_id === a.key_id &&
+      now.approval.expires_at === a.expires_at && now.approval.tool === a.tool &&
+      now.approval.command === a.command && now.approval.reason === a.reason;
+  }
+  function end(text, status) {
+    if (!current()) return;
+    approvalReview = null;
+    verifier.close();
+    content.replaceChildren(note(text, status));
+    bottom.replaceChildren();
+    primary('返回对话', closeHistory);
+  }
+  function update() {
+    if (!current() || !form.isConnected) return;
+    if (!busy && !unchanged()) {
+      const now = items.find((i) => i.id === item.id);
+      end(!now || actionable(now) ? '申请已变化，请返回对话重新核对。' : approvalStatus(now), 'desktop');
+      return;
+    }
+    deadline.textContent = '剩余 ' + approvalSeconds(item) + ' 秒';
+    choose.disabled = allow.disabled = cancel.disabled = busy;
+    send.disabled = busy || !verifier.ready();
+  }
+  function confirm(value) {
+    if (busy || !current()) return;
+    decision = value;
+    question.hidden = !decision;
+    $('historyError').hidden = true;
+    if (value) {
+      const yes = value === 'allow';
+      send.textContent = yes ? '确认允许一次' : '确认拒绝';
+      question.textContent = yes ? '仅允许上面这一次操作？' : '拒绝上面这一次操作？';
+      // Switch sides so a second tap on the same spot never confirms.
+      bottom.replaceChildren(...(yes ? [send, cancel] : [cancel, send]));
+      question.scrollIntoView({ block: 'center' });
+    } else bottom.replaceChildren(choose, allow);
+    update();
+  }
+  async function submit() {
+    if (busy || !decision || send.disabled || !unchanged()) return update();
+    busy = true;
+    update();
+    $('historyError').hidden = true;
+    const request = { action: 'approval_decide', id: item.id, decision };
+    try {
+      if (!(await verifier.sign(request)) || !current()) return;
+      if (!(await sync()) || !unchanged()) {
+        if (current()) end('未提交决定，请刷新并核对电脑上的申请。', 'desktop');
+        return;
+      }
+      // A lost response is not permission to replay this decision.
+      const record = { until: performance.now() + approvalSeconds(item) * 1000, text: '正在提交…' };
+      submittedApprovals.set(item.id, record);
+      const result = await api('preferences', request);
+      if (result.ok !== true || result.state !== 'decided') throw new Error('ack');
+      record.text = '已提交，等待电脑核验';
+      end(record.text, 'check');
+    } catch (e) {
+      const record = submittedApprovals.get(item.id);
+      if (record) record.text = '未确认提交结果，请在电脑核对。';
+      if (current()) {
+        if (e.status === 401) return report(view, e);
+        end(e.status ? e.message : record?.text || '项目验证失败，请在电脑核对。', 'desktop');
+      }
+    } finally {
+      busy = false;
+      update();
+    }
+    if (token === auth) await sync();
+  }
+  approvalReview = update;
+  confirm(null);
+  verifier.open();
 }
 $('historyClose').onclick = closeHistory;
 historySheet.oncancel = (e) => {
@@ -2591,9 +2853,9 @@ function dateInput(label, value) {
   holder.append(d);
   return holder;
 }
-function historyKey(row, discovery, recoverId) {
-  // Never reuse an ordinary sync for recovery, even in the same conversation.
-  return JSON.stringify([deviceId(row), row.project, discovery ? null : row.session, recoverId]);
+function historyKey(row, discovery, target) {
+  // Connection and recovery must never reuse an ordinary sync or each other.
+  return JSON.stringify([deviceId(row), row.project, discovery ? null : row.session, target]);
 }
 const stopDisabledHint = '请在通知设置或项目规则中将「回合结束」改为静默或推送，再继续对话。';
 // Only the server can confirm whether this failed turn may be followed by a
@@ -2831,7 +3093,8 @@ async function requestHistory(row, opts, back) {
   const isDiscovery = opts.kind === 'discover';
   if (isDiscovery) delete scope.session;
   const recovering = opts.kind === 'recover';
-  const key = historyKey(row, isDiscovery, opts.recover_id);
+  const linking = opts.kind === 'connect';
+  const key = historyKey(row, isDiscovery, linking ? 'connect:' + opts.latest_id : opts.recover_id);
   const missing = new Set();
   if (opts.kind === 'sync')
     for (const item of items) {
@@ -2841,7 +3104,8 @@ async function requestHistory(row, opts, back) {
         (step.status === 'failed' || step.status === 'expired') && sameChat(item, row)
       ) missing.add(step.id);
     }
-  const title = isDiscovery ? '查找电脑端对话' : recovering ? recoveryTitle(row) : '同步历史记录';
+  const title = linking ? '连接原会话' :
+    isDiscovery ? '查找电脑端对话' : recovering ? recoveryTitle(row) : '同步历史记录';
   const id = sheet(title, projectPath(row));
   const progress = element('div', 'history-progress', '');
   progress.setAttribute('role', 'status');
@@ -2849,7 +3113,9 @@ async function requestHistory(row, opts, back) {
   progress.append(icon('refresh'), text);
   content.append(
     progress,
-    note('请保持电脑端 Bridge 在线。关闭此窗口不会取消已提交的请求。', 'desktop'),
+    note(linking
+      ? '电脑会核对项目权限和最新一轮，不会发送消息。关闭此窗口后仍会继续核对。'
+      : '请保持电脑端 Bridge 在线。关闭此窗口不会取消已提交的请求。', 'desktop'),
   );
   const auth = token;
   try {
@@ -2868,11 +3134,15 @@ async function requestHistory(row, opts, back) {
     while (id === sheetID && auth === token) {
       const s = await api('preferences', { action: 'history_status', id: jobID });
       if (id !== sheetID || auth !== token) return;
+      if (linking && (s.kind !== 'connect' || s.id !== jobID)) {
+        pendingHistory.delete(key);
+        throw { status: 409, message: '无法确认原会话的连接状态，请刷新后核对。' };
+      }
       if (s.status === 'running' || s.status === 'queued') {
         text.textContent =
           s.status === 'queued'
             ? '等待电脑接收…'
-            : recovering
+            : linking || recovering
               ? '正在核对电脑上的原回合…'
               : (isDiscovery ? '已找到 ' : '正在同步，已处理 ') +
                 s.count +
@@ -2881,6 +3151,22 @@ async function requestHistory(row, opts, back) {
         continue;
       }
       pendingHistory.delete(key);
+      if (linking) {
+        if (s.status !== 'completed' || s.count !== 1)
+          throw { status: 409, message: s.error || '未能连接原会话，请刷新后核对。' };
+        const current = thread;
+        await sync();
+        if (id !== sheetID || auth !== token || current !== thread) return;
+        // A receipt alone never unlocks the composer. It needs the current
+        // authorized server row, just like a live desktop answer.
+        if (!items.some((item) => item.id === jobID && item.connected && sameChat(item, row)))
+          throw { status: 409, message: '电脑已确认连接，请刷新对话以查看最新状态。' };
+        closeHistory();
+        requestAnimationFrame(() => {
+          if (thread === current) jumpToEnd();
+        });
+        return;
+      }
       if (s.status === 'failed') {
         if (recovering && s.kind === 'recover' && s.id === jobID && s.can_continue === true) {
           await sync();
@@ -2957,6 +3243,14 @@ async function requestHistory(row, opts, back) {
     if (e.status === 404 || e.status === 403) pendingHistory.delete(key);
     report(id, e);
     if (id !== sheetID) return;
+    if (linking) {
+      content.replaceChildren(
+        note('请确认电脑端已升级到 v0.9.4 或以上，Bridge 在线，且项目已开启历史读取和手机追问。', 'desktop'),
+        toolRow('同步历史记录', 'history', () => syncOptions(row, back), '先查看电脑上的最新回答'),
+      );
+      primary('返回对话', back);
+      return;
+    }
     content.replaceChildren(
       note(
         recovering
@@ -3905,7 +4199,13 @@ function chatTurn(item, previousText) {
   const block = element('article', 'turn', '');
   block.dataset.id = item.id;
   const time = stamp(item.created_at);
-  if (!item.mobile_start && (item.category === 'stop' || item.category === 'live')) {
+  if (item.category === 'permission' && !item.history && (item.approval || item.approval_handled)) {
+    block.append(approvalCard(item));
+  } else if (item.connected === true) {
+    const notice = element('div', 'history-connected', '');
+    notice.append(icon('check'), document.createTextNode('已连接原会话'));
+    block.append(notice);
+  } else if (!item.mobile_start && (item.category === 'stop' || item.category === 'live')) {
     if (item.desktop_prompt) {
       const prompt = element('div', 'user-message desktop-prompt', '');
       const label = element('b', '', item.history ? '历史输入' : '电脑端输入');
@@ -3986,8 +4286,17 @@ function chatComposer(latest) {
     (steering || resume || (!busy && !step && latest.can_reply));
   const recover = !busy && canRecover(latest);
   const retry = !busy && canRetry(latest);
+  const row = thread.info;
+  const approval = task === 'approval' && items.find((i) => i.category === 'permission' && !i.history);
+  const approvalHint = approval && (approval.approval || approval.approval_handled)
+    ? actionable(approval) ? '请核对本轮的权限申请。' : approvalStatus(approval)
+    : '等待电脑端审批，请在原会话中确认。';
+  const linkTarget = historyConnect && !latest && !busy && row?.stub && row.history_count > 0 &&
+    items[0]?.history && sameChat(items[0], row) && items[0].id;
   const next = JSON.stringify([
     task,
+    linkTarget,
+    approvalHint,
     (retry || resume) && [step.id, step.text],
     latest?.stop_disabled,
     step?.result_id,
@@ -4005,6 +4314,12 @@ function chatComposer(latest) {
   if (latest) $('threadPermission').append(permissionBadge(latest));
   if (allowed) {
     conversationInput(latest, null, root, steering);
+  } else if (linkTarget) {
+    const action = button('连接原会话', 'connect-turn', () =>
+      requestHistory(row, { kind: 'connect', latest_id: linkTarget }, closeHistory),
+    );
+    action.prepend(icon('chat'));
+    root.append(action, element('p', 'recover-hint', '按现有权限核对最新一轮，不会发送消息。'));
   } else if (!busy && latest?.stop_disabled) {
     root.append(element('p', 'chat-state', stopDisabledHint));
   } else if (retry) {
@@ -4020,7 +4335,7 @@ function chatComposer(latest) {
     const message = uncertain
       ? '暂时无法确认进度，请在电脑端核对。'
       : task === 'approval'
-        ? '等待电脑端审批，请在原会话中确认。'
+        ? approvalHint
         : busy && !step
           ? 'Codex 正在处理本轮输入。'
           : liveStates.has(step?.status)
@@ -4108,6 +4423,9 @@ function drawChat(prepend = false) {
     const signature = JSON.stringify([
       item.category,
       item.mobile_start,
+      item.connected,
+      item.approval,
+      item.approval_handled,
       item.duration_seconds,
       item.progress,
       item.history,
@@ -4331,11 +4649,13 @@ function clearLogin() {
   dismissManager();
   closeHistory();
   pendingHistory.clear();
+  submittedApprovals.clear();
   clearNewDrafts();
   bridges.clear();
   createProjects = [];
   historyProjects = [];
   historyTitles = false;
+  historyConnect = false;
   historyEnabled = false;
   closeExtras();
   projectKeys.clear();
@@ -4418,6 +4738,7 @@ async function sync(onConnected) {
     const result = await api('inbox' + query);
     if (key !== revision) return;
     mediaActions = result.media_actions === true;
+    historyConnect = result.history_connect === true;
     taskClock = Number.isFinite(result.server_now)
       ? result.server_now - performance.now() / 1000
       : null;
@@ -4511,7 +4832,9 @@ async function sync(onConnected) {
         }
       }
       pushTarget = '';
-      if (catalog && target && !isNotice(target)) {
+      const permissionChat = target?.category === 'permission' && target.session &&
+        catalog?.some((row) => sameChat(row, target));
+      if (catalog && target && (!isNotice(target) || permissionChat)) {
         return openThread(target, true);
       }
       noticesOnly = !!catalog;
@@ -4943,7 +5266,7 @@ function icon(name) {
 for (const node of document.querySelectorAll('[data-icon]')) node.append(icon(node.dataset.icon));
 const types = {
   stop: ['回合结束', 'Codex 完成一轮回复'],
-  permission: ['权限申请', '仍需在 Codex 中审批'],
+  permission: ['权限申请', '已授权的申请可在对话中审批'],
   ask: ['主动提问', '可在通知中心直接回复'],
   notify: ['普通通知', 'Agent 主动发送的消息'],
   progress: ['中间进度', '任务执行中的阶段更新'],

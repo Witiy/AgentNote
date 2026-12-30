@@ -7,9 +7,11 @@ import json
 import os
 import sys
 import threading
+import time
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -33,6 +35,7 @@ def restricted_gateway(case):
     """Use a real, path-restricted loopback gateway for both Bridge and the browser."""
     upstream = urlsplit(case.url)
     actions, scripts = set(), set()
+    downloads = Queue()
 
     class Gateway(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -65,7 +68,27 @@ def restricted_gateway(case):
                     if name.lower() not in {"connection", "transfer-encoding"}:
                         self.send_header(name, value)
                 self.end_headers()
-                self.wfile.write(reply.read())
+                payload = reply.read()
+                if reply.status == 200 and body and json.loads(body).get("action") == "media_fetch":
+                    # The ticket has already been consumed. Delay or drop the body *after*
+                    # its HTTP 200 headers have reached the phone.
+                    mode = downloads.get_nowait()
+                    step = max(1, len(payload) // 8)
+                    for offset in range(0, len(payload), step):
+                        try:
+                            self.wfile.write(payload[offset : offset + step])
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        if mode == "truncate":
+                            return
+                        if isinstance(mode, threading.Event):
+                            if not mode.wait(10):
+                                return
+                        elif offset + step < len(payload):
+                            time.sleep(mode)
+                else:
+                    self.wfile.write(payload)
             finally:
                 conn.close()
 
@@ -78,7 +101,7 @@ def restricted_gateway(case):
     case.addCleanup(proxy.shutdown)
     case.url = f"http://127.0.0.1:{proxy.server_port}"
     case.store()
-    return actions, scripts
+    return actions, scripts, downloads
 
 
 def documents(browser, example):
@@ -114,7 +137,7 @@ def documents(browser, example):
         page.close()
 
 
-def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
+def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False, slow=False):
     def snap(key):
         if output:
             output.mkdir(exist_ok=True, parents=True)
@@ -143,7 +166,7 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
     document.addEventListener('securitypolicyviolation',e=>violations.push(e.violatedDirective))""")
     phone = case.server()
     if restricted:
-        actions, scripts = restricted_gateway(case)
+        actions, scripts, downloads = restricted_gateway(case)
     else:
         # Keep exercising the original routes against a response with v0.8.1 capabilities.
         def old_inbox(route):
@@ -300,6 +323,9 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
     page.wait_for_selector(".media-viewer", state="detached")
     for index, kind in enumerate(("image", "pdf", "missing")):
         owner = page.locator(".attachment").nth(index)
+        if restricted and kind != "missing":
+            proceed = threading.Event()
+            downloads.put(4.5 if slow else proceed)
         with page.expect_response(lambda r: media_action(r.request) == "media_request") as request:
             owner.locator("button").first.click()
         assert request.value.ok, request.value.status
@@ -310,7 +336,14 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
             assert owner.locator(".media-note").is_visible()
             break
         try:
-            owner.locator(".media-preview").wait_for()
+            if restricted:
+                progress = owner.get_by_role("progressbar", name="正在下载到手机")
+                try:
+                    progress.wait_for()
+                    assert progress.evaluate("p => p.value < p.max")
+                finally:
+                    proceed.set()
+            owner.locator(".media-preview").wait_for(timeout=55000 if slow else 9500)
         except Exception:
             print(owner.inner_text(), errors, page.evaluate("violations"))
             raise
@@ -376,6 +409,33 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
             ios_save(plot, "cell_fate_umap.png", "image/png")
         page.keyboard.press("Escape")
         page.wait_for_selector(".media-viewer", state="detached")
+    if restricted:
+        # A truncated body must not trigger a second ticket or a permission hint.
+        image = page.locator(".attachment").first
+        previous = len(media)
+        downloads.put("truncate")
+        with page.expect_response(lambda r: media_action(r.request) == "media_request"):
+            image.get_by_text("查看图片").click()
+        manage.media_once(case.cfg)
+        retry = image.get_by_text("重试", exact=True)
+        retry.wait_for()
+        assert "下载" in image.inner_text() and "授权" not in image.inner_text()
+        assert len(media) == previous + 1
+        snap("interrupted")
+        # A user-initiated retry can be cancelled even after HTTP 200.
+        proceed = threading.Event()
+        downloads.put(proceed)
+        with page.expect_response(lambda r: media_action(r.request) == "media_request"):
+            retry.click()
+        manage.media_once(case.cfg)
+        try:
+            image.get_by_role("progressbar", name="正在下载到手机").wait_for()
+            image.get_by_text("取消", exact=True).click()
+            assert page.evaluate("reading === null")
+            assert len(media) == previous + 2
+        finally:
+            proceed.set()
+        image.get_by_text("查看图片", exact=True).wait_for()
     # Cancel before claim. A subsequent Bridge poll must not pick this up.
     with page.expect_response(
         lambda r: media_action(r.request) == "media_request" and r.ok
@@ -426,6 +486,7 @@ def main():
     parser.add_argument("--plot", type=Path)
     parser.add_argument("--diagram", type=Path)
     parser.add_argument("--webkit", action="store_true")
+    parser.add_argument("--slow", action="store_true", help="Stream PNG and PDF for over 30s each")
     args = parser.parse_args()
     with sync_playwright() as playwright:
         chromium = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
@@ -459,6 +520,7 @@ def main():
                         output if restricted else None,
                         graph,
                         restricted=restricted,
+                        slow=args.slow,
                     )
                 finally:
                     page.close()

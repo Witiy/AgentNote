@@ -840,3 +840,115 @@ class HistoryServer(AccountFixture):
         self.assertEqual(job2["after_turn"], rid)
         self.post(AGENT, self.agent, answer(job_id=rid), 409)
         self.assertFalse(self.state(jid).get("can_continue"))
+
+    def imported(self, *, latest=None):
+        self.discover()
+        sync = self.new()
+        self.batch(sync, turns=[latest or self.turn])
+        self.finish(sync)
+        return self.chat()["items"][0]["id"]
+
+    def connect_job(self, mid):
+        jid = self.request(kind="connect", latest_id=mid)
+        self.request(kind="connect", latest_id=mid, status=409)
+        self.assertEqual(
+            self.claim(),
+            dict(
+                id=jid,
+                project="Study",
+                session=SESSION,
+                kind="connect",
+                prompts=False,
+                latest_id=mid,
+            ),
+        )
+        return dict(
+            action="history_connect",
+            source="Lab",
+            id=jid,
+            latest_id=self.turn["id"],
+            permission_mode="readonly",
+        )
+
+    def test_connection_is_a_separate_silent_parent_for_one_chat(self):
+        self.assertTrue(self.catalog()["history_connect"])
+        old = self.imported()
+        req = self.connect_job(old)
+        self.finish(req["id"], status=409)
+        self.batch(req["id"], turns=[self.turn], status=409)
+        self.post(AGENT, self.agent, dict(req, permission_mode="inherit"), 422)
+        req.update(permission_mode="inherit", key_id="ab" * 12)
+        self.assertEqual(self.post(AGENT, self.agent, req)["connected_id"], req["id"])
+        self.assertEqual(self.state(req["id"])["status"], "completed")
+        self.post(AGENT, self.agent, req, 404)
+        self.request(kind="connect", latest_id=old, status=409)
+        row = self.catalog()["catalog"][0]
+        self.assertEqual(row["count"], 1)
+        self.assertEqual(row["unread"], 0)
+        self.assertEqual(row["title"], "对话 " + SESSION[-6:])
+        parent, history = self.chat()["items"]
+        self.assertTrue(parent["connected"] and parent["can_reply"])
+        self.assertEqual(parent["permission_mode"], "inherit")
+        self.assertEqual(parent["delivery"], "silent")
+        self.assertTrue(history["history"])
+        self.assertFalse(history["can_reply"])
+        self.assertNotIn(self.turn["full_text"], str(parent))
+        self.assertIsNone(
+            self.post(AGENT, self.agent, dict(action="claim", sessions=[SESSION]))["job"]
+        )
+        stale = self.post(AGENT, self.agent, answer(id=old))
+        self.assertTrue(stale["stale"])
+        prompt = dict(action="continue", id=uid(), text="新的追问")
+        self.post(respond(old), self.phone, prompt, 404)
+        self.post(respond(parent["id"]), self.phone, prompt, 409)
+        self.post(
+            respond(parent["id"]),
+            self.phone,
+            dict(prompt, permission_mode="inherit", proof="ab" * 32),
+        )
+        follow = self.post(AGENT, self.agent, dict(action="claim", sessions=[SESSION]))["job"]
+        self.assertEqual((follow["id"], follow["parent_id"]), (prompt["id"], parent["id"]))
+
+    def test_connection_scope_alias_latest_and_lost_decision(self):
+        self.post(AGENT, self.agent, message("stop", id=self.turn["id"]))
+        mid = self.imported()
+        self.assertNotEqual(mid, self.turn["id"])
+        self.request(kind="connect", status=422)
+        for extra in (
+            dict(limit=10),
+            dict(prompts=True),
+            dict(permission_mode="inherit"),
+            dict(titles=True),
+        ):
+            self.request(kind="connect", latest_id=mid, status=422, **extra)
+        self.request(kind="connect", latest_id=uid(), status=409)
+        req = self.connect_job(mid)
+        self.post(AGENT, self.pair(self.phone), req, 404)
+        self.post(PHONE, self.phone, req, 422)
+        self.post(AGENT, self.agent, dict(req, latest_id=uid()))
+        self.assertEqual(self.state(req["id"])["status"], "failed")
+        self.assertFalse(self.chat()["items"][0]["can_reply"])
+        req = self.connect_job(mid)
+        probe = dict(action="history_connect_status", source="Lab", id=req["id"])
+        self.assertIsNone(self.post(AGENT, self.agent, probe)["connected_id"])
+        self.post(AGENT, self.agent, req, 404)
+        req = self.connect_job(mid)
+        probe.update(id=req["id"])
+        self.post(AGENT, self.agent, req)
+        self.assertEqual(self.post(AGENT, self.agent, probe)["connected_id"], req["id"])
+        self.assertIsNone(self.post(AGENT, self.original, probe)["connected_id"])
+        self.post(AGENT, self.agent, answer())
+        self.assertIsNone(self.post(AGENT, self.agent, probe)["connected_id"])
+
+    def test_connection_rechecks_revocation_and_new_stop(self):
+        mid = self.imported()
+        req = self.connect_job(mid)
+        self.post(PHONE, self.phone, dict(action="mobile", reply=False))
+        self.post(AGENT, self.agent, req, 404)
+        self.request(kind="connect", latest_id=mid, status=409)
+        self.post(PHONE, self.phone, dict(action="mobile", reply=True, revision=1))
+        req = self.connect_job(mid)
+        message_new = answer()
+        self.post(AGENT, self.agent, message_new)
+        self.post(AGENT, self.agent, req, 409)
+        self.assertEqual(self.chat()["items"][0]["id"], message_new["id"])

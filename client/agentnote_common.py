@@ -215,6 +215,10 @@ def mobile_db(create=False):
             db.execute("""CREATE TABLE IF NOT EXISTS inherited_grants (
                 scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
                 project_key TEXT NOT NULL)""")
+            # A separate opt-in. An off/on cycle cannot approve an older request.
+            db.execute("""CREATE TABLE IF NOT EXISTS approval_grants (
+                scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
+                approval_epoch TEXT UNIQUE NOT NULL)""")
             # Prompt sharing is independent of write / reply permissions. An
             # off-on cycle mints a new grant, so an in-flight hook cannot reuse it.
             db.execute("""CREATE TABLE IF NOT EXISTS prompt_grants (
@@ -293,6 +297,12 @@ def mobile_db(create=False):
                 scope TEXT NOT NULL REFERENCES history_grants(scope) ON DELETE CASCADE,
                 session TEXT NOT NULL REFERENCES bindings(session) ON DELETE CASCADE,
                 parent TEXT NOT NULL, prior_turn TEXT NOT NULL, turn TEXT NOT NULL)""")
+            # A separate, explicit connection request can have a receipt before
+            # the first binding exists. Never make a provisional anchor claimable.
+            db.execute("""CREATE TABLE IF NOT EXISTS connection_receipts (
+                id TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES history_grants(scope) ON DELETE CASCADE,
+                session TEXT NOT NULL UNIQUE, thread TEXT NOT NULL, turn TEXT NOT NULL,
+                prior TEXT, generation TEXT NOT NULL, stamp INTEGER NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS desktop_runs (
                 session TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES projects(scope) ON DELETE CASCADE,
                 thread TEXT NOT NULL, turn TEXT NOT NULL, mid TEXT NOT NULL, started INTEGER NOT NULL)""")
@@ -319,12 +329,13 @@ def management_rows(db, profile, cwd=None):
     """Take a consistent snapshot for review and compare it again before saving."""
     return db.execute(
         f"""SELECT p.*, r.scope AS progress, m.media_epoch, c.create_epoch, c.access,
-            a.resume_epoch, a.resume_node, a.resume_access
+            a.resume_epoch, a.resume_node, a.resume_access, v.approval_epoch
             FROM ({PROJECTS} AND (? IS NULL OR cwd=?)) AS p
             LEFT JOIN progress_grants r USING(scope)
             LEFT JOIN media_grants m USING(scope)
             LEFT JOIN create_grants c USING(scope)
-            LEFT JOIN resume_grants a USING(scope) ORDER BY p.project""",
+            LEFT JOIN resume_grants a USING(scope)
+            LEFT JOIN approval_grants v USING(scope) ORDER BY p.project""",
         (profile, cwd, cwd),
     )
 

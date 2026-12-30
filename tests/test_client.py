@@ -154,6 +154,79 @@ class ClientTests(unittest.TestCase):
         manage.hooks("rollback")
         self.assertFalse(manage.HOOKS.exists())
 
+    def test_approval_hook_is_separate_stackable_and_revoked_before_restoring(self):
+        with self.assertRaises(common.AgentNoteError):
+            manage.hooks("approvals")
+        other = {"type": "command", "command": "notify-other"}
+        before = json.dumps({"hooks": {"PermissionRequest": [{"hooks": [other]}]}}).encode()
+        manage.atomic(manage.HOOKS, before)
+        manage.hooks("install")
+        installed = manage.HOOKS.read_bytes()
+        for first, second in (("approvals", "prompts"), ("prompts", "approvals")):
+            manage.hooks(first)
+            manage.hooks(second)
+            both = manage.HOOKS.read_bytes()
+            for action in ("install", "prompts", "approvals"):
+                manage.hooks(action)
+                self.assertEqual(manage.HOOKS.read_bytes(), both)
+            entries = manage.parse(both)["hooks"]
+            self.assertEqual(entries["Stop"], [manage.group("Stop")])
+            self.assertEqual(entries["UserPromptSubmit"], [manage.group("UserPromptSubmit")])
+            self.assertEqual(entries["PermissionRequest"][0], {"hooks": [other]})
+            command = entries["PermissionRequest"][1]["hooks"][0]
+            self.assertIs(command["async"], False)
+            self.assertEqual(command["timeout"], 135)
+            self.assertTrue(command["command"].endswith("PermissionRequest --mobile-approval"))
+            self.assertEqual(
+                (manage.CODEX / "agentnote-approvals.backup.json").stat().st_mode & 0o777, 0o600
+            )
+            with common.mobile_db(create=True) as db:
+                db.execute(
+                    "INSERT OR IGNORE INTO projects VALUES('scope','demo','/demo','demo',1,0)"
+                )
+                db.execute("INSERT INTO approval_grants VALUES('scope','epoch')")
+            with self.assertRaises(common.AgentNoteError):
+                manage.hooks(first + "-rollback")
+            self.assertEqual(manage.HOOKS.read_bytes(), both)
+            with common.mobile_db() as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM approval_grants").fetchone()[0], 1
+                )
+            manage.hooks(second + "-rollback")
+            manage.hooks(first + "-rollback")
+            self.assertEqual(manage.HOOKS.read_bytes(), installed)
+            with common.mobile_db() as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM approval_grants").fetchone()[0], 0
+                )
+                self.assertEqual(db.execute("SELECT count(*) FROM projects").fetchone()[0], 1)
+        manage.hooks("rollback")
+        self.assertEqual(manage.HOOKS.read_bytes(), before)
+
+    def test_school_hook_upgrade_preserves_siblings_and_rejects_ambiguous_entries(self):
+        command = manage.group("PermissionRequest")["hooks"][0]["command"]
+        old = {"type": "command", "command": command}
+        other = {"type": "command", "command": "notify-other"}
+        entries = {
+            "Stop": [manage.group("Stop")],
+            "PermissionRequest": [{"hooks": [other, old], "matcher": "Bash"}],
+        }
+        before = json.dumps({"hooks": entries}).encode()
+        manage.atomic(manage.HOOKS, before)
+        manage.hooks("approvals")
+        manage.hooks("approvals")
+        (item,) = manage.parse(manage.HOOKS.read_bytes())["hooks"]["PermissionRequest"]
+        self.assertEqual(item, {"matcher": "Bash", "hooks": [other, manage.approval_command()]})
+        manage.hooks("approvals-rollback")
+        self.assertEqual(manage.HOOKS.read_bytes(), before)
+        for commands in ([old, old], [other], [dict(old, command=command + " --unknown")]):
+            entries["PermissionRequest"] = [dict(hooks=commands)]
+            raw = json.dumps({"hooks": entries}).encode()
+            manage.atomic(manage.HOOKS, raw)
+            with self.assertRaises(common.AgentNoteError):
+                manage.hooks("approvals")
+            self.assertEqual(manage.HOOKS.read_bytes(), raw)
+
     def test_fixed_notification_and_independent_approvals(self):
         sent = []
 

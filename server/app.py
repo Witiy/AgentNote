@@ -132,7 +132,10 @@ def setup(db):
         # v0.7.0 names its insert columns. Old and rolled-back requests never
         # opt in to discovery labels, and expire through the same cleanup path.
         for table, fields in (
-            ("an_history_jobs", ("titles INTEGER NOT NULL DEFAULT 0", "recover_id TEXT")),
+            (
+                "an_history_jobs",
+                ("titles INTEGER NOT NULL DEFAULT 0", "recover_id TEXT", "latest_id TEXT"),
+            ),
             ("an_history_entries", ("title TEXT", "preview TEXT")),
             ("an_history_turns", ("past_reply_id TEXT",)),
             # NULL means the original client supplied no reliable timing.
@@ -159,6 +162,8 @@ def setup(db):
                     "last_heartbeat INTEGER",
                     "duration_seconds INTEGER",
                     "progress TEXT",
+                    "connected_turn TEXT",
+                    "approval_handled TEXT",
                 ),
             ),
         ):
@@ -430,6 +435,8 @@ def update_preferences(request: Request, data: dict):
         return fetch_media(ticket) if action == "media_fetch" else cancel_media(ticket)
     with connect(True) as db:
         uid = identity().uid
+        if action == "approval_decide":
+            return approval_action(db, identity(), parse(wire.ApprovalDecision, data))
         if action == "mobile":
             return save_mobile(db, parse(wire.MobileUpdate, data), uid)
         if action == "organize":
@@ -470,7 +477,7 @@ def update_preferences(request: Request, data: dict):
 # the same projection. Only detail and paginated chat requests include long text.
 MESSAGE_FIELDS = """SELECT m.*,d.category,d.mode,d.times,n.device,n.session,n.project,
  n.parent_id,n.seen,n.archived,n.received_at,n.truncated,n.can_reply,
- n.started_at,n.last_heartbeat,n.duration_seconds,
+ n.started_at,n.last_heartbeat,n.duration_seconds,n.connected_turn IS NOT NULL AS connected,n.approval_handled,
  n.full_text IS NOT NULL AS has_full,n.seq,n.key_id,
  EXISTS(SELECT 1 FROM an_creates c WHERE c.uid=n.uid AND c.mid=n.mid) AS mobile_start,
  coalesce(n.permission_mode,'readonly') AS permission_mode"""
@@ -694,6 +701,10 @@ def card(row, job, can_reply, detail):
     )
     if row["mobile_start"]:
         data["mobile_start"] = True
+    if row["connected"]:
+        data["connected"] = True
+    if row["approval_handled"]:
+        data["approval_handled"] = row["approval_handled"]
     if detail:
         data["full_text"] = row["full_text"]
         if "desktop_prompt" in row.keys():
@@ -1157,7 +1168,7 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
             coalesce(n.project,'') AS project,n.session,min(n.seq) AS first_seq,max(n.seq) AS last_seq,
             min(CASE WHEN d.category='stop' THEN n.seq END) AS first_stop,
             max(CASE WHEN d.category='stop' THEN n.seq END) AS last_stop,
-            count(CASE WHEN d.category='stop' AND e.mid IS NULL THEN 1 END) AS turns,
+            count(CASE WHEN d.category='stop' AND e.mid IS NULL AND n.connected_turn IS NULL THEN 1 END) AS turns,
             sum(n.archived=0 AND n.seen=0) AS unread
           FROM an_notes n JOIN messages m ON m.id=n.mid LEFT JOIN an_delivery d ON d.mid=m.id
           LEFT JOIN an_creates e ON e.uid=n.uid AND e.mid=n.mid
@@ -1204,7 +1215,8 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
         SELECT coalesce(m.id,CASE WHEN act.stamp>:active OR act.last_heartbeat>:tracked THEN act.mid END,b.id) AS id,
           c.device,coalesce(dev.name,m.source,b.name,c.origin) AS device_name,
           coalesce(m.source,dev.name,b.name,c.origin) AS source,
-          c.project,c.session,coalesce(substr(initial.text,1,180),opening.body,'新对话') AS title,
+          c.project,c.session,CASE WHEN first.connected_turn IS NOT NULL THEN '对话 '||substr(c.session,-6)
+            ELSE coalesce(substr(initial.text,1,180),opening.body,'新对话') END AS title,
           b.id AS anchor,b.last_sync,b.revision,coalesce(b.cached,0) AS history_count,b.cached_prompts,
           substr(CASE WHEN a.created_at>=m.created_at THEN a.text ELSE coalesce(m.body,'') END,1,180) AS body,
           max(coalesce(m.created_at,0),coalesce(a.created_at,0),coalesce(act.stamp,0),
@@ -1790,6 +1802,8 @@ def inbox(
                 m.created_at DESC,m.rowid DESC LIMIT 200""",
                 (uid, cutoff, *args, t),
             ).fetchall()
+        if chat:
+            attach_approvals(db, uid, rows)
         if chat or catalog:
             extra["bridges"] = bridge_status(
                 db, uid, t, cfg, scopes if chat else extra["catalog"], chat=chat
@@ -1801,6 +1815,7 @@ def inbox(
             "server_now": t,
             "version": VERSION,
             "media_actions": True,
+            "history_connect": True,
             "settings_revision": prefs.read(db).revision,
             "mobile": {"expanded": cfg.expanded, "reply": cfg.reply, "revision": cfg.revision},
         }
@@ -2415,6 +2430,7 @@ def whole(db, actor, msg):
 # Only phone-created jobs are claimable. Ordinary history imports are
 # read-only. A separate recovery request requires an existing failed phone job.
 HISTORY_WRITES = {
+    "history_connect": wire.HistoryConnect,
     "history_batch": wire.HistoryBatch,
     "history_part": wire.HistoryPart,
     "history_finish": wire.HistoryFinish,
@@ -2829,6 +2845,7 @@ def cancel_blocked_history(db, uid):
         if (
             permission is None
             or (job["prompts"] and not permission)
+            or (job["kind"] == "connect" and not accepts_reply(cfg, prefs.read(db), job["project"]))
             or not device_enabled(uid, job["phone"], db)
         ):
             db.execute(
@@ -2868,6 +2885,33 @@ def recovery_target(db, scope, session, recover_id):
     return parent
 
 
+def check_connection(db, cfg, scope, session, latest_id, t):
+    """Only a still-visible, history-only conversation may get a new anchor."""
+    uid, device, origin, project = scope
+    if not accepts_reply(cfg, prefs.read(db), project):
+        raise HTTPException(409, "手机追问已关闭，请先核对项目设置。")
+    chats = conversation_catalog(
+        db, uid, t - cfg.retention * 86400, (device, project, session, origin)
+    )
+    if len(chats) != 1 or not chats[0].get("stub"):
+        raise HTTPException(409, "对话已有更新或正在工作，请刷新后从最新回答继续。")
+    # Same ordering as mixed_page. Never silently switch to another turn,
+    # including when another phone refreshed the cache before this request.
+    last = db.execute(
+        """SELECT mid FROM an_history_turns WHERE uid=? AND chat=? AND imported>?
+           AND full_text!='' ORDER BY created_at DESC,position,seq LIMIT 1""",
+        (uid, chats[0]["id"], t - HISTORY_TTL),
+    ).fetchone()
+    if not last or last["mid"] != latest_id:
+        raise HTTPException(409, HISTORY_FAILURES["connect_latest"])
+    if db.execute(
+        """SELECT 1 FROM an_jobs WHERE uid=? AND device=? AND project=? AND session=?
+           AND status IN ('queued','received','running') LIMIT 1""",
+        (uid, device, project, session),
+    ).fetchone():
+        raise HTTPException(409, HISTORY_FAILURES["connect_busy"])
+
+
 def request_history(db, actor, data):
     uid = actor.uid
     t = now()
@@ -2885,6 +2929,8 @@ def request_history(db, actor, data):
         raise HTTPException(409, "此项目当前不能同步输入，可仅同步回答。")
     if data.kind == "recover":
         recovery_target(db, scope, data.session, data.recover_id)
+    if data.kind == "connect":
+        check_connection(db, cfg, scope, data.session, str(data.latest_id), t)
     if data.kind == "sync":
         known = conversation_catalog(
             db,
@@ -2921,8 +2967,8 @@ def request_history(db, actor, data):
     jid = str(uuid4())
     db.execute(
         """INSERT INTO an_history_jobs(uid,id,device,origin,project,session,phone,
-           kind,n,from_ts,to_ts,prompts,titles,status,stamp,recover_id)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)""",
+           kind,n,from_ts,to_ts,prompts,titles,status,stamp,recover_id,latest_id)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)""",
         (
             uid,
             jid,
@@ -2937,6 +2983,7 @@ def request_history(db, actor, data):
             data.titles,
             t,
             str(data.recover_id) if data.recover_id else None,
+            str(data.latest_id) if data.latest_id else None,
         ),
     )
     return {"id": jid, "status": "queued"}
@@ -2944,6 +2991,12 @@ def request_history(db, actor, data):
 
 # Do not store or forward arbitrary client text, paths, account details or RPC errors.
 HISTORY_FAILURES = {
+    "connect_busy": "原会话正在工作或等待审批。请等任务结束再连接。",
+    "connect_resume": "原会话未加载。请在原电脑打开该会话，或用 anc manage 的 0 授权本节点恢复。",
+    "connect_latest": "历史与电脑最新回合不一致。请同步最近的回答后再连接。",
+    "connect_archived": "原会话已归档，请先在电脑恢复后再连接。",
+    "connect_changed": "会话或授权已变化，请刷新并核对原项目的手机追问权限。",
+    "connect_access": "请在原电脑用 anc manage 确认本项目已开启全文、手机追问和历史读取。",
     "no_binding": "原会话的续聊绑定已变化，请在电脑确认。可用同步历史查看只读回答。",
     "not_ready": "原回合仍在运行或等待审批。请等电脑完成后再找回，勿重复发送。",
     "not_completed": "电脑上的原回合已中断或失败，没有已完成的回答可找回。",
@@ -3068,7 +3121,7 @@ def claim_history(db, actor, data):
     expire_history(db, uid, t)
     cancel_blocked_history(db, uid)
     row = db.execute(
-        """SELECT id,kind,project,session,n AS 'limit',from_ts,to_ts,prompts,titles,recover_id
+        """SELECT id,kind,project,session,n AS 'limit',from_ts,to_ts,prompts,titles,recover_id,latest_id
                FROM an_history_jobs WHERE uid=? AND device=? AND origin=? AND status='queued'
                ORDER BY rowid LIMIT 1""",
         source,
@@ -3082,6 +3135,23 @@ def claim_history(db, actor, data):
     )
     payload = {k: v for k, v in dict(row).items() if v is not None}
     payload["prompts"] = bool(row["prompts"])
+    if row["kind"] == "connect":
+        payload.pop("limit")
+        try:
+            check_connection(
+                db,
+                mobile_settings(db, uid),
+                (*source, row["project"]),
+                row["session"],
+                row["latest_id"],
+                t,
+            )
+        except HTTPException as exc:
+            db.execute(
+                "UPDATE an_history_jobs SET status='failed',error=? WHERE uid=? AND id=?",
+                (exc.detail, uid, row["id"]),
+            )
+            return {"job": None}
     if row["kind"] == "sync":
         failed = past_replies(db, (*source, row["project"]), row["session"])
         if failed:
@@ -3365,6 +3435,95 @@ def recover_answer(db, actor, request, data, t):
     return {"ok": True, "recovered_id": mid}
 
 
+def connect_history(db, actor, job, data, t):
+    """A separate, silent continuation point. No cached text becomes a live Stop."""
+    uid, jid = actor.uid, job["id"]
+    scope = history_scope(job)
+    if (
+        job["kind"] != "connect"
+        or project_scope(uid, actor.device, data.source, job["project"]) != scope
+    ):
+        raise HTTPException(404, "未找到本机连接请求。")
+    check_connection(db, mobile_settings(db, uid), scope, job["session"], job["latest_id"], t)
+    actual = str(data.latest_id)
+    if job["latest_id"] not in (actual, history_alias((*scope, job["session"]), actual)):
+        db.execute(
+            "UPDATE an_history_jobs SET status='failed',error=?,stamp=? WHERE uid=? AND id=?",
+            (HISTORY_FAILURES["connect_latest"], t, uid, jid),
+        )
+        return {"ok": True, "connected_id": None, "error": "connect_latest"}
+    if lookup(db, jid) or erased(db, uid, actor.device, jid):
+        raise HTTPException(409, "原会话连接编号已失效。")
+    # Use the server-generated request ID, not an imported ID or local thread
+    # identifier. Only a subsequent, separately verified reply can start work.
+    summary = "已连接原会话，可从最新一轮继续。"
+    db.execute(
+        """INSERT INTO messages(id,source,kind,title,body,options,created_at,request_hash)
+           VALUES(?,?,'notify','已连接原会话',?,'[]',?,?)""",
+        (jid, actor.name or data.source, summary, t, digest("connect:" + jid)),
+    )
+    db.execute(
+        "INSERT INTO an_delivery(mid,category,mode,first_at) VALUES(?,'stop','silent',?)",
+        (jid, t),
+    )
+    db.execute(
+        """INSERT INTO an_notes(uid,mid,device,project,session,seen,can_reply,permission_mode,
+           key_id,full_text,connected_turn) VALUES(?,?,?,?,?,1,1,?,?,?,?)""",
+        (
+            uid,
+            jid,
+            actor.device,
+            job["project"],
+            job["session"],
+            data.permission_mode,
+            data.key_id,
+            summary,
+            actual,
+        ),
+    )
+    db.execute(
+        "UPDATE an_history_jobs SET status='completed',count=1,stamp=? WHERE uid=? AND id=?",
+        (t, uid, jid),
+    )
+    return {"ok": True, "connected_id": jid}
+
+
+def connection_receipt(db, actor, data):
+    # A missing acknowledgement never causes another connection. The write
+    # transaction serializes this check with any late original commit.
+    uid, jid = actor.uid, str(data.id)
+    job = db.execute(
+        """SELECT * FROM an_history_jobs WHERE uid=? AND device=? AND id=? AND kind='connect'""",
+        (uid, actor.device, jid),
+    ).fetchone()
+    if not job or history_scope(job) != project_scope(
+        uid, actor.device, data.source, job["project"]
+    ):
+        return {"ok": True, "connected_id": None}
+    if job["status"] == "running":
+        db.execute(
+            "UPDATE an_history_jobs SET status='failed',error=? WHERE uid=? AND id=?",
+            (HISTORY_FAILURES["connect_changed"], uid, jid),
+        )
+    cfg = mobile_settings(db, uid)
+    note = lookup(db, jid)
+    valid = (
+        job["status"] == "completed"
+        and note
+        and note["connected"]
+        and note["can_reply"]
+        and note["device"] == actor.device
+        and note["session"] == job["session"]
+        and note["project"] == job["project"]
+        and note["created_at"] > now() - cfg.retention * 86400
+        and device_enabled(uid, job["phone"], db)
+        and history_grant(db, cfg, history_scope(job)) is not None
+        and accepts_reply(cfg, prefs.read(db), job["project"])
+        and latest(db, uid, note, idle=True)
+    )
+    return {"ok": True, "connected_id": jid if valid else None}
+
+
 def submit_history(db, actor, data):
     t = now()
     uid = actor.uid
@@ -3381,6 +3540,12 @@ def submit_history(db, actor, data):
     permission = history_grant(db, mobile_settings(db, uid), history_scope(job))
     if permission is None or (job["prompts"] and not permission):
         raise HTTPException(409, "项目授权或同步设置已更改。")
+    if isinstance(data, wire.HistoryConnect):
+        return connect_history(db, actor, job, data, t)
+    if job["kind"] == "connect" and not (
+        isinstance(data, wire.HistoryFinish) and data.status == "failed" and not data.terminal
+    ):
+        raise HTTPException(409, "连接原会话只接受原电脑核对结果。")
     if isinstance(data, wire.HistoryFinish):
         if data.terminal:
             if job["kind"] != "recover":
@@ -3411,6 +3576,8 @@ def submit_history(db, actor, data):
                 if job["kind"] == "recover"
                 else "电脑未能完成历史请求。请核对原对话，并确认客户端已更新。"
             )
+            if job["kind"] == "connect":
+                fallback = "请确认电脑端已升级到 v0.9.4 或以上并重启 Bridge，再检查项目授权。"
             error = HISTORY_FAILURES.get(data.error, fallback)
         db.execute(
             "UPDATE an_history_jobs SET status=?,error=?,stamp=? WHERE uid=? AND id=?",
@@ -3502,6 +3669,16 @@ def publish(db, actor, msg, tasks, *, recovered=False):
         return result
     if erased(db, uid, actor.device, mid) or (alias and erased(db, uid, actor.device, alias)):
         return prefs.remember(mid, "off", t)
+    if (
+        alias
+        and db.execute(
+            """SELECT 1 FROM an_notes WHERE uid=? AND device=? AND session=? AND project=?
+           AND connected_turn=?""",
+            (uid, actor.device, msg.session, msg.project, mid),
+        ).fetchone()
+    ):
+        # A delayed duplicate Stop must not replace a freshly verified binding.
+        return dict(prefs.remember(mid, "off", t), stale=True)
     retry = prefs.suppressed(mid, t)
     # Only an explicit, revalidated recovery can supersede a filtered Stop
     # receipt. Erased IDs above remain blocked even on that path.
@@ -3702,6 +3879,159 @@ def publish(db, actor, msg, tasks, *, recovered=False):
     return view(lookup(db, mid))
 
 
+# One synchronous PermissionRequest hook owns each short-lived request.
+# Commands, patches and signed decisions stay out of SQLite and push payloads.
+APPROVAL_TTL = 120
+approval_lock = threading.Lock()
+pending_approvals = {}
+
+
+@dataclass
+class PendingApproval:
+    request: wire.ApprovalRequest
+    device: str
+    deadline: float
+    expires_at: int
+    revisions: tuple
+    phone: str | None = None
+    answer: wire.ApprovalDecision | None = None
+
+
+def forget_approval(key, deadline):
+    with approval_lock:
+        current = pending_approvals.get(key)
+        if current and current.deadline == deadline:
+            pending_approvals.pop(key)
+
+
+def approval_policy(db, uid, project):
+    cfg = mobile_settings(db, uid)
+    policy = prefs.read(db)
+    if (
+        accepts_reply(cfg, policy, project)
+        and cfg.override(policy, project).levels.permission != "off"
+    ):
+        return cfg.revision, policy.revision
+    return None
+
+
+def request_approval(db, actor, data, tasks):
+    uid, mid = actor.uid, str(data.id)
+    revisions = approval_policy(db, uid, data.project)
+    if not revisions or lookup(db, mid) or erased(db, uid, actor.device, mid):
+        raise HTTPException(409, "审批请求不可用，请在原电脑核对。")
+    key = (uid, mid)
+    with approval_lock:
+        if (
+            key in pending_approvals
+            or len(pending_approvals) >= 32
+            or sum(account == uid for account, _ in pending_approvals) >= 6
+        ):
+            raise HTTPException(429, "待审批请求过多，请在原电脑处理。")
+        notice = Message(
+            id=data.id,
+            category="permission",
+            kind="notify",
+            source=data.source,
+            project=data.project,
+            session=data.session,
+            title="Codex 请求权限",
+            body="请打开原会话核对本次操作。手机审批已过期时，请在电脑处理。",
+        )
+        result = publish(db, actor, notice, tasks)
+        if result["status"] != "notice" or result["delivery"] not in ("push", "silent"):
+            raise HTTPException(409, "手机审批已关闭。")
+        deadline = time.monotonic() + APPROVAL_TTL
+        expires = now() + APPROVAL_TTL
+        pending_approvals[key] = PendingApproval(data, actor.device, deadline, expires, revisions)
+        timer = threading.Timer(APPROVAL_TTL, forget_approval, (key, deadline))
+        timer.daemon = True
+        timer.start()
+    return {"ok": True, "state": "waiting", "expires_at": expires}
+
+
+def approval_valid(db, key, ticket):
+    uid, mid = key
+    req = ticket.request
+    note = lookup(db, mid)
+    return (
+        time.monotonic() < ticket.deadline
+        and now() < ticket.expires_at
+        and note
+        and note["category"] == "permission"
+        and note["device"] == ticket.device
+        and note["session"] == req.session
+        and note["project"] == req.project
+        and not note["archived"]
+        and latest(db, uid, note)
+        and device_enabled(uid, ticket.device, db)
+        and (not ticket.phone or device_enabled(uid, ticket.phone, db))
+        and approval_policy(db, uid, req.project) == ticket.revisions
+    )
+
+
+def attach_approvals(db, uid, rows):
+    # Never include the operation in the directory, notifications, or exports.
+    for item in rows:
+        if item.get("category") != "permission":
+            continue
+        key = (uid, item["id"])
+        with approval_lock:
+            ticket = pending_approvals.get(key)
+            if ticket and approval_valid(db, key, ticket):
+                req = ticket.request
+                item["approval"] = dict(
+                    tool=req.tool,
+                    command=req.command,
+                    reason=req.reason,
+                    key_id=req.key_id,
+                    expires_at=ticket.expires_at,
+                    state="decided" if ticket.answer else "waiting",
+                )
+
+
+def approval_action(db, actor, data):
+    key = (actor.uid, str(data.id))
+    deciding = isinstance(data, wire.ApprovalDecision)
+    with approval_lock:
+        ticket = pending_approvals.get(key)
+        if (
+            ticket
+            and not deciding
+            and (actor.device != ticket.device or data.source != ticket.request.source)
+        ):
+            raise HTTPException(404, "未找到本机审批。")
+        if not ticket or not approval_valid(db, key, ticket):
+            pending_approvals.pop(key, None)
+            if isinstance(data, wire.ApprovalPoll):
+                return {"state": "expired"}
+            raise HTTPException(409, "审批已失效，请回到原电脑核对。")
+        if deciding:
+            if ticket.answer:
+                raise HTTPException(409, "已提交一次审批，请等待电脑核验。")
+            ticket.answer, ticket.phone = data, actor.device
+            return {"ok": True, "state": "decided"}
+        if isinstance(data, wire.ApprovalPoll):
+            if not ticket.answer:
+                return {"state": "waiting"}
+            return {
+                "state": "decided",
+                "decision": ticket.answer.decision,
+                "proof": ticket.answer.proof,
+            }
+        # Only a verified synchronous Hook can claim this response, once. A
+        # dropped acknowledgement falls back to Codex, never to a second grant.
+        pending_approvals.pop(key)
+        if data.handled:
+            if not ticket.answer:
+                raise HTTPException(409, "尚无手机决定。")
+            db.execute(
+                "UPDATE an_notes SET approval_handled=?,seen=1 WHERE uid=? AND mid=?",
+                (ticket.answer.decision, *key),
+            )
+        return {"ok": True}
+
+
 @app.post("/api/messages", dependencies=AGENT)
 def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
     if hasattr(request.state, "exchange"):
@@ -3721,11 +4051,14 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
         with connect(write=query.job_id is not None) as db:
             cfg = mobile_settings(db, actor.uid)
             result = {**cfg.allowed(query.project), "supports_inherit": True}
-            result["reply"] = accepts_reply(cfg, prefs.read(db), query.project)
+            policy = prefs.read(db)
+            result["reply"] = accepts_reply(cfg, policy, query.project)
             if query.source is not None:
                 scope = project_scope(actor.uid, actor.device, query.source, query.project)
                 sharing = live_enabled(db, cfg, scope)
                 result.update(
+                    supports_approvals=result["reply"]
+                    and cfg.override(policy, query.project).levels.permission != "off",
                     supports_heartbeat=True,
                     supports_progress=True,
                     progress_sync=sharing,
@@ -3738,6 +4071,11 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
                 result["job_valid"] = job_valid(db, actor, query, cfg)
             return result
     with connect(True) as db:
+        if action == "approval_request":
+            return request_approval(db, actor, parse(wire.ApprovalRequest, data), tasks)
+        if action in ("approval_poll", "approval_close"):
+            model = wire.ApprovalPoll if action == "approval_poll" else wire.ApprovalClose
+            return approval_action(db, actor, parse(model, data))
         if action == "progress_off":
             revoke = parse(wire.ProgressOff, data)
             block_progress(
@@ -3754,6 +4092,8 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
             return bind_create(db, actor, parse(wire.CreateBind, data))
         if action == "history_claim":
             return claim_history(db, actor, parse(wire.HistoryClaim, data))
+        if action == "history_connect_status":
+            return connection_receipt(db, actor, parse(wire.HistoryConnectStatus, data))
         if isinstance(action, str) and action in HISTORY_WRITES:
             return submit_history(db, actor, parse(HISTORY_WRITES[action], data))
         if action == "chunk":

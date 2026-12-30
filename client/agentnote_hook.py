@@ -19,6 +19,7 @@ from agentnote_common import (
     configuration,
     grant,
     keep_alive,
+    management_row,
     mobile_db,
     permission_mode,
     profile_id,
@@ -95,6 +96,176 @@ def desktop_policy(cfg, project):
     if code != 200:
         raise AgentNoteError(f"AgentNote 请求失败，HTTP {code}。")
     return policy
+
+
+# PermissionRequest can authorize a live operation. Only the separately
+# installed synchronous Hook may respond. The ordinary Hook stays neutral.
+APPROVAL_PRIVATE = re.compile(
+    r"(?:\b(?:[a-z0-9_]+[_-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|"
+    r"access[_-]?key|private[_-]?key|authorization|cookie|credentials?)\b"
+    r"|\b(?:gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[a-z0-9_-]{10,}"
+    r"|://[^\s/]+@|(?:^|[\s/])\.env\b|(?:^|\s)(?:--user[=\s]|-u)\s*\S+:\S+"
+    r"|\b(?:mysql(?:dump)?|mariadb|sshpass|docker\s+login)\b[^\n]*\s-p"
+    r"|\b(?:AWS_SECRET_ACCESS_KEY|PGPASSWORD|DATABASE_URL|CLIENT_SECRET)\b)",
+    re.I,
+)
+
+
+def approval_details(event):
+    tool = event.get("tool_name")
+    data = event.get("tool_input")
+    if (
+        tool not in ("Bash", "apply_patch")
+        or not canonical_id(event.get("session_id"))
+        or not canonical_id(event.get("turn_id"))
+        or not isinstance(data, dict)
+        or data.keys() - {"command", "description", "sandbox_permissions"}
+        or event.get("permission_mode", "default") not in ("default", "acceptEdits")
+        or any(
+            k in event for k in ("network", "network_approval_context", "additional_permissions")
+        )
+    ):
+        return
+    command = data.get("command")
+    reason = data.get("description")
+    if reason is None:
+        reason = ""
+    if not isinstance(command, str) or not isinstance(reason, str):
+        return
+    # Managed network approvals can be reported as Bash with the *original*
+    # command and a network-access description. They belong in the terminal.
+    if any(re.match(r"\s*network[-_ ]access\b", text, re.I) for text in (command, reason)):
+        return
+    if "sandbox_permissions" in data:
+        if tool != "Bash" or data["sandbox_permissions"] != "require_escalated":
+            return
+        reason = "请求在沙箱外运行。" + reason
+    if not command.strip() or len(command) > 6000 or len(reason) > 500:
+        return
+    for text in (command, reason):
+        if (
+            any(not ch.isprintable() and ch not in "\n\t" for ch in text)
+            or PRIVATE_VALUE.search(text)
+            or APPROVAL_PRIVATE.search(text)
+        ):
+            return
+    return tool, command, reason
+
+
+def approval_grant(cfg, cwd):
+    if not isinstance(cwd, str) or not Path(cwd).is_absolute() or configuration() != cfg:
+        return
+    with mobile_db() as db:
+        if db is None:
+            return
+        row = management_row(db, profile_id(cfg), str(Path(cwd).resolve(strict=True)))
+        if (
+            row
+            and row["approval_epoch"]
+            and row["reply"]
+            and permission_mode(row) == "inherit"
+            and re.fullmatch(r"anp_[a-zA-Z0-9_-]{24}", row["project_key"])
+        ):
+            return row
+
+
+def approval_enabled(cfg, project):
+    policy = desktop_policy(cfg, project)
+    return policy.get("supports_approvals") is True and allowed(project, policy)[1]
+
+
+def approval_decision(request, reply, key):
+    decision = reply.get("decision")
+    proof = reply.get("proof")
+    if (
+        reply.get("state") != "decided"
+        or decision not in ("allow", "deny")
+        or not isinstance(proof, str)
+        or not re.fullmatch("[0-9a-f]{64}", proof)
+    ):
+        return
+    values = [request[k] for k in ("id", "session", "project", "tool", "command", "reason")]
+    data = json.dumps(
+        ["agentnote.approval.v1", *values, decision], ensure_ascii=False, separators=(",", ":")
+    ).encode()
+    if hmac.compare_digest(hmac.digest(key, data, "sha256").hex(), proof):
+        return decision
+
+
+def mobile_approval(event):
+    if (
+        event.get("hook_event_name") != "PermissionRequest"
+        or event.get("stop_hook_active")
+        or event.get("agent_id")
+        or event.get("agent_type")
+        or event.get("parent_thread_id")
+        or event.get("is_subagent")
+    ):
+        return {}
+    limit = time.monotonic() + 120
+    cfg = configuration()
+    cwd = event.get("cwd")
+    details = approval_details(event)
+    project = approval_grant(cfg, cwd) if details else None
+    if not project or not approval_enabled(cfg, project):
+        # Preserve the old generic notification without uploading any tool input.
+        deliver(event, "PermissionRequest")
+        return {}
+    tool, command, reason = details
+    key = project["project_key"].encode()
+    ticket = dict(id=str(uuid4()), source=cfg[2])
+    request = dict(
+        action="approval_request",
+        **ticket,
+        project=project["project"],
+        session=session_key(project["scope"], event["session_id"]),
+        key_id=hashlib.sha256(key).hexdigest()[:24],
+        tool=tool,
+        command=command,
+        reason=reason,
+    )
+    if approval_grant(cfg, cwd) != project:
+        return {}
+    handled = False
+    try:
+        sent = post(cfg, request)
+        expires = sent.get("expires_at")
+        if sent.get("ok") is not True or sent.get("state") != "waiting" or type(expires) is not int:
+            return {}
+
+        def active():
+            return (
+                approval_grant(cfg, cwd) == project
+                and time.monotonic() < limit
+                and time.time() < expires
+            )
+
+        while active():
+            time.sleep(2.5)
+            if time.monotonic() >= limit or time.time() >= expires:
+                break
+            answer = post(cfg, dict(action="approval_poll", **ticket))
+            if answer.get("state") == "waiting":
+                continue
+            decision = approval_decision(request, answer, key)
+            if not decision or not active() or not approval_enabled(cfg, project) or not active():
+                break
+            # Require a single, confirmed consume. A lost response, expired
+            # request or changed authorization leaves the decision to Codex.
+            ack = post(cfg, dict(action="approval_close", **ticket, handled=True))
+            handled = ack.get("ok") is True
+            if handled and active():
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": {"behavior": decision},
+                    }
+                }
+            break
+    finally:
+        if not handled and time.monotonic() < limit + 4:
+            post(cfg, dict(action="approval_close", **ticket, handled=False))
+    return {}
 
 
 def finish_prompt(project, session, turn):
@@ -484,18 +655,21 @@ def deadline(*_):
 
 
 def main():
+    approval = sys.argv[1:] == ["PermissionRequest", "--mobile-approval"]
+    output = {}
     try:
         signal.signal(signal.SIGALRM, deadline)
-        signal.alarm(2 if sys.argv[1:] == ["Interrupt"] else 6)
+        signal.alarm(125 if approval else 2 if sys.argv[1:] == ["Interrupt"] else 6)
         raw = sys.stdin.buffer.read(LIMIT + 1)
-        if len(raw) <= LIMIT and len(sys.argv) == 2:
+        if len(raw) <= LIMIT and approval:
+            output = mobile_approval(json.loads(raw))
+        elif len(raw) <= LIMIT and len(sys.argv) == 2:
             deliver(json.loads(raw), sys.argv[1])
     except Exception:
         pass
     finally:
         signal.alarm(0)
-    # {} is neutral for Codex events, regardless of network or input.
-    print("{}")
+    print(json.dumps(output))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # AgentNote 架构与数据流
 
-本文覆盖 [v0.9.3 及其对旧版本的兼容处理](CHANGELOG.md)。第一次接手可先读[开发指南](AGENTS.md)。字段、错误码和版本差异以 [API 文档](docs/api.md) 及对应版本的实现为准。
+本文覆盖 [v0.9.4 及其对旧版本的兼容处理](CHANGELOG.md)。第一次接手可先读[开发指南](AGENTS.md)。字段、错误码和版本差异以 [API 文档](docs/api.md) 及对应版本的实现为准。
 
 ## 1. 系统边界
 
@@ -52,7 +52,7 @@ flowchart TD
 ### MCP 提问与电脑事件
 
 1. `notify` 或 `ask` 向 `POST /api/messages` 发送消息。手机通过 `POST /api/questions/{mid}/reply` 回答问题，`wait_for_reply` 通过 `GET /api/questions/{mid}` 轮询结果。此操作返回原 MCP 调用方，无需 Bridge 启动新回合。
-2. `Stop` 在未授权目录只发送固定提醒。授权目录可上传最终回答，最多 120,000 字符。`PermissionRequest` 只提供提醒，审批仍在电脑完成。
+2. `Stop` 在未授权目录只发送固定提醒。授权目录可上传最终回答，最多 120,000 字符。普通 `PermissionRequest` 只提供提醒，单次手机审批需要独立安装与授权。
 3. 安装并信任附加 Hook 后，`UserPromptSubmit` 和 `Interrupt` 可上报开始与中断。已允许同步输入时，最多上传 4,000 字符。手机临时预览最多 10 分钟，电脑暂存输入与最终回答的配对窗口为一小时。`Stop` 到达后按同轮编号合并。预览消失不代表执行结束。
 
 ### 手机新建对话
@@ -114,6 +114,13 @@ flowchart TD
 - **最新追问失败**　`followup.recoverable` 表示可以请求核对。`recovery_target`、`recovery_run` 和 `HistoryUpload.recover` 验证追问及历史权限、本地绑定和原回合。仅当结果匹配时，`recover_answer` 通过 `publish(recovered=True)` 补回一条回答。`resolve_receipt` 处理本地回执。缺少证据时不猜测、不重跑。
 - **已产生更新的回合**　普通历史同步可用 `past_reply_id` 将旧回答放回原问题下。`history_result_id` 随缓存清理。最新续聊位置保持不变。遇到授权前旧通知占用编号时，`history_alias` 为对应范围的只读历史生成独立编号。
 - **清理和恢复**　普通消息默认保存 7 天，可选 1、7、30 天。导入的只读历史独立保留 24 小时。手机删除只清理云端对应记录。原会话仍在、权限有效时可再次主动读取。详细操作见 [iPhone 指南](docs/iphone.md)。
+
+### v0.9.4 附件、连接与审批
+
+- 附件的等待、电脑分片上传和手机流式读取分别计时。手机收到 200 后，以实际字节更新进度和 30 秒停滞计时器，核对类型、长度和大小上限。中断只提示手动重试。仍为一次性下载。
+- `connect` 使用历史任务通道，要求导入的可见最新消息和本机最新完成回合匹配。手机不能提交原始会话编号。Bridge 核对授权、节点、目录、空闲状态并写入本地 `connection_receipts`。服务端生成独立、静默且已读的续聊入口，`connected_turn` 仅用于去重，不复制历史正文或文件资格。收到确认后电脑才写绑定，回执不明时只查结果。发送仍须经过正常追问校验。
+- 同步 PermissionRequest Hook 核对本机 `approval_grants`、项目密钥、云端策略和操作字段。支持的命令或补丁由服务端单进程内存短暂中转。仅在有效申请期间轮询。手机签名绑定申请、项目、会话、操作及决定。Hook 核验并确认消费后才向 Codex 返回单次决定。旧客户端、重启、超时和撤权都不代答。
+- 服务端启动幂等补齐 `an_notes.connected_turn`、`an_notes.approval_handled` 和 `an_history_jobs.latest_id`。既有记录均为空。电脑端按需建表，原项目不自动获得审批权。
 
 ### v0.9.3 登录、资源传输与推送
 
