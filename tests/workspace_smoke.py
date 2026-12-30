@@ -10,7 +10,7 @@ import os
 import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from playwright.sync_api import sync_playwright
 
@@ -218,6 +218,7 @@ def workspace(page, output):
         page.click("#newChat")
 
     assert page.locator("#recentRows .session-row").count() == 2
+    assert not page.locator(".bridge-status:visible").count()  # v0.9.0 with no presence data
     assert page.inner_text("#inboxCount") == "1"
     snap("home")
     page.click("#openInbox")
@@ -351,6 +352,160 @@ def workspace(page, output):
     assert not errors, errors
 
 
+def reconnect(page, output):
+    """No automatic retry. Only the latest, explicitly unsubmitted follow-up qualifies."""
+    fixture = Workspace()
+    row = fixture.catalog[1]
+    item = fixture.items[2]
+    row.update(
+        task="failed", not_submitted=True, duration_seconds=None, title="整理三组样本的分析结果"
+    )
+    step = dict(
+        id="bdaaad9e-f89c-40ab-bae3-18c12ffb8fd0",
+        status="failed",
+        text="请继续整理成一份 PDF 报告，保留原始图表和图注。",
+        created_at=SECONDS - 60,
+        error="原会话尚未加载，请在电脑上开启恢复权限或打开原会话。",
+        retryable=True,
+        not_submitted=True,
+        recoverable=False,
+    )
+    item.update(
+        **INHERIT,
+        followup=step,
+        desktop_prompt="先检查三组样本的分布，再给我一个报告提纲。",
+        full_text=(
+            "三组样本的散点图和图例已经更新。建议把报告分为三个部分。\n\n"
+            "- **样本概览**　汇总每组样本量和质控结果。\n"
+            "- **组间比较**　用同一套坐标轴展示三组分布。\n"
+            "- **结果解读**　列出主要差异和需要复核的样本。"
+        ),
+    )
+    active = dict(
+        device="owner",
+        source=row["source"],
+        online=True,
+        daemon=True,
+        node="6b43e72b2029",
+        sessions={row["session"]: "manual"},
+        stamp=SECONDS - 8,
+    )
+    bridges = [
+        dict(active, stamp=SECONDS, node="3de811c61404", sessions={}),
+        dict(active, source="工作站", stamp=SECONDS - 48, node="198a1d7c8da2"),
+        active,
+    ]
+    requests, errors = [], []
+
+    def serve(route):
+        req = route.request
+        url = urlsplit(req.url)
+        if url.path == "/api/inbox":
+            data = dict(version="0.9.1", server_now=SECONDS, bridges=bridges)
+            if "chat=1" in req.url:
+                data.update(items=[item], conversation=row)
+            else:
+                data.update(items=fixture.items, catalog=fixture.catalog)
+            return route.fulfill(json=data)
+        if url.path == "/api/questions/done/reply":
+            requests.append(req.post_data_json)
+            if len(requests) == 1:
+                return route.abort()
+            row.update(task="queued", not_submitted=False)
+            item.update(
+                followup=dict(
+                    id=requests[-1]["id"], text=step["text"], created_at=SECONDS, status="queued"
+                )
+            )
+            return route.fulfill(json={"ok": True, "status": "queued"})
+        return fixture.serve(route)
+
+    def snap(name):
+        check_widths(page)
+        if output:
+            page.evaluate("document.fonts.ready")
+            output.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=output / ("v091-" + name + ".png"))
+            page.screenshot(path=output / ("v091-" + name + "-small.png"), scale="css")
+
+    page.set_default_timeout(6000)
+    page.add_init_script(MOCK_BROWSER + "sessionStorage.setItem('agentnote.phone','example')")
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.route("**/*", serve)
+    page.clock.set_fixed_time(NOW)
+    page.goto(ORIGIN)
+    page.wait_for_selector(".device-row .bridge-status")
+    assert page.locator(".device-row .bridge-status").all_text_contents() == ["在线", "离线"]
+    assert "未提交" in page.inner_text("#recentRows")
+    snap("devices")
+    bridges.append(dict(active, device="unused", source="备用电脑", sessions={}))
+    page.evaluate("sync()")
+    page.locator(".device-row", has_text="备用电脑").click()
+    assert page.is_visible("#bridgeNodes") and page.is_visible("#dirEmpty")
+    assert page.is_hidden("#newChat") and page.is_hidden("#findLocal")
+    page.click("#dirBack")
+    bridges.pop()
+    page.locator(".device-row", has_text=row["source"]).click()
+    assert active["node"] in page.inner_text("#bridgeNodes")
+    assert bridges[1]["node"] not in page.inner_text("#bridgeNodes")
+    page.click("#projectRows .project-row")
+    page.locator("#sessionRows .session-row", has_text=row["title"]).click()
+    page.wait_for_selector("#composer .retry-turn")
+    assert "未提交" in page.inner_text("#threadTask") and "未提交" in page.inner_text(
+        ".user-status"
+    )
+    assert not page.locator(".recover-turn").count()
+    assert "需手动恢复" in page.inner_text("#threadBridge")
+    page.click("#threadTitle")
+    assert "anc manage" in page.inner_text("#bridgeDetails")
+    assert active["node"] in page.inner_text("#bridgeDetails")
+    snap("resume")
+    page.click("#threadTitle")
+    active["sessions"][row["session"]] = "saved"
+    page.evaluate("sync()")
+    page.wait_for_selector("#threadBridge:has-text('发送时恢复')")
+    snap("retry")
+    page.click("#composer .retry-turn")
+    assert not requests and page.is_disabled("#historyBottom .solid")
+    assert step["text"] in page.inner_text("#historyContent")
+    snap("confirm")
+    page.fill("#project-code-done", CODE)
+    step["retryable"] = False
+    page.evaluate("sync()")
+    page.click("#historyBottom .solid")
+    page.wait_for_selector("#historyError")
+    assert not requests
+    page.click("#historyClose")
+    assert not page.locator(".retry-turn,.recover-turn").count()
+    step["retryable"] = True
+    page.evaluate("sync()")
+    page.click("#composer .retry-turn")
+    page.fill("#project-code-done", CODE)
+    page.click("#historyBottom .solid")
+    page.wait_for_selector("#historyError:has-text('未确认')")
+    assert len(requests) == 1
+    command = requests[0]
+    assert UUID(command["id"]).version == 4 and command["id"] != step["id"]
+    assert command["retry_of"] == step["id"] and command["text"] == step["text"]
+    assert command["action"] == "continue" and command["permission_mode"] == "inherit"
+    payload = [
+        "agentnote.inherit.v1",
+        "continue",
+        command["id"],
+        item["id"],
+        row["session"],
+        "",
+        step["text"],
+    ]
+    msg = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    assert command["proof"] == hmac.new(CODE.encode(), msg, "sha256").hexdigest()
+    page.click("#historyBottom .solid")
+    page.wait_for_selector("#threadTask:has-text('排队中')")
+    assert requests == [command, command]
+    assert not page.locator(".retry-turn,.recover-turn").count()
+    assert not errors, errors
+
+
 def creation_loopback(page, origin, tokens, http):
     """The advertised, empty project is pinnable and uses the normal chat API once bound."""
     errors = []
@@ -402,8 +557,66 @@ def creation_loopback(page, origin, tokens, http):
     page.click("#openInbox")
     page.click("#all")
     assert not page.locator("article").count()
+    retry_loopback(page, origin, tokens, http)
     assert not errors, errors
     page.close()
+
+
+def retry_loopback(page, origin, tokens, http):
+    """Use the real API to distinguish pre-submit rejection from an uncertain failure."""
+
+    def send(**body):
+        return post_api(http, origin, "messages", tokens["agent"], **body)
+
+    session = "z" * 24
+    mid = str(uuid4())
+    send(
+        id=mid,
+        kind="notify",
+        category="stop",
+        source="电脑",
+        project="资料整理",
+        session=session,
+        title="资料目录",
+        body="已整理资料目录。",
+        full_text="已整理资料目录。",
+        can_reply=True,
+    )
+    presence = dict(source="电脑", node="b" * 12, daemon=False, sessions={session: "unknown"})
+    assert send(action="claim", sessions=[], presence=presence)["job"] is None
+    page.goto(origin + "/#" + mid)
+    page.wait_for_selector("#threadBridge:has-text('按需启动')")
+    text = "请列出目录内的文件名。"
+    page.fill("#composer textarea", text)
+    presence.update(daemon=True, sessions={session: "loaded"})
+    send(action="claim", sessions=[], presence=presence)
+    page.evaluate("sync()")
+    assert page.input_value("#composer textarea") == text
+    assert page.inner_text("#threadBridge") == "已加载"
+    page.click("#composer .continue .solid")
+    page.wait_for_selector(".user-status.queued")
+    job = send(action="claim", sessions=[session])["job"]
+    send(
+        action="receipt",
+        id=job["id"],
+        status="failed",
+        error="请等待当前任务结束。",
+        not_submitted=True,
+    )
+    page.click("#chatRefresh")
+    page.wait_for_selector("#composer .retry-turn")
+    assert page.inner_text("#threadTask") == "未提交"
+    page.click("#composer .retry-turn")
+    assert page.is_hidden("#historyContent .project-verify")
+    assert send(action="claim", sessions=[session])["job"] is None
+    page.click("#historyBottom .solid")
+    page.wait_for_selector(".user-status.queued")
+    retry = send(action="claim", sessions=[session])["job"]
+    assert retry["id"] != job["id"] and retry["parent_id"] == mid and retry["text"] == text
+    send(action="receipt", id=retry["id"], status="failed", error="未确认提交。")
+    page.click("#chatRefresh")
+    page.wait_for_selector("#composer .recover-turn")
+    assert not page.locator(".retry-turn").count()
 
 
 def main():
@@ -412,7 +625,7 @@ def main():
     args = parser.parse_args()
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
-        page = browser.new_page(
+        phone = dict(
             viewport=dict(width=390, height=844),
             device_scale_factor=3,
             is_mobile=True,
@@ -421,12 +634,14 @@ def main():
             timezone_id="Asia/Shanghai",
             service_workers="block",
         )
-        workspace(page, args.screenshots)
-        page.close()
+        for test in (workspace, reconnect):
+            page = browser.new_page(**phone)
+            test(page, args.screenshots)
+            page.close()
         loopback(browser.new_page(service_workers="block"), creation_loopback)
         browser.close()
     print(
-        "PASS workspace, push routing, model choices, project drafts, signed create and reconnect"
+        "PASS workspace, push routing, model choices, drafts, creation, Bridge status and safe retry"
     )
 
 

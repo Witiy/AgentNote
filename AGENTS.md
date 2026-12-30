@@ -19,6 +19,7 @@
 | MCP 提问、Hook、输入和最终回答 | [MCP](client/agentnote_mcp.py)、[Hook](client/agentnote_hook.py)、[API](server/app.py) | `test_client.py`、`test_server.py`、`demo.py --check`（仓库根目录） |
 | 交互授权与新建对话 | [本机授权](client/agentnote_common.py)、[Bridge](client/manage.py)、[云端队列](server/app.py) | `test_mobile_manage.py`、`test_creation.py`、`test_create_bridge.py`、`workspace_smoke.py` |
 | 追问、追加、心跳与断线恢复 | [Bridge](client/manage.py)、[服务端](server/app.py) | `test_bridge_tracking.py`、`test_mobile_client.py`、`test_history_recovery.py` |
+| 后台服务、恢复和重试 | [后台指南](docs/background.md)、[Bridge](client/manage.py)、[队列](server/app.py) | `test_background.py`、`test_resume_bridge.py`、`test_reply_retry.py`、`workspace_smoke.py` |
 | 历史、清理、账号隔离 | [数据层](server/database.py)、[请求模型](server/models.py)、[鉴权](server/access.py) | `test_history*.py`、`test_accounts.py`、`test_conversations.py`、`test_legacy_api.py` |
 | 手机界面、公式和推送 | [页面](web/index.html)、[交互](web/app.js)、[样式](web/style.css)、[通知](web/sw.js) | `browser_smoke.py --conversations`，推送另看 [iPhone 指南](docs/iphone.md) |
 | 运行过程、图表与项目文件 | [Bridge](client/manage.py)、[Hook](client/agentnote_hook.py)、[接口](docs/api.md)、[阅读界面](web/app.js) | `test_progress.py`、`test_media.py`、`diagram_smoke.py`、`reader_smoke.py` |

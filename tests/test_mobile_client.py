@@ -630,7 +630,7 @@ class MobileTests(unittest.TestCase):
                 patch.object(
                     manage.LocalCodex,
                     "attach",
-                    side_effect=lambda _: self.mobile("permissions", "readonly"),
+                    side_effect=lambda _, **kw: self.mobile("permissions", "readonly"),
                 ),
                 self.assertRaises(common.AgentNoteError),
             ):
@@ -669,7 +669,7 @@ class MobileTests(unittest.TestCase):
                     patch.object(
                         manage.LocalCodex,
                         "attach",
-                        side_effect=lambda _: self.policy.update(change),
+                        side_effect=lambda _, **kw: self.policy.update(change),
                     ),
                     self.assertRaisesRegex(common.AgentNoteError, "追问已失效"),
                 ):

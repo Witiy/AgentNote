@@ -85,12 +85,15 @@ class Followup(Strict):
     action: Literal["continue", "steer"]
     id: UUID4
     running_id: UUID4 | None = None
+    retry_of: UUID4 | None = None
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
     permission_mode: PermissionMode = "readonly"
     proof: Proof | None = None
 
     @model_validator(mode="after")
     def validate_permission(self):
+        if self.retry_of and (self.action != "continue" or self.retry_of == self.id):
+            raise ValueError("仅允许以新编号重试未提交的追问")
         if self.permission_mode == "inherit" and not self.proof:
             raise ValueError("继承权限的消息需要验证签名")
         if self.permission_mode != "inherit" and "proof" in self.model_fields_set:
@@ -139,10 +142,26 @@ class MediaError(Strict):
     error: Literal["denied", "unavailable", "format", "size", "transfer"]
 
 
+class Presence(Strict):
+    source: Source
+    node: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{12}$")]
+    daemon: Flag
+    sessions: dict[Session, Literal["loaded", "saved", "manual", "unknown"]] = Field(max_length=100)
+
+
 class Claim(Strict):
     action: Literal["claim"]
-    sessions: list[Session] = Field(min_length=1, max_length=100)
+    sessions: list[Session] = Field(max_length=100)
     running_id: UUID4 | None = None
+    presence: Presence | None = None
+
+    @model_validator(mode="after")
+    def check_claim(self):
+        if not self.sessions and not self.presence:
+            raise ValueError("缺少会话")
+        if self.running_id and self.presence:
+            raise ValueError("仅普通轮询可上报在线状态")
+        return self
 
 
 class Receipt(Strict):
@@ -151,6 +170,13 @@ class Receipt(Strict):
     status: Literal["running", "failed", "completed"]
     error: str | None = Field(default=None, max_length=160)
     steerable: Flag = False
+    not_submitted: Flag = False
+
+    @model_validator(mode="after")
+    def check_failure(self):
+        if self.not_submitted and (self.status != "failed" or self.steerable):
+            raise ValueError("仅失败回执可标明尚未提交")
+        return self
 
 
 class RunStep(Strict):

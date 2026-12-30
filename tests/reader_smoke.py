@@ -360,6 +360,11 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
         assert {"pdf.min.mjs", "pdf.worker.min.mjs"} <= scripts
     # A real application denial must remain distinguishable from an empty gateway 403.
     phone.post("/api/preferences", json={"action": "mobile", "sync": False}).raise_for_status()
+    # The permission revision replaces the turn's DOM (can_reply changes).
+    # Apply it before requesting the attachment so a background refresh cannot
+    # discard the denial message between the HTTP response and the assertion.
+    page.evaluate("sync()")
+    page.wait_for_function("items.length > 0 && items.every(i => !i.can_reply)")
     image = page.locator(".attachment").first
     with page.expect_response(
         lambda r: (

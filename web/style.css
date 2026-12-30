@@ -1537,6 +1537,87 @@ nav button {
   background: #fff3db;
   color: #97620a;
 }
+.bridge-status {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.bridge-status::before {
+  content: '';
+  display: inline-block;
+  vertical-align: 1px;
+  width: 7px;
+  height: 7px;
+  background: #95a69e;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+.bridge-status[data-state='online']::before {
+  background: #269979;
+}
+:is(.bridge-status, #threadBridge)[data-state='online'] {
+  color: var(--green);
+}
+#bridgeNodes,
+#bridgeDetails {
+  white-space: pre-line;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+#bridgeNodes {
+  margin: -5px 0 14px;
+}
+#bridgeDetails {
+  flex-basis: 100%;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: #f4f7f5;
+  margin-top: 5px;
+}
+#threadTitle[aria-expanded='false'] ~ #bridgeDetails {
+  display: none;
+}
+#threadBridge {
+  white-space: nowrap;
+}
+#threadNumber {
+  white-space: nowrap;
+}
+#threadBridge::before {
+  content: ' · ';
+  color: var(--muted);
+}
+#threadBridge::after {
+  content: '';
+  display: inline-block;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  width: 5px;
+  height: 5px;
+  margin: 0 2px 3px 6px;
+  transform: rotate(45deg);
+}
+#threadTitle[aria-expanded='true'] #threadBridge::after {
+  transform: rotate(225deg);
+  vertical-align: -2px;
+}
+#threadBridge[data-state='offline'] {
+  color: #935400;
+}
+.chat-heading[aria-expanded='false'] .chat-path:has(#threadBridge:not([hidden])) {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+.chat-heading[aria-expanded='false'] #threadInfo {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.chat-heading[aria-expanded='true'] #threadInfo {
+  display: block;
+}
 .dir-icon svg {
   width: 23px;
   height: 23px;
@@ -1853,10 +1934,10 @@ main:has(#inbox.chatting:not([hidden])) {
 #composer .project-verify[hidden] + .permission-note {
   display: none;
 }
-body:has(#inbox.chatting:not([hidden]) #composer .recover-turn) #message {
+body:has(#inbox.chatting:not([hidden]) #composer :is(.recover-turn, .retry-turn)) #message {
   bottom: var(--compose-height, calc(112px + env(safe-area-inset-bottom)));
 }
-#composer .recover-turn {
+#composer :is(.recover-turn, .retry-turn) {
   display: flex;
   width: 100%;
   justify-content: center;

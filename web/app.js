@@ -1824,7 +1824,7 @@ function conversationInput(item, tools, root, steering) {
     const auth = token;
     const previous = retryIds.get(key);
     const request =
-      previous?.text === text
+      previous?.text === text && !previous.retry_of
         ? previous
         : {
             action: steering ? 'steer' : 'continue',
@@ -1867,6 +1867,7 @@ function conversationInput(item, tools, root, steering) {
 }
 function receiptLabel(entry) {
   if (entry.history_result_id) return '已从历史找回回答 · 只读';
+  if (entry.not_submitted === true) return '未提交给 Codex';
   const task = entry.task || entry.status;
   const label = states[task] || taskLabels[task] || '未知状态';
   const duration = finishedTime(task, entry.duration_seconds);
@@ -1943,7 +1944,8 @@ function threadCard(root, item, summary) {
   if (item.has_full) fullControl(root, item, summary, tools);
   if (step) {
     root.append(receipt(step, false));
-    if (canRecover(item)) tools.append(recoveryButton(item));
+    if (canRetry(item)) tools.append(retryButton(item));
+    else if (canRecover(item)) tools.append(recoveryButton(item));
     for (const s of step.steers || []) root.append(receipt(s, true));
     if (step.result_id)
       root.append(button('查看下一轮回复', 'plain next-turn', () => openMessage(step.result_id)));
@@ -2039,6 +2041,7 @@ let catalog = null,
 let directorySignature = '',
   composerSignature = '';
 const deviceAliases = new Map();
+let bridges = new Map();
 function deviceId(row) {
   return JSON.stringify([row.device, row.device === 'owner' ? row.source : '']);
 }
@@ -2079,6 +2082,78 @@ function shortTime(seconds) {
   return date.toDateString() === new Date().toDateString()
     ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
     : date.getMonth() + 1 + '/' + date.getDate();
+}
+// Presence is a short-lived observation, never a permission or a guarantee of
+// idleness. Use the same opaque device identity as the conversation directory.
+function bridgeOnline(node) {
+  return node.online === true && taskClock !== null &&
+    taskClock + performance.now() / 1000 - node.stamp < 45;
+}
+function nodeLabel(node) {
+  const id = '节点 ' + node.node;
+  if (!$('offline').hidden) return id + ' · 连接状态未知';
+  return bridgeOnline(node)
+    ? id + ' · 桥接在线 · ' + (node.daemon ? 'Codex 运行中' : 'Codex 按需启动')
+    : id + ' · 桥接离线 · 上次在线 ' + shortTime(node.stamp);
+}
+function bridgeText(el, text, state = '') {
+  if (el.textContent !== text) el.textContent = text;
+  if (el.hidden !== !text) el.hidden = !text;
+  if (el.dataset.state !== state) el.dataset.state = state;
+}
+function tickBridges() {
+  if (!thread) {
+    if (!directory || !catalog) return;
+    for (const label of $('deviceRows').querySelectorAll('.bridge-status')) {
+      const rows = bridges.get(label.dataset.device);
+      const live = rows?.some(bridgeOnline);
+      const state = !$('offline').hidden ? 'unknown' : live ? 'online' : 'offline';
+      bridgeText(label, !rows ? '' : state === 'unknown' ? '状态未知' : live ? '在线' : '离线', state);
+    }
+    const rows = bridges.get(deviceKey);
+    bridgeText($('bridgeNodes'), rows ? rows.map(nodeLabel).join('\n') : '');
+    return;
+  }
+  const row = thread.info;
+  const rows = row && thread.bridges?.get(deviceId(row));
+  if (!thread.chat || !rows) {
+    bridgeText($('threadBridge'), '');
+    bridgeText($('bridgeDetails'), '');
+    return;
+  }
+  // A shared home directory may have multiple nodes. Prefer a fresh report
+  // that actually contains this binding, even if another node is more recent.
+  const active = rows.filter(bridgeOnline);
+  const node = active.find((r) => Object.hasOwn(r.sessions, row.session)) || active[0] || rows[0];
+  let label = '状态未知', hint = '请刷新后核对电脑状态。', state = '';
+  if ($('offline').hidden) {
+    const status = node.sessions[row.session];
+    if (!active.length) {
+      label = '桥接离线';
+      hint = '可在原节点运行 ~/.local/bin/agentnote-client bridge --start。';
+      state = 'offline';
+    } else if (row.stub) {
+      label = '仅供查看';
+      hint = '同步的历史记录为只读。';
+    } else if (status === 'loaded') {
+      label = '已加载';
+      hint = '原会话已加载，发送时会核对是否空闲。';
+      state = 'online';
+    } else if (status === 'saved') {
+      label = '发送时恢复';
+      hint = '发送追问时，电脑会按项目的恢复权限尝试打开原会话。';
+      state = 'online';
+    } else if (status === 'manual') {
+      label = '需手动恢复';
+      hint = '请在电脑上打开原会话，或在项目目录运行 anc manage，按 0 选择恢复权限并按 S 保存。';
+      state = 'offline';
+    } else {
+      label = node.daemon ? '桥接在线' : '按需启动';
+      hint = '原会话状态尚未确认。';
+    }
+  }
+  bridgeText($('threadBridge'), label, state);
+  bridgeText($('bridgeDetails'), nodeLabel(node) + '\n' + hint);
 }
 const taskLabels = {
   queued: '排队中',
@@ -2128,6 +2203,7 @@ function tickTask(badge) {
 }
 function tickTasks() {
   if (document.hidden || $('inbox').hidden) return;
+  tickBridges();
   const root = thread?.chat ? $('threadTask') : directory && catalog ? $('directory') : null;
   if (root) root.querySelectorAll('.task-status[data-task]').forEach(tickTask);
 }
@@ -2139,7 +2215,9 @@ function taskBadge(row) {
   const badge = element('span', 'task-status', '');
   badge.dataset.state = state;
   badge.title = 'Codex 当前回合状态';
-  const label = element('span', '', taskLabels[state]);
+  const label = element(
+    'span', '', state === 'failed' && row.not_submitted ? '未提交' : taskLabels[state],
+  );
   badge.append(label);
   const since =
     state === 'approval'
@@ -2418,6 +2496,91 @@ function historyKey(row, discovery, recoverId) {
   // Never reuse an ordinary sync for recovery, even in the same conversation.
   return JSON.stringify([deviceId(row), row.project, discovery ? null : row.session, recoverId]);
 }
+// Only an explicit, pre-submission rejection can be retried. Never infer one
+// from the error string, a missing heartbeat, or the absence of an answer.
+function canRetry(item) {
+  const step = item?.followup;
+  return !!(
+    step?.not_submitted === true && step.retryable === true && step.status === 'failed' &&
+    step.id && step.text && !step.result_id && !step.history_result_id &&
+    item.category === 'stop' && !item.history && !item.mobile_start && permissionMode(item)
+  );
+}
+function retryButton(item) {
+  const action = button('重试这条消息', 'retry-turn', () => confirmRetry(item));
+  action.prepend(icon('refresh'));
+  return action;
+}
+function confirmRetry(item) {
+  const auth = token;
+  const step = item.followup;
+  const key = conversationKey(item);
+  if (sending.has(key)) return show('正在提交，请稍候。');
+  const view = sheet('重试这条消息', projectPath(item) + ' · 会话 ' + item.session.slice(-6));
+  const current = () => view === sheetID && auth === token;
+  const fail = (message) => report(view, { status: 400, message });
+  const inherit = permissionMode(item) === 'inherit';
+  content.append(
+    permissionBadge(item),
+    element('div', 'user-message', step.text),
+    note(inherit
+      ? '将原消息发到同一对话。Codex 可按电脑授权修改文件或执行命令。'
+      : '将原消息发到同一对话，按只读权限执行。', 'desktop'),
+  );
+  const form = element('div', '', '');
+  content.append(form);
+  const verifier = inherit ? projectVerifier(item, form, update, fail) : null;
+  const send = primary(inherit ? '按电脑权限重试' : '确认只读重试', submit);
+  function update() {
+    send.disabled = sending.has(key) || (inherit && !verifier.ready());
+  }
+  function unchanged() {
+    const latest = items.find((i) => i.id === item.id);
+    return canRetry(latest) && conversationKey(latest) === key &&
+      latest.followup.id === step.id && latest.followup.text === step.text;
+  }
+  update();
+  verifier?.open();
+  async function submit() {
+    if (send.disabled || sending.has(key) || !current()) return;
+    if (containsSecret(step.text)) return fail('原消息中可能包含验证码或令牌，未重试。');
+    if (!unchanged()) return fail('会话状态已变化，请返回查看最新消息。');
+    if (!crypto.randomUUID) return fail('请使用 HTTPS 安全连接后重试。');
+    const previous = retryIds.get(key);
+    // A dropped reply to this retry must reuse its own ID, not the failed one.
+    const request = previous?.retry_of === step.id && previous.text === step.text
+      ? previous
+      : {
+          action: 'continue',
+          id: crypto.randomUUID(),
+          retry_of: step.id,
+          text: step.text,
+          ...(inherit ? { permission_mode: 'inherit' } : {}),
+        };
+    sending.add(key);
+    update();
+    $('historyError').hidden = true;
+    try {
+      if (inherit && !(await verifier.sign(request))) return;
+      if (!current()) return;
+      if (!unchanged()) return fail('会话状态已变化，请返回查看最新消息。');
+      retryIds.set(key, request);
+      await api('questions/' + encodeURIComponent(item.id) + '/reply', request);
+      if (auth !== token) return;
+      retryIds.delete(key);
+      if (current()) closeHistory();
+      show('已提交，等待发送端接收。');
+    } catch (err) {
+      if (auth !== token) return;
+      if (err.status) report(view, err);
+      else fail('未确认发送结果。请先核对进度，再次重试会沿用同一编号。');
+    } finally {
+      sending.delete(key);
+      update();
+    }
+    if ((await sync()) && current() && !unchanged()) closeHistory();
+  }
+}
 function canRecover(item) {
   const step = item?.followup;
   return !!(
@@ -2425,6 +2588,7 @@ function canRecover(item) {
     item?.session &&
     item.project &&
     step?.recoverable === true &&
+    step.not_submitted !== true &&
     step.id &&
     !step.result_id &&
     (step.status === 'failed' || step.status === 'expired')
@@ -3415,11 +3579,13 @@ function sessionEntry(row, showPath) {
 }
 function drawDirectory() {
   const query = $('search').value.trim().toLocaleLowerCase();
+  const senders = [...bridges.keys()].sort();
   const signature = JSON.stringify([
     catalog,
     deviceKey,
     projectKey,
     query,
+    senders.map((id) => [id, bridges.get(id)[0].source]),
     historyProjects.map((p) => [deviceId(p), p.project, p.prompts, p.device_name, p.project_pinned]),
     createProjects.map((p) => [deviceId(p), p.project, p.device_name, p.project_pinned, p.epoch]),
     [...newDrafts.keys()],
@@ -3435,15 +3601,18 @@ function drawDirectory() {
     known.add(key);
   }
   const devices = groupBy(available, deviceId);
+  // A live Bridge with no projects is visible, but grants no actions.
+  for (const id of senders) if (!devices.has(id)) devices.set(id, []);
+  const sender = (id) => devices.get(id)?.[0] || bridges.get(id)?.[0];
   deviceAliases.clear();
-  const names = groupBy([...devices.values()], (group) => deviceTitle(group[0]));
+  const names = groupBy([...devices.keys()].map(sender), deviceTitle);
   for (const [name, matches] of names) {
     if (matches.length > 1)
-      for (const [row] of matches)
+      for (const row of matches)
         deviceAliases.set(deviceId(row), name + ' · ' + row.device.slice(-5));
   }
   const deviceRows = devices.get(deviceKey) || [];
-  const device = deviceRows.length ? deviceTitle(deviceRows[0]) : '设备';
+  const device = sender(deviceKey) ? deviceTitle(sender(deviceKey)) : '设备';
   const home = deviceKey === null,
     projects = projectKey === null;
   for (const id of ['deviceRows', 'projectRows', 'sessionRows', 'pinnedRows', 'runningRows', 'recentRows'])
@@ -3475,7 +3644,7 @@ function drawDirectory() {
         value?.toLocaleLowerCase().includes(query),
       ),
     );
-  if (!rows.length) {
+  if (!rows.length && !(home && !query && devices.size)) {
     $('dirEmpty').hidden = false;
     $('dirEmpty').textContent = query
       ? '没有匹配的对话。'
@@ -3487,13 +3656,17 @@ function drawDirectory() {
       $('sessionRows').append(sessionEntry(row, !!query));
   } else if (home) {
     for (const [id, group] of devices) {
-      const name = deviceTitle(group[0]);
+      const name = deviceTitle(sender(id));
       const detail =
         new Set(group.map((r) => r.project)).size +
         ' 个项目 · ' +
         group.filter((r) => r.session).length +
         ' 个对话';
-      $('deviceRows').append(listEntry('device', name, detail, () => navigate(id, null)));
+      const entry = listEntry('device', name, detail, () => navigate(id, null));
+      const status = element('span', 'bridge-status', '');
+      status.dataset.device = id;
+      entry.lastElementChild.before(status);
+      $('deviceRows').append(entry);
     }
     $('devices').hidden = false;
     const groups = groupBy(rows, (r) => JSON.stringify([deviceId(r), r.project]));
@@ -3513,6 +3686,7 @@ function drawDirectory() {
     projects.sort((a, b) => Number(!!b[0].project_pinned) - Number(!!a[0].project_pinned));
     for (const group of projects) $('projectRows').append(projectEntry(group));
   }
+  tickBridges();
 }
 function hideSearch() {
   $('search').value = '';
@@ -3664,8 +3838,11 @@ function chatComposer(latest) {
   const allowed =
     latest && permissionMode(latest) && (steering || (!busy && !step && latest.can_reply));
   const recover = !busy && canRecover(latest);
+  const retry = !busy && canRetry(latest);
   const next = JSON.stringify([
     task,
+    retry && [step.id, step.text],
+    step?.not_submitted,
     recover && step.id,
     step?.history_result_id,
     latest && conversationKey(latest, steering),
@@ -3679,6 +3856,8 @@ function chatComposer(latest) {
   if (latest) $('threadPermission').append(permissionBadge(latest));
   if (allowed) {
     conversationInput(latest, null, root, steering);
+  } else if (retry) {
+    root.append(retryButton(latest), element('p', 'recover-hint', '核对原消息和项目权限后再发送。'));
   } else if (recover) {
     const hint = step.history_result_id
       ? '核对本轮回答后可继续对话，不会重发问题。'
@@ -3697,9 +3876,11 @@ function chatComposer(latest) {
             ? states[step.status]
             : step?.status === 'completed'
               ? '等待同步新回答'
-              : step
-                ? '本轮未完成，请在原会话核对。'
-                : '当前仅可查看，需从最新可回复的会话继续。';
+              : step?.not_submitted
+                ? '消息未提交，请从最新可回复的会话继续。'
+                : step
+                  ? '本轮未完成，请在原会话核对。'
+                  : '当前仅可查看，需从最新可回复的会话继续。';
     root.append(element('p', 'chat-state', message));
   }
 }
@@ -3729,6 +3910,7 @@ function drawChat(prepend = false) {
   const task = taskState(current.info);
   const timing = JSON.stringify([
     task,
+    current.info?.not_submitted,
     current.info?.started_at,
     current.info?.approval_at,
     current.info?.duration_seconds,
@@ -3988,6 +4170,7 @@ function clearLogin() {
   closeHistory();
   pendingHistory.clear();
   clearNewDrafts();
+  bridges.clear();
   createProjects = [];
   historyProjects = [];
   historyTitles = false;
@@ -4021,6 +4204,9 @@ function clearLogin() {
     'recentRows',
     'threadPermission',
     'threadTask',
+    'threadBridge',
+    'bridgeDetails',
+    'bridgeNodes',
     'pinnedRows',
     'runningRows',
   ])
@@ -4070,6 +4256,7 @@ async function sync() {
       ? result.server_now - performance.now() / 1000
       : null;
     if (thread?.chat) {
+      thread.bridges = groupBy(Array.isArray(result.bridges) ? result.bridges : [], deviceId);
       const resetHistory = thread.historyRevision !== result.history_revision;
       thread.historyRevision = result.history_revision;
       if (Object.hasOwn(result, 'conversation')) thread.info = result.conversation;
@@ -4085,6 +4272,7 @@ async function sync() {
         if (!older.length) thread.hasMore = result.has_more;
       } else thread.hasMore = result.has_more;
     } else if (!thread && !archived) {
+      bridges = groupBy(Array.isArray(result.bridges) ? result.bridges : [], deviceId);
       catalog = Array.isArray(result.catalog) ? result.catalog : null;
       historyProjects = result.history_projects || [];
       historyTitles = result.history_titles === true;
@@ -4236,6 +4424,8 @@ function changeScope() {
   $('composer').replaceChildren();
   $('threadPermission').replaceChildren();
   $('threadTask').replaceChildren();
+  bridgeText($('threadBridge'), '');
+  bridgeText($('bridgeDetails'), '');
   layout();
   for (const n of nodes.values()) unmount(n);
   nodes.clear();
@@ -4283,7 +4473,7 @@ function openThread(item, fromDirectory = false) {
     chat: catalog !== null,
   };
   $('threadTitle').setAttribute('aria-expanded', 'false');
-  $('threadNumber').textContent = ' · ' + item.session.slice(-6);
+  $('threadNumber').textContent = '会话 ' + item.session.slice(-6);
   $('threadName').textContent = info ? topic(info) : item.project || '会话历史';
   $('threadInfo').textContent = [deviceTitle(info || item), item.project]
     .filter(Boolean)

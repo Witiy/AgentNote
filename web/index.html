@@ -8,8 +8,8 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/style.css?v=0.9.0" />
-    <script src="/app.js?v=0.9.0" defer></script>
+    <link rel="stylesheet" href="/style.css?v=0.9.1" />
+    <script src="/app.js?v=0.9.1" defer></script>
   </head>
   <body>
     <main>
@@ -74,6 +74,7 @@
             <button id="dirRefresh" class="plain" aria-label="刷新目录"><span data-icon="refresh"></span></button>
             <button id="searchToggle" class="plain" aria-label="搜索对话" aria-expanded="false"><span data-icon="search"></span></button>
           </div>
+          <p id="bridgeNodes" hidden></p>
           <div id="searchBar" hidden>
             <input type="search" id="search" autocomplete="off" placeholder="搜索设备、项目或对话" aria-label="搜索设备、项目或对话" />
             <button id="searchClose" class="plain">取消</button>
@@ -118,11 +119,12 @@
           <button id="exitThread" class="plain" aria-label="返回"><span data-icon="prev"></span></button>
           <button type="button" class="plain chat-heading" id="threadTitle" aria-expanded="false">
             <span id="threadName"></span>
-            <span class="chat-path"><span id="threadInfo"></span><span id="threadNumber"></span></span>
+            <span class="chat-path"><span id="threadInfo"></span><span id="threadNumber"></span><span id="threadBridge" hidden></span></span>
           </button>
           <button id="chatRefresh" class="plain" aria-label="刷新对话"><span data-icon="refresh"></span></button>
           <button id="threadMore" class="plain" aria-label="管理对话" hidden><span data-icon="more"></span></button>
           <div id="threadMeta" hidden><span id="threadTask" role="status"></span><span id="threadPermission"></span></div>
+          <p id="bridgeDetails" hidden></p>
         </div>
         <button id="older" class="plain" hidden>查看更早的消息</button>
         <button id="importOlder" class="plain" hidden><span data-icon="history"></span>从电脑同步历史记录</button>

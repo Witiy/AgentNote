@@ -165,6 +165,38 @@ class ManageTests(unittest.TestCase):
         self.stop_media.assert_called_once()
         self.stop_progress.assert_called_once()
 
+    def test_resume_permission_is_explicit_node_scoped_and_cascades(self):
+        self.cli("0", "146", "s", "INHERIT", "q")
+        before = self.row()
+        self.assertIsNone(before["resume_access"])
+        common.remember_turn(before, str(uuid4()), str(uuid4()), str(uuid4()), replyable=True)
+        text = self.cli("0", "s", "SAVE", "q")
+        first = self.row()
+        self.assertIn("恢复原会话", text)
+        self.assertEqual(first["resume_access"], "readonly")
+        self.assertIsNone(first["access"])
+        self.assertEqual(first["resume_node"], manage.node_label())
+        self.assertEqual(first["project_key"], before["project_key"])
+        self.assertEqual(first["scope"], before["scope"])
+        self.cli("0", "s", "SAVE", "q")
+        self.assertEqual(first, self.row())
+        self.cli("0", "s", "WRITE", "q")
+        second = self.row()
+        self.assertEqual(second["resume_access"], "workspace")
+        self.assertNotEqual(first["resume_epoch"], second["resume_epoch"])
+        self.assertEqual(len(common.bindings(self.cfg)), 1)
+        self.cli("0", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["resume_epoch"])
+        self.assertEqual(len(common.bindings(self.cfg)), 1)
+        self.cli("0", "s", "SAVE", "6", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["resume_epoch"])
+        self.assertFalse(common.bindings(self.cfg))
+        self.cli("00", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["resume_access"])
+        self.cli("0", "s", "SAVE", "4", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["resume_access"])
+        self.assertFalse(self.row()["reply"])
+
     def test_project_picker_presets_and_account_isolation(self):
         with common.mobile_db(create=True) as db:
             db.execute(

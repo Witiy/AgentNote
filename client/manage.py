@@ -22,7 +22,7 @@ import time
 import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import unquote
 from uuid import UUID, uuid4
@@ -115,7 +115,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.9.0"
+CLIENT_VERSION = "0.9.1"
 
 
 def compatible_service(number, minimum=2):
@@ -357,6 +357,9 @@ def project_list(db, profile):
         mode += "，运行过程已授权" if row["progress"] else "，运行过程关闭"
         mode += "，可按需取图和 PDF" if row["media_epoch"] else "，图片和 PDF 关闭"
         mode += "，新建对话" + CREATE_LABELS[row["access"]]
+        mode += "，恢复原会话" + CREATE_LABELS[row["resume_access"]]
+        if row["resume_node"]:
+            mode += f"（节点 {row['resume_node']}）"
         print(row["project"], mode, row["cwd"])
 
 
@@ -539,6 +542,7 @@ PERMISSIONS = {
     "history": "按需读取历史",
     "media": "图片和 PDF",
     "create": "新建对话",
+    "resume": "恢复原会话",
 }
 CREATE_LABELS = {None: "关闭", "readonly": "只读", "workspace": "项目写入"}
 
@@ -554,23 +558,24 @@ def permission_settings(row):
         history=bool(row and row["history_epoch"]),
         media=bool(row and row["media_epoch"]),
         create=row and row["access"],
+        resume=row and row["resume_access"],
     )
 
 
 def toggle_permission(settings, number):
-    field = tuple(PERMISSIONS)[int(number) - 1]
+    field = tuple(PERMISSIONS)[(int(number) or 10) - 1]
     if field == "sync" and settings["sync"]:
         settings.update(permission_settings(None))
     elif field != "sync" and not settings["sync"]:
         print("请先用 1 开启同步全文。")
-    elif field in ("steer", "inherit", "create") and not settings["reply"]:
+    elif field in ("steer", "inherit", "create", "resume") and not settings["reply"]:
         print("请先用 4 开启手机追问。")
     elif field == "reply" and settings["reply"]:
-        settings.update(reply=False, steer=False, inherit=False, create=None)
+        settings.update(reply=False, steer=False, inherit=False, create=None, resume=None)
     elif field == "inherit" and settings["inherit"]:
         # Never turn a signed create grant into an unsigned one implicitly.
-        settings.update(inherit=False, create=None)
-    elif field == "create":
+        settings.update(inherit=False, create=None, resume=None)
+    elif field in ("create", "resume"):
         modes = [None, "readonly"]
         if settings["inherit"]:
             modes.append("workspace")
@@ -580,7 +585,7 @@ def toggle_permission(settings, number):
 
 
 def permission_label(field, value):
-    if field == "create":
+    if field in ("create", "resume"):
         return CREATE_LABELS[value]
     return "开启" if value else "关闭"
 
@@ -622,10 +627,15 @@ def review_permissions(cfg, name, cwd, old, new, rotate):
             print("新会话使用无网络沙箱，按需请求人工审批。关闭新建不影响已有会话的追问权限。")
             if new["create"] == "workspace":
                 print("预授权新会话在项目内写文件、运行命令。请仅在受信任项目启用。")
+        if new["resume"] and (old["resume"] != new["resume"] or rotate):
+            print(f"允许节点 {node_label()} 在收到新追问时恢复已卸载的原会话，保留其上下文。")
+            print("恢复仅限仍可追问的原会话。按本次选择重设沙箱，禁用沙箱网络，按需人工审批。")
+            if new["resume"] == "workspace":
+                print("明确允许恢复后写入项目并运行命令，包括曾只读的会话。")
     confirm = "SAVE"
     if new["inherit"] and not old["inherit"]:
         confirm = "INHERIT"
-    if new["create"] == "workspace" and old["create"] != "workspace":
+    if any(new[k] == "workspace" and old[k] != "workspace" for k in ("create", "resume")):
         confirm = "WRITE"
     return input(f"应用以上变更请输入 {confirm}，其他输入取消  ") == confirm
 
@@ -664,7 +674,7 @@ def write_permissions(db, profile, cwd, name, row, old, new, rotate):
             (new["reply"], new["steer"], scope),
         )
     # Keep untouched epochs, pending prompts and file references intact.
-    for field in ("prompt", "progress", "history", "media", "create"):
+    for field in ("prompt", "progress", "history", "media", "create", "resume"):
         if old[field] == new[field]:
             continue
         if old[field]:
@@ -675,6 +685,11 @@ def write_permissions(db, profile, cwd, name, row, old, new, rotate):
             add_history_grant(db, profile, scope)
         elif field == "create":
             add_create_grant(db, profile, scope, new[field])
+        elif field == "resume":
+            db.execute(
+                "INSERT INTO resume_grants VALUES(?,?,?,?)",
+                (scope, uuid4().hex, node_label(), new[field]),
+            )
         elif field == "progress":
             db.execute("INSERT INTO progress_grants VALUES(?)", (scope,))
         else:
@@ -687,9 +702,13 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
         print("授权未变化。")
         return False
     require(
-        new["reply"] or not (new["steer"] or new["inherit"] or new["create"]), "请先授权手机追问。"
+        new["reply"] or not (new["steer"] or new["inherit"] or new["create"] or new["resume"]),
+        "请先授权手机追问。",
     )
-    require(new["create"] != "workspace" or new["inherit"], "项目写入需要先明确授权继承电脑权限。")
+    require(
+        "workspace" not in (new["create"], new["resume"]) or new["inherit"],
+        "项目写入需要先明确授权继承电脑权限。",
+    )
     rotate = old["sync"] and (
         new["inherit"] != old["inherit"] or (old["reply"] and not new["reply"])
     )
@@ -766,8 +785,10 @@ def manage_permissions(mode=None):
             print(f"\n手机授权 · {cfg[2]} / {name} · {cfg[0]}\n仅限 {cwd!r}")
             for i, (field, title) in enumerate(PERMISSIONS.items(), 1):
                 marker = "*" if old[field] != new[field] else " "
-                print(f"{marker}{i}  {permission_label(field, new[field])}  {title}")
-            print("9 需开启追问，可切换关闭 / 只读。开启 6 后可选项目写入。")
+                print(f"{marker}{i % 10}  {permission_label(field, new[field])}  {title}")
+            if old["resume"]:
+                print(f"已授权恢复节点 {row['resume_node']}，本机 {node_label()}。")
+            print("9 和 0 需开启追问，可切换关闭 / 只读。开启 6 后可选项目写入。")
             print("T 切换项目   P 预设   D 本机诊断   K 显示验证码")
             action = input("数字多选  * 未保存   S 保存   R 重置   Q 退出不保存  ").strip().lower()
             if action == "q":
@@ -801,11 +822,11 @@ def manage_permissions(mode=None):
                     print("当前项目未开启继承。")
                 else:
                     show_project_key(cfg, row)
-            elif re.fullmatch(r"[1-9 ,，]+", action):
-                for number in re.findall("[1-9]", action):
+            elif re.fullmatch(r"[0-9 ,，]+", action):
+                for number in re.findall("[0-9]", action):
                     toggle_permission(new, number)
             else:
-                print("请输入 1–9 或菜单中的字母。")
+                print("请输入 0–9 或菜单中的字母。")
 
 
 def mobile_project(args):
@@ -893,6 +914,8 @@ def mobile_project(args):
             print("将同时关闭本机提示词同步，如需继续，请重新运行 mobile prompts on。")
         if old["history_epoch"]:
             print("将同时关闭历史同步，如需继续，请重新运行 mobile history on。")
+        if old["resume_access"]:
+            print("将同时关闭恢复原会话，如需继续，请重新运行 mobile manage。")
         if old["access"]:
             print("将同时关闭新建对话，如需继续，请重新运行 mobile manage。")
     if not (args.operation == "permissions" and not inherit):
@@ -1104,17 +1127,32 @@ def receipt(cfg, job, status, **kw):
     require(response.get("ok") is True, "未确认消息回执。")
 
 
-def check_before_submit(cfg, job, row):
+def check_before_submit(cfg, job, row, *, cold=False):
     # Attaching to the daemon can take several round trips. Recheck remote
     # revocation first, then the local grant immediately before submission.
-    require(
-        content_policy(cfg, row, job_id=job["id"])[1],
-        "追问已失效，请检查项目设置和设备授权。",
-    )
+    if cold:
+        policy = post(
+            cfg, dict(action="policy", source=cfg[2], project=row["project"], job_id=job["id"])
+        )
+        require(
+            resume_allowed(row)
+            and policy.get("job_valid") is True
+            and allowed(row, policy, job["id"])[1],
+            "恢复授权或追问已失效，请检查电脑端和云端版本、项目设置和设备授权。",
+        )
+    else:
+        require(
+            content_policy(cfg, row, job_id=job["id"])[1],
+            "追问已失效，请检查项目设置和设备授权。",
+        )
     require(
         bindings(cfg, session=row["session"]).get(row["session"]) == row and configuration() == cfg,
         "会话或设备已变化。",
     )
+
+
+class BeforeSubmitError(AgentNoteError):
+    """Only after a fresh local reservation and before any possible turn/start."""
 
 
 def report_failure(cfg, job, exc):
@@ -1125,6 +1163,19 @@ def report_failure(cfg, job, exc):
     )
     print(reason, file=sys.stderr)
     if isinstance(job, dict) and valid_job_id(job):
+        if isinstance(exc, BeforeSubmitError):
+            payload = dict(
+                action="receipt",
+                id=job["id"],
+                status="failed",
+                error=reason[:160],
+                not_submitted=True,
+            )
+            code, result = api(cfg[0], "/api/messages", cfg[1], payload)
+            if code != 422:
+                require(code == 200 and result.get("ok") is True, "未确认消息回执。")
+                return
+            # Older services reject unknown fields before processing the receipt.
         receipt(cfg, job, "failed", error=reason[:160])
 
 
@@ -1218,6 +1269,33 @@ def daemon(*, history=False):
         raise AgentNoteError("本机 Codex 连接中断，请先回到原会话核对状态。") from None
 
 
+@contextmanager
+def task_daemon(*, history=False):
+    """Wake only for a validated job. Never retry a call made inside the context."""
+    with ExitStack() as stack:
+
+        def connect():
+            return stack.enter_context(daemon(history=True) if history else daemon())
+
+        try:
+            connection = connect()
+        except DaemonOffline:
+            wake_daemon()
+            connection = connect()
+        yield connection
+
+
+def resume_allowed(row):
+    return (
+        row["resume_epoch"] is not None
+        and row["resume_node"] == node_label()
+        and (
+            row["resume_access"] == "readonly"
+            or (row["resume_access"] == "workspace" and permission_mode(row) == "inherit")
+        )
+    )
+
+
 class LocalCodex:
     """One WebSocket JSON-RPC peer on the existing Unix control socket."""
 
@@ -1227,6 +1305,7 @@ class LocalCodex:
         self.index = 0
         self.events = deque(maxlen=64)
         self.progress = None
+        self.resumed_access = None
 
     def write(self, message):
         self.conn.send(json.dumps(message, ensure_ascii=False))
@@ -1283,16 +1362,43 @@ class LocalCodex:
                 return response["result"]
         raise AgentNoteError("未确认 Codex 响应，请在原终端核对。")
 
-    def check_thread(self, thread, row):
+    def check_thread(self, thread, row, *, allow_saved=False):
         require(
             thread["id"] == self.thread
-            and thread["status"]["type"] == "idle"
-            and not thread.get("ephemeral")
-            and not thread.get("parentThreadId")
-            and not thread.get("forkedFromId")
-            and str(Path(thread["cwd"]).resolve(strict=True)) == row["cwd"],
-            "只支持本机 daemon 中空闲的原会话。请核对目录、会话和当前任务。",
+            and not any(
+                thread.get(k)
+                for k in (
+                    "ephemeral",
+                    "parentThreadId",
+                    "forkedFromId",
+                    "attachedToThreadId",
+                    "agentRole",
+                    "agentNickname",
+                )
+            ),
+            "会话标识不符，或属于临时、子会话或分叉会话。请在电脑核对原会话。",
         )
+        cwd = Path(thread["cwd"])
+        require(
+            cwd.is_absolute() and cwd.is_dir() and str(cwd.resolve(strict=True)) == row["cwd"],
+            "原会话工作目录已变化或不可用，请在电脑核对项目目录。",
+        )
+        status = thread["status"]
+        if status["type"] == "notLoaded":
+            require(allow_saved, "恢复后原会话仍未加载，请在原节点打开该对话。")
+            require(original_thread(thread, row), "无法确认可恢复的原会话，请在电脑核对。")
+            require(
+                row["resume_epoch"],
+                "原会话已卸载。请在电脑恢复该对话，或通过 anc manage 的 0 开启恢复原会话。",
+            )
+            require(resume_allowed(row), "此节点未获恢复授权，请在原节点检查桥接和项目权限。")
+            return True
+        if status["type"] == "active":
+            if "waitingOnApproval" in (status.get("activeFlags") or []):
+                raise AgentNoteError("原会话正在等待审批，请先在电脑处理。")
+            raise AgentNoteError("原会话正在执行任务，请等完成后从最新回答继续。")
+        require(status["type"] == "idle", "无法确认原会话空闲，请在电脑检查 Codex 状态。")
+        return False
 
     def initialize(self):
         self.call(
@@ -1364,13 +1470,47 @@ class LocalCodex:
             "新会话的目录、模型或权限与授权不符，未提交问题。",
         )
 
-    def attach(self, row):
+    def check_latest(self, row):
+        latest = self.latest_turn("notLoaded")
+        require(
+            latest["id"] == row["turn"] and latest["status"] == "completed",
+            "当前回合已变化，请只从最新的已完成回复继续。",
+        )
+
+    def attach(self, row, *, before_resume):
         self.initialize()
-        self.check_thread(self.call("thread/read", threadId=self.thread)["thread"], row)
-        # Do not silently reload an unloaded conversation or downgrade the user's live settings.
-        response = self.call("thread/resume", threadId=self.thread, excludeTurns=True)
-        self.check_thread(response["thread"], row)
-        if permission_mode(row) == "readonly":
+        info = self.call("thread/read", threadId=self.thread, includeTurns=False)["thread"]
+        cold = self.check_thread(info, row, allow_saved=True)
+        options = {}
+        if before_resume(cold):
+            self.check_latest(row)
+            self.resumed_access = row["resume_access"]
+        if cold:
+            # A cold thread has no reliable live sandbox. Pin the project owner's
+            # explicit policy on both resume and turn/start. No remote overrides.
+            options = dict(
+                sandbox="workspace-write" if self.resumed_access == "workspace" else "read-only",
+                approvalPolicy="on-request",
+                approvalsReviewer="user",
+            )
+        response = self.call("thread/resume", threadId=self.thread, excludeTurns=True, **options)
+        thread = response["thread"]
+        self.check_thread(thread, row)
+        if self.resumed_access:
+            sandbox = response["sandbox"]
+            require(
+                original_thread(thread, row)
+                and response.get("cwd") == row["cwd"]
+                and response.get("runtimeWorkspaceRoots", [row["cwd"]]) == [row["cwd"]]
+                and response.get("approvalPolicy") == "on-request"
+                and response.get("approvalsReviewer") == "user"
+                and sandbox["type"]
+                == ("workspaceWrite" if self.resumed_access == "workspace" else "readOnly")
+                and sandbox.get("networkAccess", False) is False
+                and sandbox.get("writableRoots", []) in ([], [row["cwd"]]),
+                "恢复后的目录、沙箱或审批设置与本机授权不符，请在电脑检查。",
+            )
+        elif permission_mode(row) == "readonly":
             sandbox = response["sandbox"]
             require(
                 sandbox["type"] == "readOnly"
@@ -1378,17 +1518,7 @@ class LocalCodex:
                 and response.get("approvalsReviewer") == "user",
                 "项目为只读。请使用禁用沙箱网络、人工审批的只读会话，或在电脑为该目录授权继承。",
             )
-        latest = self.call(
-            "thread/turns/list",
-            threadId=self.thread,
-            itemsView="notLoaded",
-            limit=1,
-            sortDirection="desc",
-        )["data"]
-        require(
-            latest and latest[0]["id"] == row["turn"] and latest[0]["status"] == "completed",
-            "当前回合已变化，请只从最新的已完成回复继续。",
-        )
+        self.check_latest(row)
 
     def submit(self, row, job, turn=None, *, create_access=None):
         params = dict(
@@ -1400,13 +1530,14 @@ class LocalCodex:
             result = self.call("turn/steer", expectedTurnId=turn, **params)
             require(result["turnId"] == turn, "未确认追加到当前回合。")
             return
-        # Only a first turn sets the new thread's policy. When continuing an
-        # inherited session, leave the live policy and reviewer untouched.
-        if create_access is not None:
+        # A live inherited session retains its original policy. Cold resume
+        # and project creation each have their own explicit local grant.
+        pinned = create_access or self.resumed_access
+        if pinned is not None:
             params.update(approvalPolicy="on-request", approvalsReviewer="user")
-            if job.get("effort") is not None:
+            if create_access is not None and job.get("effort") is not None:
                 params["effort"] = job["effort"]
-            if create_access == "workspace":
+            if pinned == "workspace":
                 params["sandboxPolicy"] = dict(
                     type="workspaceWrite",
                     writableRoots=[],
@@ -1709,14 +1840,56 @@ def submit_tracked(agent, cfg, row, job, *, create_access=None):
     return turn, agent.wait(cfg, row, job, turn)
 
 
+def guard_resume(cfg, job, row, expected, cold):
+    # Persist before thread/resume. Even a lost RPC reply or a policy mismatch
+    # can leave an idle thread behind. A fresh retry must still pass the cap.
+    key = row["session"], row["scope"], row["mid"]
+    if not cold:
+        with mobile_db() as db:
+            prior = db.execute(
+                "SELECT epoch FROM resume_checks WHERE session=? AND scope=? AND parent=?", key
+            ).fetchone()
+        if prior is None:
+            return False
+        require(
+            prior["epoch"] == row["resume_epoch"],
+            "上次恢复后授权已改变，请先在电脑原会话完成一轮。",
+        )
+    require(
+        resume_allowed(row) and expected["resume_epoch"] == row["resume_epoch"],
+        "恢复授权已变化，请重新核对原节点和权限。",
+    )
+    check_before_submit(cfg, job, row, cold=True)
+    if cold:
+        with mobile_db() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO resume_checks VALUES(?,?,?,?)", (*key, row["resume_epoch"])
+            )
+    return True
+
+
 def run_job(cfg, job, expected):
     row = validate_job(cfg, job, "reply", expected)
-    with daemon() as conn:
-        agent = LocalCodex(conn, row["thread"])
-        agent.attach(row)
-        check_before_submit(cfg, job, row)
-        with mobile_db() as db:
-            db.execute("INSERT INTO tracking VALUES(?,?,?)", (job["id"], row["scope"], row["mid"]))
+    with ExitStack() as stack:
+        try:
+            conn = stack.enter_context(task_daemon())
+            agent = LocalCodex(conn, row["thread"])
+            agent.attach(
+                row, before_resume=lambda cold: guard_resume(cfg, job, row, expected, cold)
+            )
+            check_before_submit(cfg, job, row, cold=bool(agent.resumed_access))
+            with mobile_db() as db:
+                db.execute(
+                    "INSERT INTO tracking VALUES(?,?,?)", (job["id"], row["scope"], row["mid"])
+                )
+        except (TypeError, *BRIDGE_ERRORS) as exc:
+            reason = (
+                str(exc)
+                if isinstance(exc, AgentNoteError) and "/" not in str(exc)
+                else "无法核对电脑端的会话状态，请检查原节点和连接。"
+            )
+            raise BeforeSubmitError(reason) from exc
+        # Never classify an error from submit or a lost ACK as safe to retry.
         turn, text = submit_tracked(agent, cfg, row, job)
     finish_tracked(cfg, row, job, turn, text)
 
@@ -1733,7 +1906,7 @@ def run_create(cfg, job, project):
             "INSERT OR IGNORE INTO runs VALUES(?,?,NULL,?)", (jid, jid, int(time.time()))
         )
         require(saved.rowcount == 1, "已处理相同的新建请求，请在电脑核对。")
-    with daemon() as conn:
+    with task_daemon() as conn:
         agent = LocalCodex(conn, None)
         agent.create(project, job)
         session = session_key(scope, agent.thread)
@@ -1797,7 +1970,7 @@ def recover_job(cfg, job, row):
             remember_turn(row, result, row["thread"], turn, replyable=True)
         release_tracking(jid)
         return
-    with daemon() as conn:
+    with task_daemon() as conn:
         agent = LocalCodex(conn, row["thread"])
         agent.initialize()
         latest, _ = agent.snapshot(row)
@@ -2431,7 +2604,7 @@ class HistoryUpload:
 
     def run(self):
         self.check()
-        with history_step("daemon"), daemon(history=True) as conn:
+        with history_step("daemon"), task_daemon(history=True) as conn:
             agent = LocalCodex(conn, None)
             agent.initialize()
             self.check_at = 0
@@ -2818,15 +2991,65 @@ def handle_task(cfg, job, row, recovery):
             release_tracking(job["id"])
 
 
+def bridge_presence(cfg, current):
+    """One bounded metadata call, no thread/read, no waking or resuming sessions."""
+    online = False
+    loaded = set()
+    complete = False
+    try:
+        with daemon() as conn:
+            agent = LocalCodex(conn, None)
+            agent.initialize()
+            online = True
+            if current:
+                page = agent.call("thread/loaded/list", limit=100, _timeout=3)
+                loaded = set(page["data"])
+                complete = not page.get("nextCursor")
+    except DaemonOffline:
+        complete = True
+    except (TypeError, AttributeError, *BRIDGE_ERRORS):
+        pass
+    states = {}
+    for key, row in current.items():
+        if row["thread"] in loaded:
+            states[key] = "loaded"
+        elif not complete:
+            states[key] = "unknown"
+        else:
+            states[key] = "saved" if resume_allowed(row) else "manual"
+    return dict(source=cfg[2], node=node_label(), daemon=online, sessions=states)
+
+
 class BridgeWorkers:
     """A single claim loop owns all slots. Sessions never share a Codex socket."""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, advertise=False):
         self.cfg = cfg
+        self.advertise = advertise
+        self.presence_at = self.probe_at = 0
+        self.presence_supported = False
         self.workers = {}
         self.retry_at = {}
         self.create_at = self.models_at = 0
         self.models = []
+
+    def presence(self, now, current):
+        if not self.advertise or now < self.presence_at:
+            return None
+        self.presence_at = now + 16
+        if not current and not config_file().with_name("mobile.sqlite3").exists():
+            return None
+        if now >= self.probe_at:
+            self.probe_at = now + 300
+            try:
+                code, info = api(self.cfg[0], "/api/version?bridge=1")
+                self.presence_supported = code == 200 and info.get("bridge_presence") is True
+            except BRIDGE_ERRORS:
+                self.probe_at = now + 30
+                return None
+        if self.presence_supported:
+            return bridge_presence(self.cfg, current)
+        return None
 
     def claim_create(self, now):
         if now < self.create_at:
@@ -2898,6 +3121,10 @@ class BridgeWorkers:
     def poll(self, once=False):
         self.workers = {key: t for key, t in self.workers.items() if t.is_alive()}
         if len(self.workers) >= MAX_PARALLEL:
+            if self.advertise and time.monotonic() >= self.presence_at:
+                presence = self.presence(time.monotonic(), bindings(self.cfg))
+                if presence:
+                    post(self.cfg, dict(action="claim", sessions=[], presence=presence))
             return False
         # A final answer may already be visible on the phone while the local
         # receipt is being reconciled. Leave its next question queued.
@@ -2939,9 +3166,13 @@ class BridgeWorkers:
             row = current.get(key) or bindings(self.cfg, session=key).get(key)
         else:
             available = [s for s in current if s not in self.workers and s not in blocked]
-            if not available:
+            request = dict(action="claim", sessions=available)
+            presence = self.presence(now, current)
+            if presence:
+                request["presence"] = presence
+            elif not available:
                 return False
-            job = post(self.cfg, dict(action="claim", sessions=available))["job"]
+            job = post(self.cfg, request)["job"]
             if job is None:
                 return False
             require(
@@ -2999,7 +3230,7 @@ def bridge(once=False, check=False, *, background=False):
         fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
         watch = bridge_watch(fp, background)
         print("手机会话桥接已启动。等待已授权目录的手机请求，按 Ctrl+C 停止。", flush=True)
-        workers = BridgeWorkers(cfg)
+        workers = BridgeWorkers(cfg, advertise=not once)
         if not once:
             for worker in (history_worker, observe_worker, media_worker):
                 threading.Thread(target=worker, args=(cfg, watch), daemon=True).start()
@@ -3025,26 +3256,60 @@ class DaemonOffline(AgentNoteError):
     """A missing/refused local endpoint, distinct from an unsafe or incompatible one."""
 
 
+def launch_daemon(probe):
+    try:
+        subprocess.run(
+            ["codex", "app-server", "daemon", "start"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            cwd=Path.home(),
+            env={**os.environ, "CODEX_HOME": str(CODEX)},
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise AgentNoteError("启动 Codex 后台服务失败，请核对本机 codex 命令和环境。") from None
+    # Another terminal may have started it concurrently. Check the socket and
+    # complete the real handshake, regardless of the CLI's exit status.
+    for _ in range(25):
+        try:
+            return probe()
+        except DaemonOffline:
+            time.sleep(0.2)
+    raise AgentNoteError("未能启动 Codex daemon，请检查 codex app-server daemon version。")
+
+
+_wake_lock = threading.Lock()
+_wake_after = 0
+
+
+def probe_daemon():
+    with daemon() as conn:
+        LocalCodex(conn, None).initialize()
+
+
+def wake_daemon():
+    """Serialize offline recovery across workers. Never restart an untrusted endpoint."""
+    global _wake_after
+    with _wake_lock:
+        try:
+            probe_daemon()
+        except DaemonOffline:
+            require(time.monotonic() >= _wake_after, "Codex 后台服务暂不可用，请稍后重试。")
+            try:
+                launch_daemon(probe_daemon)
+            except Exception:
+                _wake_after = time.monotonic() + 30
+                raise
+        _wake_after = 0
+
+
 def check_start():
     try:
         return bridge(check=True)
     except DaemonOffline:
         print("正在启动本机 Codex daemon…", flush=True)
-    subprocess.run(
-        ["codex", "app-server", "daemon", "start"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=30,
-    )
-    # Another terminal may have started it concurrently. Check the socket and
-    # complete the real handshake, regardless of the CLI's exit status.
-    for _ in range(25):
-        try:
-            return bridge(check=True)
-        except DaemonOffline:
-            time.sleep(0.2)
-    raise AgentNoteError("未能启动 Codex daemon，请检查 codex app-server daemon version。")
+    return launch_daemon(lambda: bridge(check=True))
 
 
 def bridge_files():
@@ -3055,6 +3320,10 @@ def bridge_files():
 def bridge_host():
     # A shared home directory does not mean the Unix daemon is on this node.
     return digest(os.fsencode(os.uname().nodename) + b"\0" + os.fsencode(CODEX.resolve()))
+
+
+def node_label():
+    return bridge_host()[:12]
 
 
 def bridge_watch(fp, background):
@@ -3101,16 +3370,181 @@ def bridge_state():
             if not raw:
                 return {}  # Pre-0.7.2 foreground bridge.
             state = json.loads(raw)
-            require(
-                state["host"] == bridge_host(),
-                "其他节点或 CODEX_HOME 的桥接正在运行，请先在原终端核对。",
-            )
+            if state["host"] != bridge_host():
+                host = state["host"]
+                label = host[:12] if re.fullmatch("[0-9a-f]{64}", host) else "未知"
+                raise AgentNoteError(
+                    f"其他节点或 CODEX_HOME 的桥接正在运行（{label}），"
+                    f"当前节点为 {node_label()}。请在原节点核对。"
+                )
             return state
     return None
 
 
+SERVICE = "agentnote-bridge.service"
+
+
+def service_path():
+    return Path.home() / ".config" / "systemd" / "user" / SERVICE
+
+
+def service_marker(body):
+    return f"# AgentNote v1 {node_label()} {digest(body)}\n".encode()
+
+
+def managed_service():
+    unit = read(service_path())
+    if unit is None:
+        return False
+    header, _, body = unit.partition(b"\n")
+    require(
+        header + b"\n" == service_marker(body),
+        f"用户服务文件来自其他节点、配置或已修改，请在原节点核对。当前节点 {node_label()}。",
+    )
+    return True
+
+
+def service_unit():
+    import shutil
+
+    def quote(path):
+        value = str(path)
+        require(
+            path.is_absolute() and value.isprintable() and not set(value).intersection('"\\$%:'),
+            "服务路径含特殊字符，请使用 bridge --start。",
+        )
+        return f'"{value}"'
+
+    # Only persist the tools we need. In particular don't save shell variables,
+    # credentials or relative PATH entries in the unit.
+    codex_path = shutil.which("codex")
+    require(codex_path, "请先安装 codex 并检查 PATH。")
+    folders = []
+    for tool in (codex_path, shutil.which("node")):
+        if tool:
+            directory_path = Path(tool).parent
+            quote(directory_path)
+            if directory_path not in folders:
+                folders.append(directory_path)
+    search = ":".join(map(str, folders)) + ":/usr/local/bin:/usr/bin:/bin"
+    # Keep the Codex daemon and its independent jobs alive on service stop.
+    body = f"""[Unit]
+Description=AgentNote user bridge
+
+[Service]
+Type=simple
+UMask=0077
+Environment="PATH={search}"
+Environment="CODEX_HOME={quote(CODEX)[1:-1]}"
+ExecStart={quote(Path(sys.executable))} -IB {quote(HERE / "manage.py")} bridge --service-node {node_label()}
+Restart=on-failure
+RestartSec=30
+KillMode=process
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=default.target
+""".encode()
+    return service_marker(body) + body
+
+
+def user_systemctl(*args):
+    require(
+        sys.platform == "linux"
+        and os.getuid() == os.geteuid() != 0
+        and (os.getenv("XDG_CONFIG_HOME") or str(Path.home() / ".config"))
+        == str(Path.home() / ".config"),
+        "需要使用默认配置目录的 Linux 普通账号，其他环境请用 bridge --start。",
+    )
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "--user", "--no-ask-password", "--no-pager", *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise AgentNoteError("无法访问 systemd 用户服务，可使用 bridge --start。") from None
+    require(
+        result.returncode == 0,
+        f"用户服务操作 {args[0]} 失败，请核对 systemctl --user 状态或使用 bridge --start。",
+    )
+    return result.stdout
+
+
+def verify_service():
+    result = user_systemctl("show", "--all", "--property=FragmentPath,DropInPaths", SERVICE)
+    require(
+        set(result.splitlines())
+        == {b"DropInPaths=", b"FragmentPath=" + os.fsencode(service_path())},
+        "用户服务路径不符或存在附加配置，请手动核对。",
+    )
+
+
+def install_service():
+    require(bridge_state() is None, "请在任务结束后先停止已有桥接，再安装用户服务。")
+    unit = service_path()
+    require(not managed_service(), "已安装用户服务，请使用 bridge --start。")
+    user_systemctl("show", "--property=Version")
+    body = service_unit()
+    check_start()
+    for folder in (unit.parents[2], unit.parents[1], unit.parent):
+        directory(folder)
+    # Link a complete file without ever replacing an existing user unit.
+    with tempfile.NamedTemporaryFile(dir=unit.parent) as tmp:
+        tmp.write(body)
+        tmp.flush()
+        os.link(tmp.name, unit)
+    enabled = False
+    try:
+        user_systemctl("daemon-reload")
+        verify_service()
+        enabled = True
+        user_systemctl("enable", "--now", SERVICE)
+        wait_bridge()
+    except Exception:
+        if managed_service():
+            if enabled:
+                user_systemctl("disable", "--now", SERVICE)
+            unit.unlink()
+            user_systemctl("daemon-reload")
+        raise
+    print(f"已安装并启动用户服务，节点 {node_label()}。下次用户管理器启动时自动运行。")
+
+
+def remove_service():
+    if not managed_service():
+        print("未安装 AgentNote 用户服务。")
+        return
+    verify_service()
+    user_systemctl("disable", "--now", SERVICE)
+    if managed_service():
+        service_path().unlink()
+    user_systemctl("daemon-reload")
+    print("已停用并移除用户服务，保留客户端配置、授权和 Codex。")
+
+
+def run_service(node):
+    # A shared home can enable the same user unit on several machines.
+    # On other nodes exit successfully before touching any Codex socket.
+    if node != node_label() or not managed_service() or current_bridge():
+        return
+    check_start()
+    bridge(background=True)
+
+
 def bridge_control(stop=False):
+    print(f"本机节点代号 {node_label()}。")
     state = bridge_state()
+    if managed_service():
+        if stop:
+            verify_service()
+            user_systemctl("stop", SERVICE)
+            state = bridge_state()
+            print("已停止用户服务，保留自动启动设置。")
+        else:
+            print("已安装 systemd 用户服务。")
     if state is None:
         print("桥接未运行。")
     elif not state.get("ticket"):
@@ -3159,6 +3593,11 @@ def ensure_bridge():
     if current_bridge():
         print("已复用正在运行的桥接。")
         return
+    if managed_service():
+        verify_service()
+        user_systemctl("start", SERVICE)
+        wait_bridge()
+        return
     child = subprocess.Popen(
         [sys.executable, "-IB", str(HERE / "manage.py"), "bridge", "--background"],
         stdin=subprocess.DEVNULL,
@@ -3168,13 +3607,17 @@ def ensure_bridge():
         cwd=Path.home(),
         env={**os.environ, "CODEX_HOME": str(CODEX)},
     )
+    wait_bridge(child)
+
+
+def wait_bridge(child=None):
     deadline = time.monotonic() + 32
     while time.monotonic() < deadline:
         time.sleep(0.1)
         if current_bridge():
             print("后台桥接已启动。停止请用 agentnote-client bridge --stop。")
             return
-        if child.poll() is not None:
+        if child is not None and child.poll() is not None:
             break
     raise AgentNoteError(
         "未确认后台桥接启动，请用 bridge --status 和 manage.py bridge --check 核对。"
@@ -3253,6 +3696,26 @@ def start_hooks(prompts):
     print("请在 Codex /hooks 核对并信任所需命令。")
 
 
+@contextmanager
+def start_guard(cfg):
+    directory(config_file().parent, private=True)
+    with os.fdopen(
+        os.open(
+            config_file().with_name("start.lock"), os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600
+        ),
+        "r+b",
+    ) as fp:
+        try:
+            fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise AgentNoteError("另一个终端正在启动，请稍后重试。") from None
+        require(configuration() == cfg, "发送端配置已变化，请重新核对。")
+        # Check the shared-home owner before launching a daemon on this node.
+        bridge_state()
+        managed_service()
+        yield
+
+
 def start():
     require_private_terminal()
     cfg = configuration()
@@ -3274,17 +3737,7 @@ def start():
             return
     else:
         print("沿用已有授权，保留原绑定、验证码和各项开关。")
-    with os.fdopen(
-        os.open(
-            config_file().with_name("start.lock"), os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600
-        ),
-        "r+b",
-    ) as fp:
-        try:
-            fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise AgentNoteError("另一个终端正在启动，请稍后重试。") from None
-        require(configuration() == cfg, "发送端配置已变化，请重新核对。")
+    with start_guard(cfg):
         version = check_start()
         if old is None:
             require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.9 云端。")
@@ -3346,7 +3799,11 @@ def main():
     options.add_argument("--once", action="store_true", help="最多处理一次领取请求后退出")
     options.add_argument("--check", action="store_true", help="检查 daemon、服务与配置，不领取消息")
     options.add_argument("--status", action="store_true", help="检查本机桥接运行状态")
+    options.add_argument("--start", action="store_true", help="启动后台桥接，不打开 Codex 窗口")
     options.add_argument("--stop", action="store_true", help="请求本机后台桥接退出")
+    options.add_argument("--install-service", action="store_true", help="安装并启用 Linux 用户服务")
+    options.add_argument("--remove-service", action="store_true", help="停用并移除 Linux 用户服务")
+    options.add_argument("--service-node", help=argparse.SUPPRESS)
     options.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.command == "start":
@@ -3359,6 +3816,18 @@ def main():
     elif args.command == "bridge":
         if args.status or args.stop:
             bridge_control(args.stop)
+        elif args.remove_service:
+            remove_service()
+        elif args.service_node is not None:
+            run_service(args.service_node)
+        elif args.start or args.install_service:
+            with start_guard(configuration()):
+                if args.install_service:
+                    install_service()
+                else:
+                    check_start()
+                    ensure_bridge()
+                    print(f"本机节点代号 {node_label()}。未打开交互窗口，未修改项目授权。")
         else:
             bridge(args.once, args.check, background=args.background)
     elif args.command == "register":

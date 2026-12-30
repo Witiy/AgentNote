@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.9.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.9.1"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -142,7 +142,7 @@ v0.7.1 的 `history_finish` 在失败时通过 `error` 发送固定代号。可�
 
 1. 发送端向 `/api/messages` 提交 `action=policy` 和项目简称 `project`，取回 `sync`、`reply`。v0.5 还返回 `supports_inherit=true`，仅表示服务器支持继承模式的消息格式。仅在本机也允许时同步。普通消息也可使用 `project` 关联通知规则。
 2. 已授权的最终回答使用 `kind=notify`、`category=stop`，包含本机生成的 `session` 代号、`project`、摘要 `body`、`full_text` 和 `can_reply`。超长正文先提交多次 `action=chunk`，含同一消息 `id`、`project`、从 0 开始的 `index` 和 `text`，最后用分段数 `chunks` 代替 `full_text`。单段最多 6,000 字符，总上限 120,000 字符，截断时明确传 `truncated=true`。片段组装有效期十分钟。
-3. 手机调用 `POST /api/questions/{消息编号}/reply`，发送 `{"action":"continue","id":"新 UUID v4","text":"追问"}`。追问最多 4,000 字符。相同内容重试复用相同编号。每个可回复的最终回答只接收一次追问，必须是该设备和会话的最新回答。
+3. 手机调用 `POST /api/questions/{消息编号}/reply`，发送 `{"action":"continue","id":"新 UUID v4","text":"追问"}`。追问最多 4,000 字符。相同内容重试复用相同编号。每个可回复的最终回答只保留一个追问位置，必须是该设备和会话的最新回答。
 4. 原发送设备提交 `action=claim` 和 `sessions` 代号列表（最多 100 个）。响应 `job` 为空或含 `id`、`parent_id`、`session`、`project`、`text`、`mode`、`permission_mode`、`running_id` 和 `proof`。普通追问的 `running_id` 为 null，补充说明的 `running_id` 为本次追问编号。任务只领取一次。领取前的等待期限为 15 分钟。领取后五分钟仍未收到开始回执时标记超时，不自动重发。
 5. 启动成功后用 `action=receipt`、追问 `id` 和 `status=running` 更新状态，失败传 `failed` 和不含敏感信息的 `error`。新答案按步骤 2 发出，同时携带 `job_id`，完成上一轮。手机在 `followup` 中查看处理状态、`result_id` 和补充说明。
 6. 开启补充说明的客户端在运行回执中增加 `steerable=true`。手机只在该轮运行时用 `action=steer` 和 `running_id` 追加。客户端只在领取时指定同一 `running_id` 才能取回，提交补充后发送 `completed` 或 `failed` 回执。每轮最多八次补充。
@@ -211,6 +211,35 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 - 授权公告有效期 45 秒。每账户每分钟最多 10 次新建。相同手机、编号和内容重试只返回当前状态，内容冲突返回 409。领取前为 `queued`，20 秒内只能领取一次。领取后为 `received`，须在 90 秒内完成绑定。绑定时变为 `bound`，会话详情里的 `mobile_start=true` 表示只展示首条用户输入与任务，不渲染占位回答。绑定前可用 `receipt` 报告 `failed`，超时为 `expired`。绑定后首轮用相同编号复用追问回执、心跳和结果协议。
 - 电脑领取的 `job` 包含 `mode=create`、`id`、`parent_id`、`project`、`epoch`、`access`、`permission_mode`、`text`、`model`、`effort`、`proof`、`progress_sync`。授权代次、模式和选项必须匹配。普通只读项目无签名。继承项目无论只读还是写入均要求项目验证码签名。只有电脑在继承项目上明确授权写入时，才允许新建写入会话。
 - 签名与续聊同样采用 HMAC-SHA256 和紧凑 UTF-8 JSON。按顺序编码 `["agentnote.create.v1", id, project, epoch, access, model或空字符串, effort或空字符串, text]`，输出 64 位小写十六进制。签名只由电脑校验，项目验证码不上传。
+
+## v0.9.1 设备状态、原会话恢复与手动重试
+
+### 设备与节点
+
+`GET /api/version?bridge=1` 声明 `bridge_presence=true`，默认版本响应不变。支持时普通 `claim` 可携带下列示例中的 `presence`，不与 `running_id` 混用。外层 `sessions` 继续表示可领取的会话，空列表仅配合状态报告使用。
+
+```json
+{
+  "action": "claim",
+  "sessions": [],
+  "presence": {
+    "source": "Demo",
+    "node": "0123456789ab",
+    "daemon": true,
+    "sessions": {"aaaaaaaaaaaaaaaaaaaaaaaa": "saved"}
+  }
+}
+```
+
+- 节点代号为 12 位小写十六进制。内层 `sessions` 的键是至多 100 个本机绑定代号，值为 `loaded`（已加载）、`saved`（可在追问时尝试恢复）、`manual`（需要手动恢复或授权）或 `unknown`（加载列表不完整或不可用）。不保证会话空闲、仍存在或有执行权限。
+- 目录及聊天响应的 `bridges` 返回 `device, source, node, daemon, stamp, online, sessions`。按账户和有效设备筛选，旧 owner 同时匹配来源。聊天仅列对应设备。会话代号限定在当前数据范围内，过期或无权限时不返回相关代号。服务器按接收时刻计算 45 秒在线窗口，不持久化。
+- 授权恢复原会话只在电脑配置。手机仍发送原有 `continue`。冷恢复前后两次 `policy` 提供项目、设备来源和追问编号，必须返回 `job_valid=true`。只读追问也要求来源匹配。执行中任务和历史同步不会触发再次提交。
+
+### 明确未提交的追问
+
+电脑发送 `action=receipt, status=failed, not_submitted=true` 需要仍处于 `received` 的普通追问，不能用于新建首轮、追加或已经上报运行的任务。旧服务器返回 422 时可降级为普通失败回执。新服务对旧失败采用保守默认值。回执仅声明失败阶段，不提交或重发模型输入。
+
+手机在 `followup.not_submitted=true` 且 `followup.retryable=true` 时可供用户确认重试。向原父消息的回复接口提交 `action=continue`，保留原文和权限，另传 `retry_of` 为该条失败追问的编号，`id` 取新的 UUID v4。继承模式按新编号重新计算既有格式签名。重复确认同一次传输须复用新编号。服务端在事务内核对最新原回答、设备、权限、失败阶段及原文，保留旧编号摘要防止重复使用。状态不明时沿用 `recoverable` 的只读核对流程。
 
 ## 参考实现
 

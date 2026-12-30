@@ -199,7 +199,7 @@ class Manager:
         except (OSError, RuntimeError):
             print(f"未安装 anc，命令冲突或目录不可写。请用 {self.command} start。", flush=True)
 
-    def client_entry(self, action, *, stop=False, mobile=()):
+    def client_entry(self, action, *, stop=False, mobile=(), bridge=None):
         require(self.role == "client", "此命令仅用于客户端。")
         with lock(self.root):
             require(not self.pending.exists(), "上次操作中断，请先核对并执行 rollback。")
@@ -217,6 +217,9 @@ class Manager:
                 if mobile and mobile[0] in ("manage", "create"):
                     require(release.version(current["version"]) >= (0, 9, 0), "请升级至 v0.9。")
                 args.extend(mobile)
+            elif bridge:
+                require(release.version(current["version"]) >= (0, 9, 1), "请升级至 v0.9.1。")
+                args.append(bridge)
             else:
                 args.append("--stop" if stop else "--status")
             # Preserve the calling terminal, working directory and environment. The
@@ -374,10 +377,12 @@ def main():
     )
     for name in ("media", "progress"):
         feature.add_parser(name).add_argument("state", choices=["on", "off"])
-    bridge = commands.add_parser("bridge", help="检查或停止后台桥接（仅客户端）")
+    bridge = commands.add_parser("bridge", help="管理后台桥接（仅客户端）")
     control = bridge.add_mutually_exclusive_group(required=True)
     control.add_argument("--status", action="store_true")
     control.add_argument("--stop", action="store_true")
+    for option in ("--start", "--check", "--install-service", "--remove-service"):
+        control.add_argument(option, dest="bridge", action="store_const", const=option)
     commands.add_parser("init", help="登记已安装的同版程序")
     for name in ("migrate", "update", "rollback"):
         command = commands.add_parser(name)
@@ -398,6 +403,8 @@ def main():
     mgr = Manager(args.role)
     if args.action == "start" and args.option == "manage":
         mgr.client_entry("mobile", mobile=["manage"])
+    elif args.action == "bridge" and args.bridge:
+        mgr.client_entry("bridge", bridge=args.bridge)
     elif args.action in ("start", "bridge"):
         mgr.client_entry(args.action, stop=getattr(args, "stop", False))
     elif args.action == "mobile":

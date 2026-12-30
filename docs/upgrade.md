@@ -1,5 +1,43 @@
 # 升级与回退
 
+## 从 v0.9.0 升至 v0.9.1
+
+先核对数据库、密钥和配置备份，等任务、同步和文件传输结束。无需重装、重新配对或重新授权已有项目。旧包的正反向兼容仅覆盖已有操作。两端都更新后再启用恢复。若从 v0.8.2 升级也要先升级所有电脑。
+
+1. 在每台运行 Codex 的原节点用原来的普通账号退出交互式 Codex。前台 Bridge 在原终端按 Ctrl+C。后台 Bridge 执行以下命令，等到显示「桥接未运行」。
+
+   ```bash
+   ~/.local/bin/agentnote-client bridge --stop
+   ~/.local/bin/agentnote-client bridge --status
+   ```
+
+2. 在各电脑预检。确认稳定版为 v0.9.1 后再正式更新，按提示输入 `UPDATE`。
+
+   ```bash
+   ~/.local/bin/agentnote-client update --dry-run
+   ~/.local/bin/agentnote-client update
+   ~/.local/bin/agentnote-client status --offline
+   ```
+
+3. 在云服务器同样先预检，核对版本后按提示输入 `UPDATE`。
+
+   ```bash
+   sudo /usr/local/bin/agentnote update --dry-run
+   sudo /usr/local/bin/agentnote update
+   sudo /usr/local/bin/agentnote status --offline
+   ```
+
+4. 回到原计算节点启动一个共享 Bridge。需要跨登录或故障重启时可改用[用户服务](background.md)。关闭并重新打开手机主屏幕应用，在设置中核对版本。
+
+   ```bash
+   ~/.local/bin/agentnote-client bridge --start
+   ~/.local/bin/agentnote-client bridge --status
+   ```
+
+5. 从原项目目录进入 `anc manage`，用 `0` 选择[恢复授权](mobile-client.md#恢复原会话)，按 `S` 后核对并确认。新建权限仍由 `9` 控制。旧失败记录没有电脑端的未提交标记，升级不会重试旧问题。
+
+**回退至 v0.9.0**　等所有操作结束，在管理菜单关闭恢复并保存，停止 Bridge。已安装用户服务时先用 `~/.local/bin/agentnote-client bridge --remove-service` 移除。核对备份后先在云端运行 `sudo /usr/local/bin/agentnote rollback`，再逐台执行 `~/.local/bin/agentnote-client rollback`。用原目录的 `anc` 启动旧版，重新打开手机应用。旧版忽略新增的授权表、恢复校验记录与任务字段，未撤销的恢复权限在再次升级后可能生效。
+
 ## 从 v0.8.2 升至 v0.9.0
 
 仅在 `stable` 已发布目标版本后执行。原 v0.8.2 电脑端会拒绝 v0.9 服务的启动检查。**先更新所有运行 Codex 的电脑，再更新云端。** 先确认备份并等当前任务、同步、文件传输结束。保留现有数据库、配置、密钥、配对和项目授权。

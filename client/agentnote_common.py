@@ -250,6 +250,17 @@ def mobile_db(create=False):
                 scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
                 create_epoch TEXT UNIQUE NOT NULL,
                 access TEXT NOT NULL CHECK (access IN ('readonly', 'workspace')))""")
+            # Cold resume is node-bound and independent of creating a thread or
+            # reading history. Its epoch changes even across a quick off/on.
+            db.execute("""CREATE TABLE IF NOT EXISTS resume_grants (
+                scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
+                resume_epoch TEXT UNIQUE NOT NULL, resume_node TEXT NOT NULL,
+                resume_access TEXT NOT NULL CHECK (resume_access IN ('readonly','workspace')))""")
+            # A rejected or interrupted resume can leave the thread loaded.
+            # Keep enforcing its original cap on retries of the same parent.
+            db.execute("""CREATE TABLE IF NOT EXISTS resume_checks (
+                session TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES projects(scope) ON DELETE CASCADE,
+                parent TEXT NOT NULL, epoch TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS create_advertised (
                 profile TEXT PRIMARY KEY)""")
             db.execute("""CREATE TABLE IF NOT EXISTS prompt_turns (
@@ -294,11 +305,13 @@ def project_row(db, profile, cwd):
 def management_rows(db, profile, cwd=None):
     """Take a consistent snapshot for review and compare it again before saving."""
     return db.execute(
-        f"""SELECT p.*, r.scope AS progress, m.media_epoch, c.create_epoch, c.access
+        f"""SELECT p.*, r.scope AS progress, m.media_epoch, c.create_epoch, c.access,
+            a.resume_epoch, a.resume_node, a.resume_access
             FROM ({PROJECTS} AND (? IS NULL OR cwd=?)) AS p
             LEFT JOIN progress_grants r USING(scope)
             LEFT JOIN media_grants m USING(scope)
-            LEFT JOIN create_grants c USING(scope) ORDER BY p.project""",
+            LEFT JOIN create_grants c USING(scope)
+            LEFT JOIN resume_grants a USING(scope) ORDER BY p.project""",
         (profile, cwd, cwd),
     )
 
@@ -353,6 +366,8 @@ def remember_turn(project, mid, thread, turn, *, replyable):
         if db is None:
             return
         db.execute("DELETE FROM bindings WHERE updated<?", (now - 30 * 86400,))
+        db.execute("DELETE FROM resume_checks WHERE session=? AND parent<>?", (key, mid))
+        db.execute("DELETE FROM resume_checks WHERE session NOT IN (SELECT session FROM bindings)")
         db.execute("DELETE FROM runs WHERE started<?", (now - 31 * 86400,))
         if not replyable:
             db.execute("DELETE FROM bindings WHERE session=?", (key,))
@@ -371,6 +386,7 @@ def bindings(cfg, *, session=None):
         rows = db.execute(
             """SELECT * FROM bindings JOIN projects USING(scope)
                     LEFT JOIN inherited_grants USING(scope)
+                    LEFT JOIN resume_grants USING(scope)
                     WHERE profile=? AND reply=1 AND updated>=?
                     AND (? IS NULL OR session=?)
                     ORDER BY updated DESC LIMIT 100""",
