@@ -63,6 +63,7 @@ python -IB deploy/release.py check
 ```bash
 python -m pip install playwright
 python -m playwright install chromium
+python -IB tests/login_smoke.py
 python -IB tests/browser_smoke.py --conversations
 python -IB tests/workspace_smoke.py
 python -IB tests/diagram_smoke.py

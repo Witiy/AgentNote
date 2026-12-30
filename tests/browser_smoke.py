@@ -24,7 +24,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
@@ -43,7 +43,11 @@ window.mockSubscribed=true;
 const sub = {
   endpoint:'https://example.invalid/mock',
   unsubscribe:async()=>{window.mockSubscribed=false;return true;},
-  toJSON:()=>({endpoint:'https://example.invalid/mock'})
+  toJSON:()=>({
+    endpoint:sub.endpoint,
+    expirationTime:null,
+    keys:{auth:'mock-auth',p256dh:'mock-p256dh',extra:'unused'}
+  })
 };
 const pushManager = {
   getSubscription:async()=>window.mockSubscribed?sub:null,
@@ -63,6 +67,7 @@ class Fixture:
     def __init__(self):
         self.conflict = False
         self.stale_subscription = False
+        self.subscriptions = []
         self.actions = []
         self.prefs = dict(
             revision=0,
@@ -119,7 +124,12 @@ class Fixture:
         req = route.request
         if not req.url.startswith(ORIGIN + "/"):
             raise AssertionError("Unexpected network request")
-        path = urlsplit(req.url).path
+        url = urlsplit(req.url)
+        path = url.path
+        if path == "/api/version" and "web" in parse_qs(url.query):
+            asset = parse_qs(url.query)["web"][0]
+            assert asset in ("app.js", "style.css")
+            return route.fulfill(path=WEB / asset)
         if not path.startswith("/api/"):
             asset = WEB / (path[1:] or "index.html")
             assert asset.resolve().parent == WEB.resolve()
@@ -149,6 +159,12 @@ class Fixture:
             self.actions.append(path)
             if path == "/api/test-push" and self.stale_subscription:
                 return route.fulfill(status=404, json={})
+            if path == "/api/subscribe":
+                self.subscriptions.append(req.post_data_json)
+                if len(self.subscriptions) == 1:
+                    return route.fulfill(
+                        status=422, json={"detail": "订阅无效或推送服务不在允许列表内。"}
+                    )
             data = {"ok": True}
         elif path == "/api/questions/question/reply":
             self.items[0].update(status="answered", answer=req.post_data_json["answer"])
@@ -242,8 +258,19 @@ def smoke(page, screenshots):
     page.wait_for_selector('#message:has-text("服务器找不到本机订阅")')
     fixture.stale_subscription = False
     page.click("#disable")
+    # A rejected registration must cancel the local subscription and permit retry.
+    page.click("#enable")
+    page.wait_for_selector('#message:has-text("订阅无效")')
+    page.wait_for_selector("#enable:enabled")
+    assert not page.evaluate("window.mockSubscribed") and not page.is_visible("#testPush")
     page.click("#enable")
     page.wait_for_selector("#testPush")
+    # Older servers reject expirationTime, even when WebKit reports null.
+    expected = {
+        "endpoint": "https://example.invalid/mock",
+        "keys": {"auth": "mock-auth", "p256dh": "mock-p256dh"},
+    }
+    assert fixture.subscriptions == [expected, expected]
     page.click("#testPush")
     page.wait_for_selector('#message:has-text("测试请求已提交")')
     page.evaluate("window.openNotice({data:{reload:true,id:'report'}})")
@@ -256,6 +283,7 @@ def smoke(page, screenshots):
     assert fixture.actions == [
         "/api/test-push",
         "/api/unsubscribe",
+        "/api/subscribe",
         "/api/subscribe",
         "/api/test-push",
         "/api/unsubscribe",

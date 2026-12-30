@@ -2,7 +2,42 @@
 const $ = (id) => document.getElementById(id);
 const storageKey = 'agentnote.phone';
 const labels = { notice: '通知', pending: '待回复', answered: '已回复', expired: '已过期' };
-let token = sessionStorage.getItem(storageKey) || localStorage.getItem(storageKey) || '';
+// Safari can throw on the storage getter itself, before getItem is called.
+function savedLogin(store) {
+  try {
+    return window[store].getItem(storageKey);
+  } catch {
+    return null;
+  }
+}
+function writeLogin(store, value) {
+  try {
+    const storage = window[store];
+    if (value) storage.setItem(storageKey, value);
+    else storage.removeItem(storageKey);
+    return storage.getItem(storageKey) === value;
+  } catch {
+    return false;
+  }
+}
+function forgetLogin() {
+  const session = writeLogin('sessionStorage', null);
+  const local = writeLogin('localStorage', null);
+  return session && local;
+}
+function saveLogin(remember) {
+  forgetLogin();
+  if (remember && writeLogin('localStorage', token)) return;
+  if (!writeLogin('sessionStorage', token)) {
+    show('已连接，浏览器无法保存登录信息。刷新或关闭页面后需要重新登录。');
+  } else if (remember) {
+    show('已连接，浏览器无法保持登录。本次仅在当前窗口登录。');
+  }
+}
+function storedToken() {
+  return savedLogin('sessionStorage') || savedLogin('localStorage') || '';
+}
+let token = storedToken();
 let items = [],
   pendingOnly = false,
   noticesOnly = false,
@@ -1353,15 +1388,21 @@ function markdown(raw, message) {
 async function api(path, data) {
   const headers = { Authorization: 'Bearer ' + token };
   if (data) headers['Content-Type'] = 'application/json';
+  const inboxRead = !data && (path === 'inbox' || path.startsWith('inbox?'));
+  const signal = AbortSignal.timeout(inboxRead ? 45000 : 15000);
   const response = await fetch('/api/' + path, {
     method: data ? 'POST' : 'GET',
     body: data ? JSON.stringify(data) : undefined,
     headers,
     cache: 'no-store',
     redirect: 'error',
-    signal: AbortSignal.timeout(15000),
+    signal,
   });
-  const result = await response.json().catch(() => null);
+  const result = await response.json().catch(() => {
+    // The request can time out after headers have arrived.
+    if (signal.aborted) throw signal.reason;
+    return null;
+  });
   if (response.ok && result === null) throw new Error('服务响应异常');
   if (response.ok) return result;
   const instructions = {
@@ -1565,7 +1606,7 @@ function projectVerifier(item, form, update, feedback = show) {
       hint.textContent = '需要支持安全验证的浏览器，请用 HTTPS 重新打开。';
       return;
     }
-    if (!projectKeys.has(cacheKey) && localStorage.getItem(storageKey) === auth) {
+    if (!projectKeys.has(cacheKey) && savedLogin('localStorage') === auth) {
       persistentId = await fingerprint(utf8.encode(cacheKey));
       if (!current()) return;
       const cached = await keyTransaction((store) => store.get(persistentId));
@@ -4302,8 +4343,8 @@ function clearLogin() {
   token = '';
   taskClock = null;
   revision++;
-  sessionStorage.removeItem(storageKey);
-  localStorage.removeItem(storageKey);
+  syncInFlight = 0;
+  const forgotten = forgetLogin();
   items = [];
   nodes.clear();
   expanded.clear();
@@ -4344,6 +4385,9 @@ function clearLogin() {
   $('issued').hidden = true;
   $('login').hidden = false;
   $('login').reset();
+  $('loginError').hidden = $('retrySaved').hidden = true;
+  connecting(false);
+  if (!forgotten) loginError('无法确认本机登录信息已清除。请检查浏览器的网站数据。');
   $('panel').hidden = $('inbox').hidden = true;
   base = draft = null;
   prefSeq++;
@@ -4358,8 +4402,9 @@ function clearLogin() {
   history.replaceState(null, '', '/');
 }
 let syncInFlight = 0;
-async function sync() {
+async function sync(onConnected) {
   if (!token || exchangeBusy || !$('issued').hidden) return;
+  if (syncInFlight && !$('intro').hidden) return;
   const key = ++revision;
   syncInFlight = key;
   try {
@@ -4424,6 +4469,8 @@ async function sync() {
       'AgentNote' + (result.version ? ' · v' + result.version : '');
     $('intro').hidden = true;
     $('inbox').hidden = !$('panel').hidden;
+    // A slow notification lookup must not hold up the successful login.
+    onConnected?.();
     if (
       Number.isInteger(result.settings_revision) &&
       base &&
@@ -4477,11 +4524,19 @@ async function sync() {
     if (key !== revision) return;
     if (err.status === 401) {
       clearLogin();
-      show(err.message);
+      loginError(err.message);
     } else if (!$('intro').hidden) {
       token = '';
-      show(err.status ? err.message : '连接失败，请确认服务地址与网络。');
+      const networkError =
+        err.name === 'TimeoutError'
+          ? '同步超时，请检查网络后重试。'
+          : '连接失败，请检查网络和服务地址后重试。';
+      loginError(err.status ? err.message : networkError);
     } else {
+      $('offline').textContent =
+        err.name === 'TimeoutError'
+          ? '同步超时。请检查网络后刷新。'
+          : '同步失败。请检查连接后刷新。';
       $('offline').hidden = false;
       tickTasks();
     }
@@ -4502,23 +4557,47 @@ function displaySecret(parent, value, copyLabel) {
   row.append(reveal, copyControl(value, copyLabel));
   parent.append(row, raw);
 }
-async function login() {
-  $('loginSubmit').disabled = true;
-  if (await sync()) {
-    localStorage.removeItem(storageKey);
-    sessionStorage.removeItem(storageKey);
-    ($('remember').checked ? localStorage : sessionStorage).setItem(storageKey, token);
-    $('token').value = '';
-  }
-  $('loginSubmit').disabled = false;
+function loginError(message) {
+  $('loginError').textContent = message;
+  $('loginError').hidden = false;
 }
+function connecting(busy) {
+  if (busy) $('loginError').hidden = $('retrySaved').hidden = true;
+  $('token').disabled = $('remember').disabled = $('loginSubmit').disabled = busy;
+  $('loginSubmit').textContent = busy ? '正在连接…' : '连接';
+}
+async function login(restoring = false) {
+  connecting(true);
+  const auth = token;
+  let connected = false;
+  try {
+    await sync(() => {
+      connected = true;
+      if (!restoring) saveLogin($('remember').checked);
+      $('token').value = '';
+      connecting(false);
+    });
+    if (!connected && restoring && !token && storedToken() === auth) {
+      $('retrySaved').hidden = false;
+    }
+  } finally {
+    if (!connected) connecting(false);
+  }
+}
+$('retrySaved').onclick = () => {
+  const saved = storedToken();
+  if (!saved) return loginError('未找到已保存的令牌，请重新输入。');
+  token = saved;
+  return login(true);
+};
 $('login').onsubmit = async (e) => {
   e.preventDefault();
   const input = $('token').value.trim();
-  if (!input || exchangeBusy) return;
+  if (!input || $('loginSubmit').disabled) return;
   token = input;
   if (!/^an_(invite|pair)_/.test(input)) return login();
-  exchangeBusy = $('loginSubmit').disabled = true;
+  exchangeBusy = true;
+  connecting(true);
   try {
     const result = await api('preferences', { action: 'exchange' });
     if (!/^an_phone_[\w-]{43}$/.test(result.token)) throw new Error('无效令牌');
@@ -4529,9 +4608,10 @@ $('login').onsubmit = async (e) => {
     displaySecret($('issuedKey'), token, '复制令牌');
   } catch (err) {
     token = '';
-    show(err.status ? err.message : '无法确认兑换结果，请联系邀请人核对。');
+    loginError(err.status ? err.message : '无法确认兑换结果，请联系邀请人核对。');
   } finally {
-    exchangeBusy = $('loginSubmit').disabled = false;
+    exchangeBusy = false;
+    connecting(false);
   }
 };
 $('continueLogin').onclick = () => {
@@ -4673,22 +4753,10 @@ setInterval(() => {
 }, 3000);
 
 let workerStatus = 'unsupported';
-if (window.isSecureContext && 'serviceWorker' in navigator) {
-  workerStatus = 'loading';
-  navigator.serviceWorker
-    .register('/sw.js')
-    .then(() => navigator.serviceWorker.ready)
-    .then((r) => {
-      sw = r;
-      workerStatus = 'ready';
-    })
-    .catch(() => {
-      workerStatus = 'failed';
-    })
-    .finally(() => {
-      if (!$('panel').hidden) pushState().catch(() => show('暂时无法获取本机订阅状态。'));
-    });
-  navigator.serviceWorker.addEventListener('message', (e) => {
+async function preparePush() {
+  // Some privacy settings throw even when reading navigator.serviceWorker.
+  const worker = navigator.serviceWorker;
+  worker.addEventListener('message', (e) => {
     if (!e.data?.reload || !token) return;
     // A notification tap must never overwrite unsaved settings or a reply.
     if (!$('panel').hidden) {
@@ -4703,6 +4771,19 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
     if (thread || archived) switchFolder(false);
     else sync();
   });
+  await worker.register('/sw.js');
+  sw = await worker.ready;
+  workerStatus = 'ready';
+}
+if (window.isSecureContext && 'serviceWorker' in navigator) {
+  workerStatus = 'loading';
+  preparePush()
+    .catch(() => {
+      workerStatus = 'failed';
+    })
+    .finally(() => {
+      if (!$('panel').hidden) pushState().catch(() => show('暂时无法获取本机订阅状态。'));
+    });
 }
 async function subscription() {
   return sw?.pushManager?.getSubscription();
@@ -4725,7 +4806,7 @@ async function pushState() {
     }
   } else if (vapid && workerStatus === 'loading') info = '正在准备系统推送…';
   else if (vapid && workerStatus === 'failed')
-    info = '无法注册推送服务。请检查 HTTPS 证书和 /sw.js，再重新打开应用。';
+    info = '推送服务不可用。请检查浏览器权限、HTTPS 证书和 /sw.js，再重新打开应用。';
   else if (vapid)
     info = '请使用支持推送的 HTTPS 浏览器。iPhone 需通过 Safari 添加到主屏幕后，从图标打开。';
   $('pushInfo').textContent = info;
@@ -4777,9 +4858,15 @@ action('enable', async () => {
     applicationServerKey: bytes,
   });
   try {
-    await api('subscribe', sub.toJSON());
+    // Send only the fields understood by older servers, even on WebKit.
+    const { endpoint, keys } = sub.toJSON();
+    await api('subscribe', { endpoint, keys: { auth: keys.auth, p256dh: keys.p256dh } });
   } catch (err) {
-    await sub.unsubscribe();
+    try {
+      await sub.unsubscribe();
+    } catch {
+      // Keep the original registration error if browser cleanup also fails.
+    }
     throw err;
   }
   show('推送已开启，请发送测试通知。');
@@ -5486,7 +5573,11 @@ $('save').onclick = async () => {
   }
 };
 setInterval(updateTimers, 15000);
-sync();
+// Never expose a form that can navigate away before its submit handler is ready.
+$('startup').hidden = true;
+$('login').hidden = false;
+if (token) login(true);
+else connecting(false);
 
 /*! KaTeX 0.19.5 (dist/katex.min.js) | https://katex.org/
 The MIT License (MIT)

@@ -4,7 +4,9 @@ The existing HTTPS gateway accepts a narrow list of paths. Actions share those p
 and their original phone/agent role boundaries, including on migrated installations.
 """
 
+import asyncio
 import base64
+import gzip
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from dataclasses import field as media_field
+from functools import lru_cache
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -304,12 +307,41 @@ def health():
     return {"ok": True}
 
 
+WEB_ASSETS = {
+    "app.js": (WEB / "app.js", "text/javascript"),
+    "style.css": (WEB / "style.css", "text/css"),
+}
+
+
+@lru_cache(maxsize=len(WEB_ASSETS))
+def web_asset(path):
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(404)
+    content = path.read_bytes()
+    return content, gzip.compress(content, compresslevel=6, mtime=0)
+
+
 @app.get("/api/version")
 def version(
-    media: bool = False, pdfjs: str | None = None, asset: str | None = None, bridge: bool = False
+    request: Request,
+    media: bool = False,
+    pdfjs: str | None = None,
+    asset: str | None = None,
+    bridge: bool = False,
 ):
-    # Some in-place upgrades retain a proxy with an exact list of API paths.
-    # This public route can serve only the same bundled library as /api/pdfjs.
+    # Older gateways forward this exact API path but serve static files uncompressed.
+    params = request.query_params
+    if "web" in params or "v" in params:
+        name = params.get("web")
+        if name not in WEB_ASSETS or params.get("v") != VERSION or len(params.multi_items()) != 2:
+            raise HTTPException(404)
+        path, mime = WEB_ASSETS[name]
+        content, packed = web_asset(path)
+        headers = {"Vary": "Accept-Encoding"}
+        if use_gzip(request.headers, len(content)):
+            content = packed
+            headers["Content-Encoding"] = "gzip"
+        return Response(content, media_type=mime, headers=headers)
     if pdfjs is not None or asset is not None:
         if pdfjs != "5.6.205" or not asset or media or bridge:
             raise HTTPException(404)
@@ -1638,7 +1670,41 @@ def bridge_status(db, uid, t, cfg, entries, *, chat):
     return result
 
 
-@app.get("/api/inbox", dependencies=PHONE)
+def use_gzip(headers, size):
+    weights = {}
+    for item in ",".join(headers.getlist("accept-encoding")).lower().split(","):
+        name, separator, params = item.partition(";")
+        name = name.strip()
+        if name not in ("gzip", "identity", "*"):
+            continue
+        weight = 1
+        if separator:
+            match = re.fullmatch(r"q\s*=\s*(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)", params.strip())
+            weight = float(match[1]) if match else 0
+        # An explicit refusal wins over both a wildcard and duplicate fields.
+        weights[name] = min(weights.get(name, 1), weight)
+    quality = weights.get("gzip", weights.get("*", 0))
+    if not quality or quality < weights.get("identity", 0):
+        return False
+    # Leave small bodies alone unless the client explicitly excludes identity.
+    return size >= 1024 or weights.get("identity", weights.get("*", 1)) == 0
+
+
+class InboxResponse(JSONResponse):
+    """Compress only successful inbox JSON after the DB snapshot has closed."""
+
+    async def __call__(self, scope, receive, send):
+        self.headers.add_vary_header("Accept-Encoding")
+        if use_gzip(Request(scope).headers, len(self.body)):
+            packed = await asyncio.to_thread(gzip.compress, self.body, compresslevel=1, mtime=0)
+            if len(packed) < len(self.body):
+                self.body = packed
+                self.headers["Content-Encoding"] = "gzip"
+                self.headers["Content-Length"] = str(len(packed))
+        await super().__call__(scope, receive, send)
+
+
+@app.get("/api/inbox", dependencies=PHONE, response_class=InboxResponse)
 def inbox(
     id: UUID4 | None = None,
     session: wire.Session | None = None,

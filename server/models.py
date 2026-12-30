@@ -11,6 +11,7 @@ Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max
 Project = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
 Session = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{16,80}$")]
 Flag = Annotated[bool, Field(strict=True)]
+Timestamp = Annotated[int, Field(strict=True, ge=0, lt=2**53)]
 PermissionMode = Literal["readonly", "inherit"]
 KeyID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{24}$")]
 Proof = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -360,14 +361,14 @@ class Endpoint(Strict):
     endpoint: str = Field(min_length=12, max_length=2048)
 
 
-class Sub(Strict):
-    endpoint: str = Field(min_length=12, max_length=2048)
+class Sub(Endpoint):
     keys: dict[str, str] = Field(max_length=6)
+    # Older clients send the full PushSubscription.toJSON() object.
+    expiration_time: Timestamp | None = Field(default=None, alias="expirationTime", exclude=True)
 
 
 # The history channel accepts only a project label and opaque identifiers.
 # No model/permission options, raw paths, tool events or reply targets.
-Timestamp = Annotated[int, Field(strict=True, ge=0, lt=2**53)]
 Device = Annotated[str, StringConstraints(min_length=1, max_length=48)]
 
 

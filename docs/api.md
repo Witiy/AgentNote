@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.9.2"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.9.3"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -250,6 +250,12 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 - 电脑对已运行的追问发 `receipt` 时，`status=failed, terminal=true` 表示已核实失败或中断。不得同时设置 `not_submitted`。仅对 `history_claim` 中带 `verify_terminal=true` 的 `recover` 请求，可在重新核实后发送 `history_finish`，字段为 `status=failed, error=not_completed, terminal=true`。没有完整回答时不创建回复。`history_status` 可能给出 `can_continue=true`，手机刷新并核对最新消息后再显示输入框。旧错误文字不改变状态。
 - 未领取 15 分钟的普通追问标为未提交。领取超过 5 分钟未确认启动的任务，`heartbeat` 探测可额外返回 `expired` 编号列表。电脑核对原任务后，可在领取后 24 小时内以 `receipt` 的 `status=running, verified_start=true` 恢复跟踪。该操作不会领取任务或启动新回合。
 - 关闭回合结束通知时，卡片可带 `stop_disabled=true`，`policy` 不再允许追问或同步输入。恢复通知后未领取的旧任务不会重新派发。已过时的结束通知回执可带 `stale=true`，电脑忽略其绑定变更。已确认中断的回合不会被更早的审批通知阻塞，新的审批请求仍有效。
+
+## v0.9.3 手机启动与订阅兼容
+
+- `GET /api/version?web=app.js&v=0.9.3` 和 `GET /api/version?web=style.css&v=0.9.3` 仅提供本次部署的两个公开文件。版本须与服务端一致，缺失、重复、混用或附加参数会被拒绝。原始静态路径、版本查询、能力探测和 PDF.js 路径保留。
+- 上述资源与成功的 `GET /api/inbox` 响应按 `Accept-Encoding` 协商 gzip，保留 `Cache-Control: no-store` 和 `Vary: Accept-Encoding`。不声明支持或明确拒绝 gzip 时返回原文。浏览器的收件箱请求超时为 45 秒，包含响应体下载。通用 API 写请求仍为 15 秒，超时不会自动重发。
+- 手机提交 `POST /api/subscribe` 时只发送 `endpoint` 和 `keys` 中的 `auth`、`p256dh`。服务端兼容浏览器附带的 `expirationTime`，限空值或 0 至 2⁵³−1 的整数毫秒时间戳，不入库。其他未知顶层字段、无效端点或密钥仍返回 422。
 
 ## 参考实现
 

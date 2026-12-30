@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -95,8 +95,10 @@ def exercise(page):
                 .read_text()
                 .replace("</body>", '<div id="diagram-test"></div></body>'),
             )
-        if url.path in ("/app.js", "/style.css"):
-            return route.fulfill(path=WEB / url.path.lstrip("/"))
+        if url.path == "/api/version":
+            asset = parse_qs(url.query)["web"][0]
+            assert asset in ("app.js", "style.css")
+            return route.fulfill(path=WEB / asset)
         return route.fulfill(status=204)
 
     page.route("**/*", route_handler)

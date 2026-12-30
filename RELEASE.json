@@ -1,10 +1,10 @@
 {
   "files": {
-    "VERSION": "f34248c2449a022d41c918d1e995ad85859a1e9f0e6f89d0af23ae4a55519f71",
+    "VERSION": "38ecaa1e4c36c6691944c83df7671fca8b86f5cbf2d4e22c0012aa52df14b149",
     "client/agentnote_common.py": "73c6cbb3631df976ac792b870ebda31b423e457c696d744d9854485785f7384d",
     "client/agentnote_hook.py": "03fd36d568c1ed1487d82ac80592ad17a4f41a4a70f0b10c9be7daa107375835",
     "client/agentnote_mcp.py": "2b570e314d8e18c0517f5fee1131358ba4a6c322f42ed06876faca5e457273fd",
-    "client/manage.py": "d7bbd12d4bf0ae61caa382d6824be587a9d4a8d4542a5205c9f5b5a50bd22fa0",
+    "client/manage.py": "dff193b9d4141fda6374fe022948e1306bb77d3a92c3540c6c98d03dda862935",
     "client/requirements.txt": "47d33b50bb38601f200fab9c1b9c7213ad3f6e81db6412903cc37f5a4b094bfa",
     "deploy/client_update.py": "97f7ff4acf005a716d398f0d02916edfa3b12d50770a894d86d0d0a09b6a1f2a",
     "deploy/manager.py": "d080e1af72f82ae3f6675d7ef49b76e992308b1cdc405c0e049d34caf790c4b5",
@@ -13,21 +13,21 @@
     "deploy/ship.py": "5fb19cee0806ea190bafaf7c42c266df0949b77f22663b528cd64b22aca71d67",
     "server/access.py": "eeaa7ec7db3c1eb713f38d25600231d860506674214144087559b0f04a9d1a95",
     "server/admin.py": "2afd3876f152978dc90270966be95c1210765ff5d326886b91fa5882b98221f4",
-    "server/app.py": "6d88885af998a23004742f6ef0018cb6d9614f28882db9a2ef35fc71db3ddfa0",
+    "server/app.py": "c833c5bfc297c54316c99d10909b1a25d3f0fb683fb160f5fbf4f6bffc55d598",
     "server/database.py": "2c9890be36cf383f3ee7cd3b4741e10faf97a2c0457782c8746a9ae08bd63ec6",
-    "server/models.py": "c099e262e03d1428fdda8bf7d32557e61337bf40fc7f4a10a998512b65825a4e",
+    "server/models.py": "82ccd2b010d9b0799ea5dce7e0b4a8dff75be06ceec9141e5cab18d411c6757a",
     "server/prefs.py": "193e7dedd30ed9778d016646a0fdf90e0d51a9724a9043ea44bbb7c1825e351e",
     "server/push.py": "f111eb47e44c23b37aa3d36292c8c15c4387c44fc5d8fc2aa9b0e0553f76474f",
     "server/requirements.txt": "4b1d8dbb11b1307352a9c31d6df78a147a32e4ff9d559d80edab9f01d585c24e",
-    "web/app.js": "6a412fcd51177244697aaf826ea7227b91ec02dd3cb4300ec4e4fb97f22a5815",
+    "web/app.js": "89f8c5ce1d13fa11c7ab5a9d15baa7c04efe38ddfda59e31bcbd1693a03b72e6",
     "web/icon-192.png": "ffc1d47fb5e73500f7a9c52d3070902ca3827cc276c5c7b6acaac78d02f43576",
     "web/icon-512.png": "155db0870b530a8907a6c16cdaf63ea401917c58c115ec18a9ed03d557b7ee62",
     "web/icon.svg": "d44604c75513ae4e7a016e06b12f5bb98e7fe6df2894200ce2688c2de783a7ec",
-    "web/index.html": "56bec34a696fe9267bbf78b120bac0487a54ed6322339b27ac039791e1141935",
+    "web/index.html": "4fb0497210eacb1565970b9599f36ff4c1e684c08208fd95698e370ab83a3bb5",
     "web/manifest.webmanifest": "d793a49ad60d86b5de3fdcd866f45c6a57c057fc6ddd412952cd7327447bba06",
-    "web/style.css": "6f070932b2c2655090e1f034b266f0431968e52c9c973f8db769edb1d49971e9",
+    "web/style.css": "db8d0adca1a4fde6bc7dbbe2d8249678f1bb95be6651e6b1a157c0e2a50c67e4",
     "web/sw.js": "a3f5d77a2043282028e0ad69535ce124199f8aaad5859e835ac34b8c2965bc3a"
   },
   "format": 1,
-  "version": "0.9.2"
+  "version": "0.9.3"
 }
