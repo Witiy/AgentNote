@@ -145,24 +145,31 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW):
         # This checks the handoff, not the native UI or the Photos library.
         page.evaluate("""() => {
           window.shared = [];
+          window.shareCalls = [];
           window.shareMode = 'normal';
           Object.defineProperties(navigator, {
             userAgent: {configurable:true, value:'Mozilla/5.0 (iPhone)'},
             canShare: {configurable:true, value:({files}) =>
               files.length === 1 && files[0] instanceof File},
             share: {configurable:true, value:async ({files:[file]}) => {
+              shareCalls.push(shareMode);
               if (shareMode === 'cancel') throw new DOMException('cancel','AbortError');
               if (shareMode === 'blocked') throw new DOMException('blocked','NotAllowedError');
-              const bytes = await crypto.subtle.digest('SHA-256',await file.arrayBuffer());
-              shared.push([file.name,file.type,Array.from(new Uint8Array(bytes))
-                .map(n=>n.toString(16).padStart(2,'0')).join('')]);
+              shared.push(file);
             }},
           });
         }""")
         button = page.locator(".viewer-controls").get_by_text("保存")
         button.click()
-        page.wait_for_function("shared.length === 1")
-        assert page.evaluate("shared[0]") == [name, mime, hashlib.sha256(expected).hexdigest()]
+        # Capture the file during the click. Await its digest directly, without
+        # polling a string predicate that Chromium can reject under strict CSP.
+        shared = page.evaluate("""async () => {
+          const file = window.shared[0];
+          const bytes = await crypto.subtle.digest('SHA-256',await file.arrayBuffer());
+          return [file.name,file.type,Array.from(new Uint8Array(bytes))
+            .map(n=>n.toString(16).padStart(2,'0')).join('')];
+        }""")
+        assert shared == [name, mime, hashlib.sha256(expected).hexdigest()]
         downloads = []
         on_download = downloads.append
         page.on("download", on_download)
@@ -171,6 +178,7 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW):
         page.evaluate("shareMode = 'blocked'")
         save(expected)
         assert len(downloads) == 1 and page.evaluate("shared.length") == 1
+        assert page.evaluate("shareCalls") == ["normal", "cancel", "blocked"]
         page.remove_listener("download", on_download)
         page.evaluate("""() => {
           for (const key of ['userAgent','canShare','share']) delete navigator[key];
