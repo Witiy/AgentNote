@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.7.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.7.1"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -116,6 +116,8 @@
 | `erase` | 传范围四字段、`mode` 和刚读取的 `erase_revision` 作为 `revision`。`selected` 另需 1 到 500 个不重复的 `ids`。`history` 只删缓存，`all` 清空会话，`forget` 移除空入口。数据变化或正在处理任务时返回冲突，请重新读取 |
 
 发送端通过 `history_claim` 上报 `source` 和授权项目快照 `projects`，包含 `project`、`prompts` 与授权变更标记 `generation`。返回的 `job` 为 null 或手机请求。`history_batch` 按任务 `id` 交付目录 `entries` 或问答 `turns`。超长回答先通过 `history_part` 提交 `mid`、`index` 和 `text`，再传分段数 `chunks`。`history_finish` 标记完成或失败。每个请求限制 32 KiB，已接收批次不会因后续传输中断自动撤销。
+
+v0.7.1 的 `history_finish` 在失败时通过 `error` 发送固定代号。可用值包括 `daemon`、`list`、`not_found`、`changed`、`read`、`turns`、`oversize`、`policy`、`access`、`upload`。服务端只返回预设提示，其他内容统一改为通用提示。同步时找不到原会话或会话信息已变化，`history_status` 还会返回 `reselect: true`，供手机提供重新查找入口。
 
 `GET /api/inbox?catalog=1` 返回 `history_projects`，即使项目还没有消息。聊天分页按原时间合并，`history=true` 标识独立历史卡片，`stub=true` 标识没有普通消息的入口。导入不进入普通收件箱、推送或追问队列。`history_revision` 变化时应重新加载分页。历史缓存的 24 小时保留期从导入时计算，不能用日常消息的 `cutoff` 丢弃已导入的旧对话。
 

@@ -7,7 +7,7 @@ and their original phone/agent role boundaries, including on migrated installati
 import json
 import os
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import database
 import models as wire
@@ -1702,6 +1702,21 @@ def request_history(db, actor, data):
     return {"id": jid, "status": "queued"}
 
 
+# Do not store or forward arbitrary client text, paths, account details or RPC errors.
+HISTORY_FAILURES = {
+    "daemon": "Bridge 无法连接本机 Codex。请在运行 Codex 的同一节点检查 bridge --check。",
+    "list": "Codex 未能列出项目对话。请核对电脑上的 Codex 版本和登录账户。",
+    "not_found": "当前项目下找不到原对话。请重新查找，按更新时间选择对话。",
+    "changed": "原对话的标识或目录已变化。请重新查找当前项目中的对话。",
+    "read": "Codex 无法打开这条对话。请在原电脑确认记录仍可读取。",
+    "turns": "读取对话内容时中断。请在电脑上核对原会话，并重试最近 10 轮。",
+    "oversize": "Codex 返回的单页数据超过 32 MiB，可能包含大图。本次读取已停止。",
+    "policy": "Bridge 未能获取云端同步设置。请检查电脑到服务器的连接。",
+    "access": "同步授权已变化。请核对电脑端 mobile list 和手机项目中的同步开关。",
+    "upload": "云端未确认收到历史记录。请刷新对话后再试，已导入的记录会保留。",
+}
+
+
 def history_status(db, uid, data):
     t = now()
     expire_history(db, uid, t)
@@ -1713,6 +1728,11 @@ def history_status(db, uid, data):
     if not job:
         raise HTTPException(404, "请求已过期，请重新查找。")
     result = dict(job)
+    if job["kind"] == "sync" and job["error"] in (
+        HISTORY_FAILURES["not_found"],
+        HISTORY_FAILURES["changed"],
+    ):
+        result["reselect"] = True
     if job["kind"] == "discover" and job["status"] == "completed":
         result["entries"] = [
             dict(r, title="对话 " + r["session"][-6:])
@@ -1815,6 +1835,51 @@ def history_text(db, uid, jid, turn):
     return text
 
 
+def history_alias(key, mid):
+    # Stop IDs identify a Codex turn across grants. A read-only copy must
+    # instead belong to just one account, sender, project and granted session.
+    value = digest(json.dumps(["agentnote.history.v1", *key, mid]))
+    return str(UUID(hex=value[:32], version=4))
+
+
+def history_target(db, key, chat_id, mid, cutoff):
+    uid, device, origin, _, session = key
+    existing = lookup(db, mid)
+    separate = False
+    if existing and existing["created_at"] > cutoff:
+        # Pre-device notifications belong to the original owner sender.
+        old = project_scope(
+            uid, existing["device"] or "owner", existing["source"], existing["project"]
+        )
+        if old == key[:4] and existing["session"] == session:
+            return mid, existing
+        if old[:3] != key[:3] or existing["category"] != "stop":
+            raise HTTPException(409, "历史编号冲突。")
+        # A plain Stop before mobile enable, or a Stop before re-authorization.
+        # Never attach the new text or input to the prior notification.
+        separate = True
+    alias = history_alias(key, mid)
+    for row in db.execute(
+        """SELECT h.mid,h.chat,c.device,c.origin FROM an_history_turns h
+           JOIN an_history_chats c ON c.uid=h.uid AND c.id=h.chat
+           WHERE h.uid=? AND h.mid IN (?,?)""",
+        (uid, mid, alias),
+    ):
+        if row["mid"] == alias:
+            # The older notification or cache may have expired since import.
+            if row["chat"] == chat_id:
+                separate = True
+        elif row["chat"] != chat_id:
+            if (row["device"], row["origin"]) != (device, origin):
+                raise HTTPException(409, "历史编号冲突。")
+            separate = True
+    if separate:
+        if lookup(db, alias):
+            raise HTTPException(409, "历史编号冲突。")
+        return alias, None
+    return mid, None
+
+
 def cache_turns(db, actor, job, turns, t):
     key = (*history_scope(job), job["session"])
     uid = actor.uid
@@ -1829,21 +1894,14 @@ def cache_turns(db, actor, job, turns, t):
             or (job["to_ts"] is not None and turn.created_at >= job["to_ts"])
         ):
             raise HTTPException(409, "超出本次同步的授权范围。")
-        mid = str(turn.id)
         text = history_text(db, uid, job["id"], turn)
         if not text.strip():
             raise HTTPException(422, "历史回答不能为空。")
         # Previously delivered Stop IDs stay canonical, including phone turns.
         # v0.6 phone bridges used random IDs. Match only exact old results in
         # this conversation with an actual phone parent and a close timestamp.
-        existing = lookup(db, mid)
-        if existing and existing["created_at"] > cutoff:
-            if (
-                project_scope(uid, existing["device"], existing["source"], existing["project"])
-                != key[:4]
-                or existing["session"] != key[4]
-            ):
-                raise HTTPException(409, "历史编号冲突。")
+        mid, existing = history_target(db, key, chat["id"], str(turn.id), cutoff)
+        if existing:
             if existing["parent_id"] or existing["category"] != "stop":
                 continue
             prompt = db.execute(
@@ -1942,7 +2000,11 @@ def submit_history(db, actor, data):
                 "UPDATE an_history_chats SET last_sync=? WHERE uid=? AND id=?", (t, uid, chat["id"])
             )
         db.execute("DELETE FROM an_history_parts WHERE uid=? AND job=?", (uid, jid))
-        error = "读取未完成，请核对电脑端授权与会话记录。" if data.status == "failed" else None
+        error = None
+        if data.status == "failed":
+            error = HISTORY_FAILURES.get(
+                data.error, "电脑未能完成历史请求。请核对原对话，并确认客户端已更新。"
+            )
         db.execute(
             "UPDATE an_history_jobs SET status=?,error=?,stamp=? WHERE uid=? AND id=?",
             (data.status, error, t, uid, jid),
@@ -1979,6 +2041,10 @@ def publish(db, actor, msg, tasks):
     mid = str(msg.id)
     t = now()
     category = msg.category or msg.kind
+    scope = project_scope(uid, actor.device, msg.source, msg.project)
+    alias = (
+        history_alias((*scope, msg.session), mid) if category == "stop" and msg.session else None
+    )
     # Preserve v0.4 idempotency hashes for both implicit and explicit read-only.
     omit = {"permission_mode"} if msg.permission_mode == "readonly" else None
     fingerprint = digest(msg.model_dump_json(exclude_none=True, exclude=omit))
@@ -1989,7 +2055,7 @@ def publish(db, actor, msg, tasks):
         ] != fingerprint:
             raise HTTPException(409, "编号已被使用。")
         return view(previous)
-    if erased(db, uid, actor.device, mid):
+    if erased(db, uid, actor.device, mid) or (alias and erased(db, uid, actor.device, alias)):
         return prefs.remember(mid, "off", t)
     retry = prefs.suppressed(mid, t)
     if retry:
@@ -2016,7 +2082,6 @@ def publish(db, actor, msg, tasks):
     cfg = mobile_settings(db, uid)
     policy = cfg.override(prefs.read(db), msg.project)
     mode = policy.delivery(category, t)
-    scope = project_scope(uid, actor.device, msg.source, msg.project)
     revoked = False
     if category == "stop" and msg.session and msg.project:
         revoked = clear_activity(db, scope, msg.session, mid, msg.job_id)
@@ -2052,6 +2117,12 @@ def publish(db, actor, msg, tasks):
         if category != "stop" or history_scope(cached) != scope or cached["session"] != msg.session:
             raise HTTPException(409, "编号已被其他对话使用。")
         db.execute("DELETE FROM an_history_turns WHERE uid=? AND mid=?", (uid, mid))
+    if alias:
+        db.execute(
+            f"""DELETE FROM an_history_turns WHERE uid=? AND mid=?
+                AND chat=(SELECT id FROM an_history_chats WHERE {CHAT_KEY})""",
+            (uid, alias, *scope, msg.session),
+        )
     expires = t + msg.ttl_seconds if msg.kind == "ask" else None
     allowed = cfg.allowed(msg.project)
     text = whole(db, actor, msg)

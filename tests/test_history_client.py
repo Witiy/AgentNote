@@ -75,7 +75,9 @@ class HistoryClient(unittest.TestCase):
         self.enterContext(patch.object(manage, "desktop_policy", return_value=self.policy))
         self.enterContext(patch.object(manage, "post", side_effect=self.post))
         self.enterContext(
-            patch.object(manage, "daemon", side_effect=lambda: contextlib.nullcontext(self))
+            patch.object(
+                manage, "daemon", side_effect=lambda *, history=False: contextlib.nullcontext(self)
+            )
         )
 
     def enable(self):
@@ -119,7 +121,9 @@ class HistoryClient(unittest.TestCase):
             self.assertEqual(args["threadId"], self.thread["id"])
             result = dict(thread=getattr(self, "detail", self.thread))
         elif msg["method"] == "thread/turns/list":
-            self.assertEqual((args["sortDirection"], args["itemsView"]), ("desc", "full"))
+            self.assertEqual(args["sortDirection"], "desc")
+            self.assertEqual(args["itemsView"], "full" if self.job["prompts"] else "summary")
+            self.assertLessEqual(args["limit"], 2)
             self.assertEqual(args["threadId"], self.thread["id"])
             start = int(args.get("cursor", "0"))
             end = start + args["limit"]
@@ -249,6 +253,88 @@ class HistoryClient(unittest.TestCase):
         self.assertFalse(self.request_job())
         self.assertEqual(self.messages[-1]["status"], "failed")
         self.assertNotIn("thread/turns/list", [r["method"] for r in self.calls])
+
+    def test_exact_canonical_directory_for_list_and_read(self):
+        self.toggle()
+        alias = self.root / "alias"
+        alias.symlink_to(self.cwd)
+        self.threads = [dict(self.thread, cwd=str(alias))]
+        self.assertEqual(len(self.request_job()), 10)
+        alias.unlink()
+        alias.symlink_to(self.root)
+        self.assertFalse(self.request_job())
+        self.assertEqual(self.messages[-1]["error"], "not_found")
+        self.threads = [self.thread]
+        for path in (str(alias), str(self.cwd / "missing"), ".", None):
+            self.detail = dict(self.thread, cwd=path)
+            self.assertFalse(self.request_job())
+            self.assertEqual(self.messages[-1]["error"], "changed")
+
+    def test_prompt_filter_checks_later_input(self):
+        self.toggle()
+        self.toggle("prompts")
+        self.turns = [turn(1)]
+        part = dict(type="text", text="additional input")
+        self.turns[0]["items"].insert(2, dict(type="userMessage", content=[part]))
+        [row] = self.request_job(prompts=True)
+        self.assertEqual(row["desktop_prompt"], "question 1\nadditional input")
+        part["text"] = "sk-" + "s" * 30
+        [row] = self.request_job(prompts=True)
+        self.assertNotIn("desktop_prompt", row)
+
+    def test_fixed_failure_codes_do_not_expose_private_diagnostics(self):
+        self.toggle()
+        self.request_job(session="a" * 64)
+        self.assertEqual(self.messages[-1]["error"], "not_found")
+        self.detail = dict(self.thread, cwd=str(self.root))
+        self.request_job()
+        self.assertEqual(self.messages[-1]["error"], "changed")
+        del self.detail
+        private = "hidden diagnostic /home/private"
+        original = manage.LocalCodex.call
+        for failing, code in (
+            ("initialize", "daemon"),
+            ("thread/list", "list"),
+            ("thread/read", "read"),
+            ("thread/turns/list", "turns"),
+        ):
+
+            def local_call(agent, method, **params):
+                if method == failing:
+                    raise RuntimeError(private)
+                return original(agent, method, **params)
+
+            with patch.object(manage.LocalCodex, "call", local_call):
+                self.request_job()
+                self.assertEqual(self.messages[-1]["error"], code)
+        with patch.object(manage, "desktop_policy", side_effect=OSError(private)):
+            self.request_job()
+            self.assertEqual(self.messages[-1]["error"], "policy")
+        self.policy["sync"] = False
+        self.request_job()
+        self.assertEqual(self.messages[-1]["error"], "access")
+        self.policy["sync"] = True
+
+        def failed_upload(cfg, payload):
+            if payload["action"] == "history_batch":
+                raise OSError(private)
+            return self.post(cfg, payload)
+
+        with patch.object(manage, "post", side_effect=failed_upload):
+            self.request_job()
+            self.assertEqual(self.messages[-1]["error"], "upload")
+
+    def test_local_large_image_never_appears_in_upload(self):
+        self.toggle()
+        self.toggle("prompts")
+        self.turns = [turn(1)]
+        self.turns[0]["items"][0]["content"].append(
+            dict(type="image", url="data:image/png;base64,hidden" + "a" * (9 * 1024 * 1024))
+        )
+        [record] = self.request_job(prompts=True)
+        self.assertEqual(record["full_text"], "answer 1")
+        self.assertEqual(record["desktop_prompt"], "question 1")
+        self.assertEqual(self.messages[-1]["status"], "completed")
 
     def test_order_pagination_range_ids_and_prompt_consent(self):
         self.toggle()

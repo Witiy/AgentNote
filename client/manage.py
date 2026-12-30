@@ -663,7 +663,7 @@ def daemon_socket() -> Path:
 
 
 @contextmanager
-def daemon():
+def daemon(*, history=False):
     # No user-supplied endpoint. Codex's Unix socket speaks WebSocket (not stdio JSONL).
     try:
         from websockets.exceptions import WebSocketException
@@ -678,7 +678,9 @@ def daemon():
             compression=None,
             open_timeout=6,
             close_timeout=3,
-            max_size=8 * 1024 * 1024,
+            # Even summary pages can contain the original image data. Only
+            # opt-in history reads need a larger (still bounded) local frame.
+            max_size=(32 if history else 8) * 1024 * 1024,
         )
     except (OSError, WebSocketException, TimeoutError):
         raise AgentNoteError("无法连接本机 Codex daemon，请核对版本和登录账户。") from None
@@ -752,7 +754,7 @@ class LocalCodex:
 
     def initialize(self):
         self.call(
-            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.7.0")
+            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.7.1")
         )
         self.write({"method": "initialized"})
 
@@ -868,11 +870,28 @@ def stop_id(cfg, thread, turn):
     return event_id(event, cfg[1], cfg[2])
 
 
+class HistoryError(AgentNoteError):
+    """A fixed reason code, never an exception message from Codex or HTTP."""
+
+
+@contextmanager
+def history_step(code):
+    try:
+        yield
+    except HistoryError:
+        raise
+    except Exception as exc:
+        if getattr(getattr(exc, "sent", None), "code", None) == 1009:
+            code = "oversize"
+        raise HistoryError(code) from None
+
+
 def saved_pages(agent, method, **params):
     cursors = set()
     while True:
-        page = agent.call(method, **params)
-        yield from page["data"]
+        with history_step("list" if method == "thread/list" else "turns"):
+            page = agent.call(method, **params)
+            yield from page["data"]
         cursor = page.get("nextCursor")
         if not cursor:
             return
@@ -888,9 +907,18 @@ HISTORY_SOURCES = ("cli", "vscode", "appServer", "exec")
 
 
 def original_thread(info, row):
+    # Codex may list a directory under its symlink and read it under its
+    # canonical path. Apply the same exact directory check as the Stop hook.
+    cwd = info.get("cwd")
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return False
+    try:
+        directory = str(Path(cwd).resolve(strict=True))
+    except (ValueError, RuntimeError, OSError):
+        return False
     return (
         canonical_id(info.get("id"))
-        and info.get("cwd") == row["cwd"]
+        and directory == row["cwd"]
         and info.get("source") in HISTORY_SOURCES
         and info.get("ephemeral") is False
         and not info.get("parentThreadId")
@@ -982,15 +1010,23 @@ def saved_turns(agent, cfg, row, job):
     )
     wanted = job.get("session")
     thread = next((info["id"] for key, info in saved_threads(agent, row) if key == wanted), None)
-    require(thread, "未在此项目中找到原始对话，请重新查找。")
-    info = agent.call("thread/read", threadId=thread, includeTurns=False)["thread"]
-    require(
-        original_thread(info, row) and info["id"] == thread,
-        "原对话目录或标识已变化，已停止读取。",
-    )
+    if not thread:
+        raise HistoryError("not_found")
+    with history_step("read"):
+        info = agent.call("thread/read", threadId=thread, includeTurns=False)["thread"]
+    if not original_thread(info, row) or info["id"] != thread:
+        raise HistoryError("changed")
     returned = set()
+    # Summary includes the final answer, but can omit later user inputs.
+    # Read full items when prompts were requested so we can filter all of them.
+    prompts = job.get("prompts") is True and bool(row["epoch"])
     for turn in saved_pages(
-        agent, "thread/turns/list", threadId=thread, sortDirection="desc", limit=5, itemsView="full"
+        agent,
+        "thread/turns/list",
+        threadId=thread,
+        sortDirection="desc",
+        limit=2,
+        itemsView="full" if prompts else "summary",
     ):
         stamp = turn.get("startedAt") or turn.get("completedAt")
         tid = turn.get("id")
@@ -1004,7 +1040,7 @@ def saved_turns(agent, cfg, row, job):
             or (end is not None and stamp >= end)
         ):
             continue
-        payload = history_text(turn["items"], job.get("prompts") is True and bool(row["epoch"]))
+        payload = history_text(turn["items"], prompts)
         if payload:
             returned.add(tid)
             yield dict(id=stop_id(cfg, thread, tid), created_at=stamp, **payload)
@@ -1023,8 +1059,9 @@ class HistoryUpload:
 
     def check(self):
         if time.monotonic() >= self.check_at:
-            policy = desktop_policy(self.cfg, self.row)
-            require(
+            with history_step("policy"):
+                policy = desktop_policy(self.cfg, self.row)
+            if not (
                 policy.get("sync") is True
                 and (
                     self.job.get("prompts") is not True
@@ -1033,14 +1070,13 @@ class HistoryUpload:
                         and policy.get("supports_prompts") is True
                         and policy.get("prompt_sync") is True
                     )
-                ),
-                "历史同步权限已更改，请核对项目设置。",
-            )
+                )
+            ):
+                raise HistoryError("access")
             self.check_at = time.monotonic() + 12
-        require(
-            configuration() == self.cfg and self.row == grant(self.cfg, self.row["cwd"]),
-            "项目或账户已更改，已停止同步。",
-        )
+        with history_step("access"):
+            if configuration() != self.cfg or self.row != grant(self.cfg, self.row["cwd"]):
+                raise HistoryError("access")
 
     def send(self, action, **data):
         # Bound bursts so a long transcript leaves quota for live hooks and the phone.
@@ -1051,8 +1087,9 @@ class HistoryUpload:
         self.budget = max(0, self.budget - 1)
         self.tick = time.monotonic()
         self.check()
-        result = post(self.cfg, dict(action=action, id=self.job["id"], **data))
-        require(result.get("ok") is True, "历史同步未获确认。")
+        with history_step("upload"):
+            result = post(self.cfg, dict(action=action, id=self.job["id"], **data))
+            require(result.get("ok") is True, "历史同步未获确认。")
 
     def batches(self, key, records):
         # The existing reverse proxy allows 32 KiB per JSON request. The remaining
@@ -1081,14 +1118,16 @@ class HistoryUpload:
 
     def run(self):
         self.check()
-        with daemon() as conn:
+        with history_step("daemon"), daemon(history=True) as conn:
             agent = LocalCodex(conn, None)
             agent.initialize()
             self.check_at = 0
             if self.job["kind"] == "discover":
-                self.batches("entries", discover_history(agent, self.row))
+                with history_step("list"):
+                    self.batches("entries", discover_history(agent, self.row))
             else:
-                self.batches("turns", saved_turns(agent, self.cfg, self.row, self.job))
+                with history_step("turns"):
+                    self.batches("turns", saved_turns(agent, self.cfg, self.row, self.job))
         self.send("history_finish", status="completed")
 
 
@@ -1136,15 +1175,17 @@ def history_once(cfg):
         )
         with keep_alive(cfg[0]):
             HistoryUpload(cfg, row, job).run()
-    except Exception:
-        # No daemon error strings, local filenames, identifiers or account details.
+    except Exception as exc:
+        # Report only our own fixed codes, never free-form exception text.
+        code = exc.args[0] if isinstance(exc, HistoryError) else "unknown"
+        print(f"历史请求未完成（{code}）。", file=sys.stderr)
         post(
             cfg,
             dict(
                 action="history_finish",
                 id=job["id"],
                 status="failed",
-                error="未完成同步，请核对电脑端历史、项目授权和手机同步设置。",
+                error=code,
             ),
         )
 

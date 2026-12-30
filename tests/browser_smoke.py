@@ -1014,6 +1014,17 @@ def history_smoke(page, origin, tokens, http):
     session = "a" * 32
     complete(job, entries=[dict(id=str(uuid4()), session=session, updated=t)])
     page.click(".device-choices button")
+    job = request("开始同步", "sync")
+    send(action="history_finish", id=job["id"], status="failed", error="not_found")
+    page.wait_for_selector("#historyError:visible")
+    check_sheet()
+    assert "找不到原对话" in page.inner_text("#historyError")
+    assert "请检查电脑端项目授权" not in page.inner_text("#historyDialog")
+    click("查找电脑端对话")
+    assert claim() is None
+    job = request("查找对话", "discover")
+    complete(job, entries=[dict(id=str(uuid4()), session=session, updated=t)])
+    page.click(".device-choices button")
     check_sheet()
     assert not page.is_checked(".include-input input")
     page.click(".range-choice[value='-1']")

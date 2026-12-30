@@ -91,6 +91,9 @@ class DaemonSocketTests(unittest.TestCase):
         with patch("websockets.sync.client.unix_connect") as dial, manage.daemon():
             dial.assert_called_once()
             self.assertEqual(dial.call_args.kwargs["path"], str(self.target))
+            self.assertEqual(dial.call_args.kwargs["max_size"], 8 * 1024 * 1024)
+        with patch("websockets.sync.client.unix_connect") as dial, manage.daemon(history=True):
+            self.assertEqual(dial.call_args.kwargs["max_size"], 32 * 1024 * 1024)
 
     def test_broken_link(self):
         def missing_target(path):

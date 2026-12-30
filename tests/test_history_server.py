@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from test_accounts import AGENT, PHONE, AccountFixture
 from test_conversations import INBOX, SESSION, answer, respond, uid
+from test_server import message
 
 
 class HistoryServer(AccountFixture):
@@ -89,6 +90,28 @@ class HistoryServer(AccountFixture):
 
     def storage(self):
         return self.post(PHONE, self.phone, dict(action="storage"))
+
+    def test_failure_messages_only_use_known_codes(self):
+        self.discover()
+        for reason, expected in (
+            ("not_found", "找不到原对话"),
+            ("changed", "标识或目录"),
+            ("oversize", "32 MiB"),
+            ("upload", "云端未确认"),
+            ("private: /home/account/private", "电脑未能完成"),
+            (None, "电脑未能完成"),
+        ):
+            jid = self.new()
+            self.post(
+                AGENT,
+                self.agent,
+                dict(action="history_finish", id=jid, status="failed", error=reason),
+            )
+            result = self.state(jid)
+            self.assertEqual(result["status"], "failed")
+            self.assertIn(expected, result["error"])
+            self.assertNotIn("private", str(result))
+            self.assertEqual(result.get("reselect", False), reason in ("not_found", "changed"))
 
     def test_authorized_discovery_sync_clear_and_explicit_restore(self):
         self.request(status=404)
@@ -332,9 +355,12 @@ class HistoryServer(AccountFixture):
         self.thread = dict(self.scope, session=SESSION)
         for name in ("Home", "Lab"):
             self.post(AGENT, self.original, answer(source=name))
+        foreign = message("stop", source="Lab")
+        self.post(AGENT, self.original, foreign)
         jid = self.request()
         self.assertIsNone(self.claim(self.original, "Lab"))
         self.assertEqual(self.claim(self.original, "Home")["id"], jid)
+        self.batch(jid, self.original, 409, turns=[dict(self.turn, id=foreign["id"])])
         self.batch(jid, self.original, turns=[self.turn])
         self.finish(jid, self.original)
         self.assertEqual(len(self.chat()["items"]), 2)
@@ -357,6 +383,120 @@ class HistoryServer(AccountFixture):
         (current,) = self.chat()["items"]
         self.assertTrue(current["can_reply"])
         self.assertEqual(current["full_text"], msg["full_text"])
+
+    def test_mixed_batch_before_and_after_reauthorization(self):
+        plain = message("stop")
+        old = answer(
+            session="b" * 32, full_text="old copy", desktop_prompt="old input", prompt_allowed=True
+        )
+        current = answer(permission_mode="inherit", key_id="c" * 24)
+        for msg in (plain, old, current):
+            self.post(AGENT, self.agent, msg)
+        old_thread = dict(self.thread, session=old["session"])
+        turns = [
+            dict(self.turn, id=m["id"], full_text=m["title"] + str(i))
+            for i, m in enumerate((current, old, plain))
+        ]
+
+        def sync():
+            jid = self.new()
+            self.batch(jid, turns=turns)
+            self.finish(jid)
+            page = self.chat()
+            self.assertEqual(page["conversation"]["count"], 3)
+            native, prior, notice = page["items"]
+            self.assertEqual(native["id"], current["id"])
+            self.assertTrue(native["can_reply"])
+            self.assertEqual(native["permission_mode"], "inherit")
+            for item, turn in zip((prior, notice), turns[1:], strict=True):
+                self.assertNotEqual(item["id"], turn["id"])
+                self.assertEqual(item["full_text"], turn["full_text"])
+                self.assertIsNone(item["desktop_prompt"])
+                self.assertTrue(item["history"])
+                self.assertFalse(item["can_reply"])
+                self.assertEqual(item["permission_mode"], "readonly")
+            return prior["id"], notice["id"]
+
+        ids = sync()
+        self.assertEqual(sync(), ids)
+        (original,) = self.get(chat=1, **old_thread)["items"]
+        self.assertEqual(original["id"], old["id"])
+        self.assertEqual(original["full_text"], "old copy")
+        self.assertEqual(original["desktop_prompt"], "old input")
+        self.post(PHONE, self.phone, dict(old_thread, action="erase", mode="all"))
+        self.assertEqual(sync(), ids)
+        self.assertEqual(self.post(AGENT, self.agent, old)["delivery"], "off")
+        self.assertEqual(self.erase("selected", ids=[ids[0]])["count"], 1)
+        self.assertEqual(len(self.chat()["items"]), 2)
+        self.assertTrue(self.chat()["items"][0]["can_reply"])
+
+    def test_previous_history_grant_is_separate_after_clear(self):
+        original = self.thread.copy()
+        self.discover()
+        jid = self.new(prompts=True)
+        self.batch(jid, turns=[dict(self.turn, desktop_prompt="prior prompt")])
+        self.finish(jid)
+        self.thread["session"] = "b" * 32
+        self.post(AGENT, self.agent, answer(session=self.thread["session"]))
+
+        def sync():
+            jid = self.new()
+            self.batch(jid, turns=[dict(self.turn, full_text="fresh")])
+            self.finish(jid)
+            _, item = self.chat()["items"]
+            self.assertEqual(item["full_text"], "fresh")
+            self.assertIsNone(item["desktop_prompt"])
+            self.assertNotEqual(item["id"], self.turn["id"])
+            return item["id"]
+
+        alias = sync()
+        (prior,) = self.get(chat=1, **original)["items"]
+        self.assertEqual(prior["desktop_prompt"], "prior prompt")
+        self.post(PHONE, self.phone, dict(original, action="erase", mode="history"))
+        self.assertEqual(sync(), alias)
+
+    def test_overlap_cannot_alias_another_device_or_unrelated_event(self):
+        self.post(AGENT, self.agent, answer())
+        other = answer(session="c" * 32)
+        self.post(AGENT, self.pair(self.phone), other)
+        unrelated = message("permission")
+        self.post(AGENT, self.agent, unrelated)
+        jid = self.new()
+        for msg in (other, unrelated):
+            self.batch(jid, status=409, turns=[self.turn, dict(self.turn, id=msg["id"])])
+        self.assertEqual(self.state(jid)["count"], 0)
+        self.assertEqual(len(self.chat()["items"]), 1)
+        self.finish(jid)
+
+    def test_expired_notice_and_delayed_live_stop_respect_alias_deletion(self):
+        mids = [uid(), uid()]
+        for i, mid in enumerate(mids):
+            # Unscoped notifications inside one minute are combined.
+            stamp = self.clock - 7 * 86400 + 120 + 65 * i
+            with patch.object(self.package, "now", return_value=stamp):
+                self.post(AGENT, self.agent, message("stop", id=mid))
+        self.post(AGENT, self.agent, answer())
+
+        def sync():
+            jid = self.new()
+            self.batch(jid, turns=[dict(self.turn, id=mid) for mid in mids])
+            self.finish(jid)
+            _, first, second = self.chat()["items"]
+            return first["id"], second["id"]
+
+        ids = sync()
+        self.assertTrue(set(ids).isdisjoint(mids))
+        account = self.info(self.phone)["uid"]
+        with self.package.connect(True, uid=account) as db:
+            self.package.cleanup(db, self.clock + 240, account)
+        self.assertEqual(sync(), ids)
+        self.erase("selected", ids=[ids[0]])
+        self.assertEqual(self.post(AGENT, self.agent, answer(id=mids[0]))["delivery"], "off")
+        self.post(AGENT, self.agent, answer(id=mids[1]))
+        page = self.chat()
+        self.assertEqual(page["conversation"]["history_count"], 0)
+        self.assertEqual(len(page["items"]), 2)
+        self.assertEqual(page["items"][0]["id"], mids[1])
 
     def test_normal_expiry_cannot_mask_fresh_import_while_cleanup_pending(self):
         msg = answer(id=self.turn["id"])

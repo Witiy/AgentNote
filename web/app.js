@@ -1361,10 +1361,10 @@ function syncOptions(row, back) {
 // uploading the same data twice or creating another job in the background.
 async function requestHistory(row, opts, back) {
   const scope = scopeOf(row);
-  const discover = opts.kind === 'discover';
-  if (discover) delete scope.session;
-  const key = historyKey(row, discover);
-  const id = sheet(discover ? '查找电脑端对话' : '同步历史记录', projectPath(row));
+  const isDiscovery = opts.kind === 'discover';
+  if (isDiscovery) delete scope.session;
+  const key = historyKey(row, isDiscovery);
+  const id = sheet(isDiscovery ? '查找电脑端对话' : '同步历史记录', projectPath(row));
   const progress = element('div', 'history-progress', '');
   progress.setAttribute('role', 'status');
   const text = element('p', '', '正在连接电脑…');
@@ -1394,16 +1394,29 @@ async function requestHistory(row, opts, back) {
         text.textContent =
           s.status === 'queued'
             ? '等待电脑接收…'
-            : (discover ? '已找到 ' : '正在同步，已处理 ') +
+            : (isDiscovery ? '已找到 ' : '正在同步，已处理 ') +
               s.count +
-              (discover ? ' 个对话' : ' 轮');
+              (isDiscovery ? ' 个对话' : ' 轮');
         await new Promise((done) => setTimeout(done, 1800));
         continue;
       }
       pendingHistory.delete(key);
+      if (s.status === 'failed') {
+        report(id, { status: 409, message: s.error || '本次历史请求未完成。' });
+        const detail =
+          !isDiscovery && s.count
+            ? '已处理 ' + s.count + ' 轮。重新同步时会自动去重。'
+            : '本次操作不会删除电脑或云端的记录。';
+        content.replaceChildren(note(detail, 'history'));
+        if (!isDiscovery && s.reselect) {
+          content.append(toolRow('查找电脑端对话', 'desktop', () => discover(row, back)));
+        }
+        primary('返回', back);
+        return;
+      }
       if (s.status !== 'completed')
         throw { status: 409, message: s.error || '请求已过期，请确认电脑在线后重试。' };
-      if (discover) return discoverResults(row, s.entries || [], back);
+      if (isDiscovery) return discoverResults(row, s.entries || [], back);
       content.replaceChildren(
         note('同步完成，已处理 ' + s.count + ' 轮。相同记录只显示一次。', 'check'),
       );
