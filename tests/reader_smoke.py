@@ -18,7 +18,9 @@ C["细胞类型"] --> D["分组"]
 B --> E["模型预测"]
 D --> E
 E --> F["分布"]
-E --> G["预测值"]"""
+E --> G["预测值"]
+style F fill:#d4edda
+style G fill:#fff3cd"""
 
 
 def documents(browser, example):
@@ -119,7 +121,7 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW):
     assert page.locator(".attachment").count() == 3 and not media
     assert "unknownDiagram" in page.locator(".code-block:visible pre").inner_text()
     page.locator(".mermaid").get_by_text("源码", exact=True).click()
-    assert "flowchart TD" in page.locator(".mermaid pre").inner_text()
+    assert page.locator(".mermaid pre").text_content().strip() == graph.strip()
     page.locator(".mermaid").get_by_text("图表", exact=True).click()
 
     def align(selector, margin=4):

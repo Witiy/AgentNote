@@ -191,7 +191,7 @@ function nativeMath(tex, display) {
 // Render untrusted text as a small set of DOM elements, never as HTML or URLs.
 // Keep the rest of very large replies readable as plain text once the DOM budget runs out.
 // A bounded Mermaid flowchart subset. Build static SVG from measured text and
-// coordinates only. No HTML, CSS, URLs, callbacks, eval, or global SVG IDs.
+// coordinates and allowlisted paint values. No HTML, raw CSS, URLs or callbacks.
 // Return null for unsupported syntax so the original fence stays readable.
 window.agentDiagram = (() => {
   const namespace = 'http://www.w3.org/2000/svg';
@@ -210,10 +210,20 @@ window.agentDiagram = (() => {
   function check(value) {
     if (!value) throw new Error('Unsupported flowchart');
   }
+  // Keep earlier connections in the main flow. A new edge is feedback only
+  // when it closes a path; starting DFS at another input can invert a cycle.
+  function reaches(node, target, seen = new Set()) {
+    if (node === target) return true;
+    if (seen.has(node)) return false;
+    seen.add(node);
+    return node.outgoing.some((e) => !e.back && reaches(e.b, target, seen));
+  }
   function parse(source) {
     check(typeof source === 'string' && source.length <= 12000);
     let rest = source.replace(/\r\n?/g, '\n').trim();
     const nodes = new Map();
+    const paints = new Map();
+    const identifier = /^[\p{L}\p{N}_]+(?:[-.][\p{L}\p{N}_]+)*/u;
     let remainingNodes = 200;
     const edges = [];
     function eat(pattern) {
@@ -232,8 +242,29 @@ window.agentDiagram = (() => {
     separator();
     const dir = (header[1] || 'TD').toUpperCase();
     const horizontal = dir === 'LR' || dir === 'RL';
+    function nodePaint() {
+      const name = eat(identifier)?.[0];
+      check(name && name.length <= 80 && (paints.has(name) || paints.size < 48));
+      const paint = paints.get(name) || {};
+      do {
+        const key = eat(/^(fill|stroke|color|stroke-width)[ \t]*:/)?.[1];
+        check(key);
+        if (key === 'stroke-width') {
+          const value = eat(/^\d(?:\.\d{1,2})?(?:px)?/)?.[0];
+          const width = parseFloat(value);
+          check(width >= 0.5 && width <= 4);
+          paint.width = width;
+        } else {
+          const hex = eat(/^#(?:[a-f\d]{6}|[a-f\d]{3})/i)?.[0];
+          check(hex);
+          paint[key] = hex;
+        }
+      } while (eat(/^,/));
+      check(separator());
+      paints.set(name, paint);
+    }
     function node() {
-      const name = eat(/^[\p{L}\p{N}_]+(?:[-.][\p{L}\p{N}_]+)*/u)?.[0];
+      const name = eat(identifier)?.[0];
       check(name && name.length <= 80 && --remainingNodes >= 0);
       check(!/^(?:subgraph|end|click|style|classDef|class|linkStyle|direction)$/.test(name));
       if (!nodes.has(name)) {
@@ -262,6 +293,10 @@ window.agentDiagram = (() => {
       return items;
     }
     while (rest) {
+      if (eat(/^style[ \t]+/)) {
+        nodePaint();
+        continue;
+      }
       let from = group();
       while (!separator()) {
         const labeled = eat(/^(--|==|-\.)[ \t]+([^\n;]{1,100}?)[ \t]+(-->|==>|\.->|---|===|\.-)(?![-=>])/);
@@ -273,7 +308,7 @@ window.agentDiagram = (() => {
         check(edges.length + from.length * to.length <= 72);
         for (const a of from) {
           for (const b of to) {
-            const edge = { a, b, symbol, label };
+            const edge = { a, b, symbol, label, back: reaches(b, a) };
             edges.push(edge);
             a.outgoing.push(edge);
             b.incoming.push(edge);
@@ -283,6 +318,9 @@ window.agentDiagram = (() => {
       }
     }
     check(nodes.size);
+    for (const [name, paint] of paints) {
+      if (nodes.has(name)) nodes.get(name).paint = paint;
+    }
     return { nodes: [...nodes.values()], edges, horizontal, reverse: dir === 'RL' || dir === 'BT' };
   }
 
@@ -357,27 +395,21 @@ window.agentDiagram = (() => {
       n.across = horizontal ? h : w;
       n.depth = horizontal ? w : h;
     }
-    // Back edges (including loops) get an external lane, never recursive ranking.
-    const order = [];
-    function visit(n) {
-      if (n.seen) return;
-      n.seen = true;
-      n.visiting = true;
-      for (const edge of n.outgoing) {
-        if (edge.b.visiting) edge.back = true;
-        else visit(edge.b);
+    // Topologically rank the forward edges only. Feedback gets an outer lane.
+    for (const n of nodes) n.pending = n.incoming.filter((e) => !e.back).length;
+    const order = nodes.filter((n) => !n.pending);
+    for (const n of order) {
+      for (const e of n.outgoing) {
+        if (e.back) continue;
+        e.b.rank = Math.max(e.b.rank, n.rank + 1);
+        if (--e.b.pending === 0) order.push(e.b);
       }
-      n.visiting = false;
-      order.push(n);
-    }
-    nodes.filter((n) => !n.incoming.length).forEach(visit);
-    nodes.forEach(visit);
-    for (const n of order.reverse()) {
-      for (const e of n.outgoing)
-        if (!e.back) e.b.rank = Math.max(e.b.rank, n.rank + 1);
     }
     const layers = Array.from({ length: 1 + Math.max(...nodes.map((n) => n.rank)) }, () => []);
     for (const n of nodes) layers[n.rank].push(n);
+    // Place feedback inputs on the outside so branches entering the same
+    // merge can flank the main chain instead of crossing on one side.
+    layers[0].sort((a, b) => Number(!!b.incoming.length) - Number(!!a.incoming.length));
     for (const e of edges) {
       if (e.label) {
         textBudget -= e.label.length;
@@ -429,11 +461,14 @@ window.agentDiagram = (() => {
     for (const e of edges) {
       if (e.b.rank === e.a.rank + 1) continue;
       const lo = Math.min(e.a.rank, e.b.rank), hi = Math.max(e.a.rank, e.b.rank);
-      const mid = layers.slice(lo + 1, hi).flat();
-      const side = e.a.x < e.b.x ? -1 : 1;
+      const mid = e.back ? layers.slice(lo, hi + 1).flat() : layers.slice(lo + 1, hi).flat();
+      let side = e.a.x < e.b.x ? -1 : 1;
+      if (e.back) {
+        const min = Math.min(...mid.map((n) => n.x - n.across / 2));
+        const max = Math.max(...mid.map((n) => n.x + n.across / 2));
+        side = e.a.x + e.b.x < min + max ? -1 : 1;
+      }
       let reach = Math.max(side * e.a.x, side * e.b.x, ...mid.map((n) => side * n.x + n.across / 2));
-      if (e.back)
-        for (const n of [...layers[hi], ...layers[lo]]) reach = Math.max(reach, side * n.x + n.across / 2);
       const pad = e.text ? (horizontal ? e.text.height : e.text.width) / 2 + 7 : 0;
       for (const lane of lanes)
         if (lane.side === side && lane.lo <= hi && lo <= lane.hi) reach = Math.max(reach, lane.reach);
@@ -450,6 +485,15 @@ window.agentDiagram = (() => {
     const el = document.createElementNS(namespace, tag);
     for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value);
     return el;
+  }
+
+  function contrastInk(hex) {
+    const rgb = hex.length === 4 ? hex.slice(1).replace(/./g, '$&$&') : hex.slice(1);
+    const [r, g, b] = rgb.match(/../g).map((pair) => {
+      const c = parseInt(pair, 16) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.23 ? '#19302c' : '#fff';
   }
 
   function draw({ nodes, edges, horizontal, reverse }) {
@@ -533,13 +577,16 @@ window.agentDiagram = (() => {
     for (const n of nodes) {
       const [x, y] = xy(n.x, n.y), w = n.width, h = n.height;
       include(x, y, w, h);
-      const [fill, stroke, color] =
+      const [defaultFill, defaultStroke, defaultInk] =
         n.incoming.length === 0 ? ['#f4f7fb', '#aabed9', '#345472'] :
         n.outgoing.length === 0 ? ['#106659', '#106659', '#fff'] :
         n.shape === 'diamond' ? ['#fff6e5', '#d1a05d', '#764411'] :
         n.text.lines.length > 1 || n.incoming.length > 1 || n.outgoing.length > 1
           ? ['#e7f5ee', '#499c83', '#0c594d'] : ['#f9fbfa', '#b2c8c0', '#19302c'];
-      const paint = { fill, stroke, 'stroke-width': 1.1 };
+      const custom = n.paint || {};
+      const fill = custom.fill ?? defaultFill, stroke = custom.stroke ?? defaultStroke;
+      const color = custom.color ?? (custom.fill ? contrastInk(fill) : defaultInk);
+      const paint = { fill, stroke, 'stroke-width': custom.width ?? 1.1 };
       const a = x - w / 2, b = y - h / 2, c = x + w / 2, d = y + h / 2;
       if (n.shape === 'diamond' || n.shape === 'hexagon' || n.shape === 'slanted') {
         const points = n.shape === 'diamond' ? [[a, y], [x, b], [c, y], [x, d]] :

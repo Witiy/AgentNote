@@ -33,7 +33,7 @@ python3 -m venv .venv
 .venv/bin/python -IB tests/reader_smoke.py
 ```
 
-第一项验证流程图布局、恶意或不支持的输入、导出和 CSP。第二项在独立本机服务上走 Hook、Bridge 和手机界面，验证下载原件和模拟分享接口收到的文件，覆盖运行过程、PDF 页面绘制与翻页、缺失文件和窄屏。加 `--output /临时目录` 保存模拟数据截图。已安装 Playwright WebKit 时可加 `--webkit` 复测，生成测试 PDF 仍需 Chromium。真机另验主屏幕应用和「存储图像」。
+第一项验证流程图布局、恶意或不支持的输入、导出和 CSP。第二项在独立本机服务上走 Hook、Bridge 和手机界面，验证下载原件和模拟分享接口收到的文件，覆盖运行过程、PDF 页面绘制与翻页、缺失文件和窄屏。用 Chromium 加 `--output /临时目录` 保存模拟数据截图。已安装 Playwright WebKit 时可单独加 `--webkit` 复测，生成测试 PDF 仍需 Chromium。WebKit 截图时 Playwright 自身可能注入临时样式，触发页面 CSP 告警。将截图和 WebKit 校验分开运行，保留 CSP 断言。真机另验主屏幕应用和「存储图像」。
 
 PDF 阅读器使用 Mozilla PDF.js 5.6.205（Apache-2.0）。同源许可见 `/api/pdfjs/5.6.205/LICENSE`。部署不需要 npm 或额外文件。仅在维护内嵌资源时，取可信的同版 `pdfjs-dist` 解包目录，运行 `python -IB deploy/embed_pdfjs.py /path/to/pdfjs-dist`。脚本校验两个 legacy 模块与 LICENSE 的 SHA-256，压缩后替换 `server/app.py` 尾部生成区。变更版本时同步审查依赖、摘要、许可和浏览器兼容性，检查 1 MiB 单文件上限及更新器兼容性，再重建清单。不要手工编辑生成区或整文件格式化前端资源。
 

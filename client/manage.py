@@ -113,7 +113,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.8.0"
+CLIENT_VERSION = "0.8.1"
 
 
 def compatible_service(number, minimum=2):
