@@ -36,6 +36,8 @@ config = load()
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 VERSION = (ROOT / "VERSION").read_text(encoding="ascii").strip()
+HEARTBEAT_STALE = 180
+RUN_IDLE_LIMIT = 86400
 access = Access(config)
 AGENT = access.require("agent")
 PHONE = access.require("phone")
@@ -121,6 +123,13 @@ def setup(db):
         for table, fields in (
             ("an_history_jobs", ("titles INTEGER NOT NULL DEFAULT 0",)),
             ("an_history_entries", ("title TEXT", "preview TEXT")),
+            # NULL means the original client supplied no reliable timing.
+            ("an_jobs", ("started_at INTEGER", "last_heartbeat INTEGER", "approval_at INTEGER")),
+            ("an_activity", ("last_heartbeat INTEGER", "approval_at INTEGER")),
+            (
+                "an_notes",
+                ("started_at INTEGER", "last_heartbeat INTEGER", "duration_seconds INTEGER"),
+            ),
         ):
             columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
             for field in fields:
@@ -140,8 +149,9 @@ def expire(db, uid, t):
       error=CASE WHEN status='queued' THEN '设备未及时领取，消息已过期。'
         ELSE '回执超时，请在原会话核对，未自动重发。' END
       WHERE uid=? AND ((status='queued' AND created_at<=?) OR
-        (status='received' AND updated<=?) OR (status='running' AND updated<=?))""",
-        (uid, t - 900, t - 300, t - 86400),
+        (status='received' AND updated<=?) OR
+        (status='running' AND coalesce(last_heartbeat,updated)<=?))""",
+        (uid, t - 900, t - 300, t - RUN_IDLE_LIMIT),
     )
 
 
@@ -169,13 +179,14 @@ def cleanup(db, t, uid):
                 SELECT 1 FROM an_activity a WHERE a.uid={table}.uid AND a.device={table}.device
                 AND a.origin={table}.origin AND a.project={table}.project
                 AND ({table}.session='' OR a.session={table}.session)
-                AND a.after_seq<=0 AND a.stamp>?)
+                AND ((a.after_seq<=0 AND a.stamp>?) OR
+                     (a.stamp>? AND a.last_heartbeat>?)))
               AND NOT EXISTS (
                 SELECT 1 FROM an_history_chats c WHERE c.uid={table}.uid AND c.device={table}.device
                 AND c.origin={table}.origin AND c.project={table}.project
                 AND ({table}.session='' OR c.session={table}.session)
                 AND '{table}'='an_topics')""",
-            (uid, t - 600),
+            (uid, t - 600, t - life, t - RUN_IDLE_LIMIT),
         )
     expire(db, uid, t)
 
@@ -317,6 +328,7 @@ def update_preferences(request: Request, data: dict):
 # the same projection. Only detail and paginated chat requests include long text.
 MESSAGE_FIELDS = """SELECT m.*,d.category,d.mode,d.times,n.device,n.session,n.project,
  n.parent_id,n.seen,n.archived,n.received_at,n.truncated,n.can_reply,
+ n.started_at,n.last_heartbeat,n.duration_seconds,
  n.full_text IS NOT NULL AS has_full,n.seq,n.key_id,
  coalesce(n.permission_mode,'readonly') AS permission_mode"""
 MESSAGE_TABLES = """
@@ -367,7 +379,8 @@ def latest_targets(db, uid, mids, *, idle=False):
         busy = """AND NOT EXISTS (
           SELECT 1 FROM an_activity a
           WHERE a.uid=n.uid AND a.device=n.device AND a.origin=CASE WHEN n.device='owner' THEN m.source ELSE '' END
-            AND a.project=n.project AND a.session=n.session AND a.state='running' AND a.stamp>?)
+            AND a.project=n.project AND a.session=n.session AND a.state='running'
+            AND a.after_seq>=0 AND (a.stamp>? OR a.last_heartbeat>?))
           AND NOT EXISTS (
           SELECT 1 FROM an_notes next JOIN an_delivery d ON next.mid=d.mid
           JOIN messages alert ON alert.id=next.mid
@@ -382,7 +395,7 @@ def latest_targets(db, uid, mids, *, idle=False):
               SELECT 1 FROM an_notes newer JOIN an_delivery d ON d.mid=newer.mid
               WHERE newer.uid=n.uid AND newer.device=n.device AND newer.session=n.session
                 AND newer.seq>n.seq AND d.category='stop') {busy}""",
-            (uid, *mids, cutoff, cutoff) if idle else (uid, *mids),
+            (uid, *mids, cutoff, now() - RUN_IDLE_LIMIT, cutoff) if idle else (uid, *mids),
         )
     }
 
@@ -391,21 +404,57 @@ def latest(db, uid, row, *, idle=False):
     return bool(latest_targets(db, uid, [row["id"]], idle=idle))
 
 
+def run_status(t, stamp, heartbeat, approval):
+    # Silence is not an execution error. Never convert a missed heartbeat
+    # into a new claim or start another turn to find out what happened.
+    latest = max(heartbeat or stamp, approval or 0)
+    if latest <= t - RUN_IDLE_LIMIT:
+        return "unknown"
+    if heartbeat is not None and latest <= t - HEARTBEAT_STALE:
+        return "disconnected"
+    if latest <= t - 600:
+        return "unknown"
+    return "approval" if approval is not None else "running"
+
+
+def elapsed(start, end):
+    return max(0, end - start) if start is not None and end is not None else None
+
+
+def can_steer(job, t):
+    return bool(
+        job["status"] == "running"
+        and job["steerable"]
+        and run_status(t, job["updated"], job["last_heartbeat"], job["approval_at"]) == "running"
+    )
+
+
 def followups(db, uid, mids):
     if not mids:
         return {}
     marks = ",".join("?" for _ in mids)
     jobs = db.execute(
-        f"""SELECT mid,id,mode,status,text,error,created_at,result_id,steerable FROM an_jobs
+        f"""SELECT mid,id,mode,status,text,error,created_at,result_id,steerable,
+             updated,started_at,last_heartbeat,approval_at FROM an_jobs
          WHERE uid=? AND mid IN ({marks}) ORDER BY rowid""",
         (uid, *mids),
     )
     result = {}
+    t = now()
     for row in jobs:
         job = dict(row)
         mid = job.pop("mid")
+        updated = job.pop("updated")
         if job["mode"] == "reply":
-            job["steerable"] = bool(job["steerable"] and job["status"] == "running")
+            job["task"] = job["status"]
+            if job["status"] == "running":
+                job["task"] = run_status(t, updated, job["last_heartbeat"], job["approval_at"])
+            job["steerable"] = bool(job["steerable"] and job["task"] == "running")
+            job["duration_seconds"] = (
+                elapsed(job["started_at"], updated)
+                if job["status"] in ("completed", "failed")
+                else None
+            )
             result[mid] = dict(job, steers=[])
         elif mid in result:
             result[mid]["steers"].append(job)
@@ -433,6 +482,9 @@ def card(row, job, can_reply, detail):
         has_full=bool(row["has_full"]),
         permission_mode=row["permission_mode"],
         key_id=row["key_id"],
+        started_at=row["started_at"],
+        last_heartbeat=row["last_heartbeat"],
+        duration_seconds=row["duration_seconds"],
         followup=job,
         can_reply=can_reply,
     )
@@ -539,12 +591,13 @@ def organize(db, uid, data):
     row = lookup(db, str(data.id))
     cutoff = now() - mobile_settings(db, uid).retention * 86400
     if not row:
-        # A first submission has no message yet. Its ID is only usable for
-        # organizing this chat, never as a mobile reply or inbox target.
+        # A first submission, or a turn whose previous notes aged out, may
+        # have only an activity ID. It is never a mobile reply or inbox target.
         temporary = db.execute(
             """SELECT device,origin AS source,project,session,stamp AS created_at
-            FROM an_activity WHERE uid=? AND mid=? AND after_seq=0 AND stamp>? LIMIT 2""",
-            (uid, str(data.id), now() - 600),
+            FROM an_activity WHERE uid=? AND mid=? AND after_seq>=0
+               AND ((after_seq=0 AND stamp>?) OR last_heartbeat>?) LIMIT 2""",
+            (uid, str(data.id), now() - 600, now() - RUN_IDLE_LIMIT),
         ).fetchall()
         if len(temporary) == 1:
             row = temporary[0]
@@ -586,10 +639,20 @@ def activity(db, actor, data):
         or lookup(db, mid)
         or erased(db, uid, actor.device, mid)
         or prefs.suppressed(mid, t)
-        or started <= t - 600
         or started > t + 60
     ):
         return {"ok": True}
+    if started <= t - 600:
+        # An interrupt may carry the original start of a long turn. Do not
+        # let an old or unmatched event insert a fresh activity marker.
+        if (
+            data.state != "interrupted"
+            or not db.execute(
+                f"SELECT 1 FROM an_activity WHERE {CHAT_KEY} AND mid=? AND state='running'",
+                (*scope, data.session, mid),
+            ).fetchone()
+        ):
+            return {"ok": True}
     latest_row = db.execute(
         """SELECT n.seq,m.created_at FROM an_notes n JOIN messages m ON m.id=n.mid
            WHERE n.uid=? AND n.device=? AND (?='' OR m.source=?)
@@ -608,10 +671,11 @@ def activity(db, actor, data):
     preview = data.desktop_prompt if data.desktop_prompt and live_enabled(db, cfg, scope) else None
     if latest_row and latest_row["created_at"] > started and data.state == "running":
         return {"ok": True}
-    if not latest_row and not preview and data.state != "interrupted":
+    if not latest_row and cfg.override(prefs.read(db), data.project).levels.stop == "off":
         return {"ok": True}
-    # No history: zero means a visible first submission. A negative marker
-    # hides an Interrupt that arrived before its asynchronous submit hook.
+    # Keep timing even when the user has not shared their prompt. A first
+    # turn without text stays hidden until a verified heartbeat arrives.
+    # A negative marker also hides an interrupt received before submission.
     after_seq = latest_row["seq"] if latest_row else (0 if preview else -1)
     if db.execute(
         """SELECT 1 FROM an_jobs j JOIN messages original ON original.id=j.mid
@@ -629,9 +693,12 @@ def activity(db, actor, data):
          input_mid,desktop_prompt,prompt_truncated)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(uid,device,origin,project,session) DO UPDATE SET
-        mid=excluded.mid,state=excluded.state,started=excluded.started,
-        stamp=excluded.stamp,
-        after_seq=CASE WHEN excluded.after_seq<0 THEN after_seq ELSE excluded.after_seq END,
+        mid=excluded.mid,state=excluded.state,
+        started=CASE WHEN excluded.mid=mid THEN started ELSE excluded.started END,
+        stamp=excluded.stamp,approval_at=NULL,
+        last_heartbeat=CASE WHEN excluded.mid=mid THEN last_heartbeat END,
+        after_seq=CASE WHEN excluded.mid=mid AND excluded.after_seq<0
+                       THEN after_seq ELSE excluded.after_seq END,
         input_mid=CASE WHEN excluded.mid=mid THEN input_mid ELSE excluded.input_mid END,
         desktop_prompt=excluded.desktop_prompt,prompt_truncated=excluded.prompt_truncated
         WHERE (excluded.mid!=mid AND excluded.started>=started AND excluded.state='running')
@@ -641,7 +708,7 @@ def activity(db, actor, data):
             data.session,
             mid,
             data.state,
-            started,
+            min(t, started),
             t,
             after_seq,
             mid if data.desktop_prompt else None,
@@ -655,18 +722,20 @@ def activity(db, actor, data):
 
 
 def clear_activity(db, scope, session, mid, job_id):
-    revoked = db.execute(
-        """SELECT 1 FROM an_activity WHERE uid=? AND device=? AND origin=?
-        AND project=? AND session=? AND mid=? AND input_mid=mid AND desktop_prompt IS NULL""",
+    current = db.execute(
+        """SELECT started,last_heartbeat,input_mid=mid AND desktop_prompt IS NULL AS revoked
+        FROM an_activity WHERE uid=? AND device=? AND origin=?
+        AND project=? AND session=? AND mid=?""",
         (*scope, session, mid),
     ).fetchone()
     db.execute(
         """DELETE FROM an_activity WHERE
         uid=? AND device=? AND origin=? AND project=? AND session=?
-        AND (mid=? OR ? OR state='interrupted' OR stamp<=?)""",
-        (*scope, session, mid, bool(job_id), now() - 600),
+        AND (mid=? OR ? OR state='interrupted' OR after_seq<0
+            OR (stamp<=? AND coalesce(last_heartbeat,0)<=?))""",
+        (*scope, session, mid, bool(job_id), now() - 600, now() - RUN_IDLE_LIMIT),
     )
-    return bool(revoked)
+    return current
 
 
 def pending_input(db, uid, cfg, entry, t):
@@ -692,43 +761,60 @@ def pending_input(db, uid, cfg, entry, t):
 
 
 def task_status(row, t):
+    """Select timing and state from the same turn, even if an older Stop is visible."""
     state = row["state"]
     category = row.pop("latest_category")
     stamp = row.pop("stamp")
-    activity_state = row.pop("activity_state")
-    after_seq = row.pop("after_seq")
+    activity = row.pop("activity_state")
     seq = row.pop("last_seq")
+    after_seq = row.pop("after_seq")
     last_message = row.pop("last_message")
-    job_updated = row.pop("job_updated")
-    # A permission request remains authoritative until a subsequent event.
-    if (
-        category == "permission"
-        and (
-            not stamp or after_seq < seq or (stamp == last_message and activity_state == "running")
-        )
-        and not (state in ("failed", "expired", "completed") and job_updated > last_message)
-    ):
-        task = "approval" if last_message > t - 600 else "unknown"
-    elif state and (not stamp or job_updated > stamp or state in ("received", "running")):
-        task = "unknown" if state == "running" and job_updated <= t - 600 else state
-    elif activity_state == "interrupted":
-        task = "failed"
-    elif activity_state:
-        task = "running" if stamp > t - 600 else "unknown"
+    updated = row.pop("job_updated")
+    job_start, job_beat, job_wait = (row.pop("job_" + k) for k in ("start", "beat", "wait"))
+    start, beat, wait = (row.pop("act_" + k) for k in ("start", "beat", "wait"))
+    row["approval_at"] = None
+    # Preserve an outstanding permission event across upgrades and rollback.
+    # Once a heartbeat has reported the actual phase it is authoritative.
+    if category == "permission":
+        if job_beat is None and updated is not None and last_message >= updated:
+            job_wait = last_message
+        if beat is None and activity and (after_seq < seq or stamp == last_message):
+            wait = last_message
+    if state and (not activity or updated > stamp or state in ("received", "running")):
+        row.update(started_at=job_start, last_heartbeat=job_beat, duration_seconds=None)
+        if state == "running":
+            row["approval_at"] = job_wait
+            return run_status(t, updated, job_beat, job_wait)
+        if state in ("completed", "failed"):
+            row["duration_seconds"] = elapsed(job_start, updated)
+        if category != "permission" or updated >= last_message:
+            return state
+    elif activity:
+        row.update(started_at=start, last_heartbeat=beat, duration_seconds=None)
+        if activity == "interrupted":
+            row["duration_seconds"] = elapsed(start, stamp)
+            return "failed"
+        row["approval_at"] = wait
+        return run_status(t, stamp, beat, wait)
     elif category == "stop":
-        task = "completed"
-    elif category == "error":
-        task = "failed"
-    else:
-        task = "unknown"
-    return task
+        return "completed"
+    if category == "permission":
+        row["approval_at"] = last_message
+        return "approval" if last_message > t - 600 else "unknown"
+    return "failed" if category == "error" else "unknown"
 
 
 def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=False):
     # Group inside this account before the 200-message inbox window. A chat
     # request may also open an entirely archived conversation.
     t = now()
-    params = {"uid": uid, "cutoff": cutoff, "active": t - 600, "history_cutoff": t - HISTORY_TTL}
+    params = dict(
+        uid=uid,
+        cutoff=cutoff,
+        active=t - 600,
+        tracked=t - RUN_IDLE_LIMIT,
+        history_cutoff=t - HISTORY_TTL,
+    )
     restrict = ""
     transient = ""
     visible = "" if include_archived else "HAVING min(n.archived)=0"
@@ -765,7 +851,13 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
           UNION ALL
           SELECT a.device,a.origin,a.project,a.session,NULL,NULL,NULL,NULL,0,0
           FROM an_activity a
-          WHERE a.uid=:uid AND a.after_seq=0 AND a.stamp>:active {transient}
+          WHERE a.uid=:uid AND a.after_seq>=0
+            AND ((a.after_seq=0 AND a.stamp>:active)
+                OR (a.stamp>:cutoff AND a.last_heartbeat>:tracked AND NOT EXISTS (
+                    SELECT 1 FROM an_notes n JOIN messages m ON n.mid=m.id
+                    WHERE n.uid=a.uid AND n.device=a.device AND n.session=a.session
+                      AND n.project=a.project AND (a.device!='owner' OR m.source=a.origin)
+                      AND m.created_at>:cutoff))) {transient}
           AND NOT EXISTS (
             SELECT 1 FROM history h WHERE h.device=a.device AND h.origin=a.origin
                AND h.project=a.project AND h.session=a.session)
@@ -783,7 +875,7 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
               AND n.device=a.device AND coalesce(n.project,'')=a.project AND n.session=a.session
               AND (a.device!='owner' OR a.origin=m.source) AND m.created_at>:cutoff)
         )
-        SELECT coalesce(m.id,CASE WHEN act.stamp>:active THEN act.mid END,b.id) AS id,
+        SELECT coalesce(m.id,CASE WHEN act.stamp>:active OR act.last_heartbeat>:tracked THEN act.mid END,b.id) AS id,
           c.device,coalesce(dev.name,m.source,b.name,c.origin) AS device_name,
           coalesce(m.source,dev.name,b.name,c.origin) AS source,
           c.project,c.session,coalesce(opening.body,'新对话') AS title,
@@ -793,6 +885,9 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
               coalesce(b.latest_past,CASE WHEN m.id IS NULL THEN b.stamp END,0)) AS created_at,
           c.unread,c.turns+coalesce(b.added,0) AS count,j.status AS state,coalesce(stop.permission_mode,'readonly') AS permission_mode,
           n.seq AS last_seq,d.category AS latest_category,m.created_at AS last_message,j.updated AS job_updated,
+          n.started_at,n.last_heartbeat,n.duration_seconds,
+          j.started_at AS job_start,j.last_heartbeat AS job_beat,j.approval_at AS job_wait,
+          act.started AS act_start,act.last_heartbeat AS act_beat,act.approval_at AS act_wait,
           act.stamp,act.after_seq,act.state AS activity_state,coalesce(label.title,'') AS custom_title,
           label.pinned,project.pinned AS project_pinned,project.prompt_allowed
         FROM catalog c
@@ -812,7 +907,7 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
         LEFT JOIN an_topics project ON project.uid=:uid AND project.device=c.device AND project.origin=c.origin
           AND project.project=c.project AND project.session=''
         LEFT JOIN an_activity act ON act.uid=:uid AND act.device=c.device AND act.origin=c.origin
-          AND act.project=c.project AND act.session=c.session
+          AND act.project=c.project AND act.session=c.session AND act.after_seq>=0
         ORDER BY created_at DESC,c.last_seq DESC""",
         params,
     )
@@ -1033,7 +1128,7 @@ def erase_chat(db, uid, data):
     # Delete in the same IMMEDIATE transaction as the scope and activity checks.
     # Do not interrupt a running task or re-enable the previous reply target.
     if (
-        row["task"] in ("approval", "queued", "running", "received")
+        row["task"] in ("approval", "queued", "running", "received", "disconnected")
         or db.execute(
             f"SELECT 1 FROM an_history_jobs WHERE {CHAT_KEY} AND status IN ('queued','running')",
             key,
@@ -1184,7 +1279,7 @@ def inbox(
     with connect() as db:
         if db.execute(
             """SELECT 1 FROM an_jobs WHERE uid=? AND status IN ('queued','received','running')
-                     AND updated<=? LIMIT 1""",
+                     AND coalesce(last_heartbeat,updated)<=? LIMIT 1""",
             (uid, t - 300),
         ).fetchone():
             expire(db, uid, t)
@@ -1208,7 +1303,7 @@ def inbox(
             row = db.execute(WITH_TEXT + "WHERE m.id=?", (uid, str(id))).fetchone()
             if not row or row["created_at"] <= cutoff:
                 raise HTTPException(404, "消息不存在或已清理。")
-            return cards(db, [row], cfg, uid, detail=True)[0]
+            return {**cards(db, [row], cfg, uid, detail=True)[0], "server_now": t}
         extra = {}
         if chat:
             extra["cutoff"] = cutoff
@@ -1249,17 +1344,18 @@ def inbox(
             "items": rows if chat else cards(db, rows, cfg, uid),
             **extra,
             "vapid_key": config["vapid_key"],
+            "server_now": t,
             "version": VERSION,
             "settings_revision": prefs.read(db).revision,
             "mobile": {"expanded": cfg.expanded, "reply": cfg.reply, "revision": cfg.revision},
         }
 
 
-def finish(db, uid, job, status, error=None, result_id=None):
+def finish(db, uid, job, status, error=None, result_id=None, t=None):
     db.execute(
-        """UPDATE an_jobs SET status=?,updated=?,error=?,result_id=?,steerable=0
+        """UPDATE an_jobs SET status=?,updated=?,error=?,result_id=?,steerable=0,approval_at=NULL
         WHERE uid=? AND id=?""",
-        (status, now(), error, result_id, uid, job),
+        (status, t if t is not None else now(), error, result_id, uid, job),
     )
     db.execute(
         """UPDATE an_jobs SET status='failed',error='本轮已结束，未确认追加。'
@@ -1276,6 +1372,95 @@ def job_for(db, actor, jid):
     if row is None:
         raise HTTPException(404, "未找到本机追问。")
     return row
+
+
+def heartbeat(db, actor, data):
+    """Observe a previously identified turn. Never claim work or supply a prompt."""
+    t = now()
+    uid = actor.uid
+    cfg = mobile_settings(db, uid)
+    policy = prefs.read(db)
+    devices = enabled_devices(uid, db)
+    active, received, results = [], [], {}
+    if not data.probe:
+        # The original submission stamp, never the heartbeat, controls preview expiry.
+        purge_inputs(db, uid, t)
+    for task in data.tasks:
+        mid = str(task.id)
+        scope = project_scope(uid, actor.device, data.source, task.project)
+        allowed = cfg.allowed(task.project)
+        if task.kind == "desktop":
+            if not allowed["sync"] or cfg.override(policy, task.project).levels.stop == "off":
+                continue
+            key = (*scope, task.session, mid)
+            row = db.execute(
+                f"""SELECT approval_at FROM an_activity WHERE {CHAT_KEY} AND mid=?
+                    AND state='running' AND coalesce(last_heartbeat,stamp)>? AND stamp>?""",
+                (*key, t - RUN_IDLE_LIMIT, t - cfg.retention * 86400),
+            ).fetchone()
+            if not row:
+                continue
+        else:
+            if not allowed["reply"]:
+                continue
+            key = (uid, actor.device, mid)
+            row = db.execute(
+                """SELECT j.status,j.updated,j.last_heartbeat,j.approval_at,j.phone,j.result_id,j.mid
+                   FROM an_jobs j JOIN messages m ON m.id=j.mid
+                   WHERE j.uid=? AND j.device=? AND j.id=? AND j.mode='reply'
+                   AND j.project=? AND j.session=? AND (j.device!='owner' OR m.source=?)
+                   AND m.created_at>?""",
+                (*key, task.project, task.session, data.source, t - cfg.retention * 86400),
+            ).fetchone()
+            if not row or row["phone"] not in devices:
+                continue
+            if row["status"] == "completed" and data.probe and row["result_id"]:
+                note = lookup(db, row["result_id"])
+                if (
+                    note
+                    and note["can_reply"]
+                    and note["parent_id"] == row["mid"]
+                    and note["device"] == actor.device
+                    and note["session"] == task.session
+                    and note["project"] == task.project
+                    and (actor.device != "owner" or note["source"] == data.source)
+                    and latest(db, uid, note)
+                ):
+                    results[mid] = row["result_id"]
+                continue
+            if not latest_targets(db, uid, [row["mid"]]):
+                continue
+            if row["status"] == "received" and data.probe and row["updated"] > t - 300:
+                received.append(mid)
+                continue
+            if (
+                row["status"] != "running"
+                or (row["last_heartbeat"] or row["updated"]) <= t - RUN_IDLE_LIMIT
+            ):
+                continue
+        active.append(mid)
+        if data.probe:
+            continue
+        approval = row["approval_at"]
+        if task.state == "approval" and approval is None:
+            approval = t
+        elif task.state == "running":
+            approval = None
+        if task.kind == "desktop":
+            db.execute(
+                f"""UPDATE an_activity SET last_heartbeat=?,approval_at=?,after_seq=max(0,after_seq)
+                    WHERE {CHAT_KEY} AND mid=?""",
+                (t, approval, *key),
+            )
+        else:
+            db.execute(
+                """UPDATE an_jobs SET last_heartbeat=?,approval_at=?
+                   WHERE uid=? AND device=? AND id=?""",
+                (t, approval, *key),
+            )
+    if data.probe:
+        return dict(active=active, received=received, result_ids=results)
+    return dict(active=active)
 
 
 def job_valid(db, actor, request, cfg):
@@ -1295,8 +1480,7 @@ def job_valid(db, actor, request, cfg):
     if job["mode"] == "steer":
         parent = job_for(db, actor, job["running_id"])
         if (
-            parent["status"] != "running"
-            or not parent["steerable"]
+            not can_steer(parent, t)
             or parent["mid"] != job["mid"]
             or parent["permission_mode"] != "inherit"
             or not device_enabled(actor.uid, parent["phone"], db)
@@ -1358,8 +1542,7 @@ def enqueue(db, row, data, actor, t):
             previous
             and previous["id"] == running
             and previous["permission_mode"] == row["permission_mode"]
-            and previous["status"] == "running"
-            and previous["steerable"]
+            and can_steer(previous, t)
         ):
             raise HTTPException(409, "当前轮次无法接收补充。")
         if (
@@ -1402,13 +1585,17 @@ def claim(db, actor, data):
     running = str(data.running_id) if data.running_id else None
     if running:
         primary = job_for(db, actor, running)
-        if primary["status"] != "running" or not primary["steerable"]:
+        if not can_steer(primary, t) or not device_enabled(uid, primary["phone"], db):
             return {"job": None}
     cfg = mobile_settings(db, uid)
     marks = ",".join("?" for _ in data.sessions)
     rows = db.execute(
-        f"""SELECT * FROM an_jobs WHERE uid=? AND device=? AND status='queued'
-        AND running_id IS ? AND session IN ({marks}) ORDER BY rowid LIMIT 20""",
+        f"""SELECT q.* FROM an_jobs q WHERE q.uid=? AND q.device=? AND q.status='queued'
+        AND q.running_id IS ? AND q.session IN ({marks})
+        AND (q.mode='steer' OR NOT EXISTS (
+            SELECT 1 FROM an_jobs busy WHERE busy.uid=q.uid AND busy.device=q.device
+            AND busy.session=q.session AND busy.status='running' AND busy.mode='reply'))
+        ORDER BY q.rowid LIMIT 20""",
         (uid, actor.device, running, *data.sessions),
     ).fetchall()
     for row in rows:
@@ -1444,7 +1631,8 @@ def claim(db, actor, data):
 
 
 def receipt(db, actor, data):
-    expire(db, actor.uid, now())
+    t = now()
+    expire(db, actor.uid, t)
     row = job_for(db, actor, data.id)
     if row["status"] == data.status:
         return {"ok": True}
@@ -1454,8 +1642,8 @@ def receipt(db, actor, data):
         finish(db, actor.uid, row["id"], "failed", data.error or "未得到答复，请查看原会话。")
     elif data.status == "running" and row["mode"] == "reply":
         db.execute(
-            "UPDATE an_jobs SET status='running',updated=?,steerable=? WHERE uid=? AND id=?",
-            (now(), data.steerable, actor.uid, row["id"]),
+            "UPDATE an_jobs SET status='running',updated=?,started_at=?,steerable=? WHERE uid=? AND id=?",
+            (t, t, data.steerable, actor.uid, row["id"]),
         )
     elif data.status == "completed" and row["mode"] == "steer":
         finish(db, actor.uid, row["id"], "completed")
@@ -2102,6 +2290,7 @@ def publish(db, actor, msg, tasks):
     if retry:
         return retry
     parent = None
+    start = beat = None
     if msg.job_id:
         job = job_for(db, actor, msg.job_id)
         if (
@@ -2111,6 +2300,7 @@ def publish(db, actor, msg, tasks):
         ):
             raise HTTPException(409, "会话或轮次不匹配。")
         parent = job["mid"]
+        start, beat = job["started_at"], job["last_heartbeat"]
         if msg.can_reply:
             original = lookup(db, parent)
             if (
@@ -2125,10 +2315,12 @@ def publish(db, actor, msg, tasks):
     mode = policy.delivery(category, t)
     revoked = False
     if category == "stop" and msg.session and msg.project:
-        revoked = clear_activity(db, scope, msg.session, mid, msg.job_id)
+        current = clear_activity(db, scope, msg.session, mid, msg.job_id)
+        if current and not msg.job_id:
+            start, beat, revoked = current
     if mode == "off":
         if msg.job_id:
-            finish(db, uid, str(msg.job_id), "completed", "本轮结果被通知设置过滤。")
+            finish(db, uid, str(msg.job_id), "completed", "本轮结果被通知设置过滤。", t=t)
         db.execute(
             "DELETE FROM an_chunks WHERE uid=? AND device=? AND mid=?", (uid, actor.device, mid)
         )
@@ -2197,8 +2389,9 @@ def publish(db, actor, msg, tasks):
     )
     db.execute(
         """INSERT INTO an_notes(uid,mid,device,project,session,parent_id,full_text,
-                truncated,can_reply,permission_mode,key_id,desktop_prompt,prompt_truncated)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                truncated,can_reply,permission_mode,key_id,desktop_prompt,prompt_truncated,
+                started_at,last_heartbeat,duration_seconds)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             uid,
             mid,
@@ -2213,10 +2406,27 @@ def publish(db, actor, msg, tasks):
             msg.key_id,
             prompt,
             bool(prompt and msg.prompt_truncated),
+            start,
+            beat,
+            elapsed(start, t),
         ),
     )
     if msg.job_id:
-        finish(db, uid, str(msg.job_id), "completed", result_id=mid)
+        finish(db, uid, str(msg.job_id), "completed", result_id=mid, t=t)
+    if category == "permission" and msg.session and msg.project:
+        # A verified running heartbeat can clear this later, including in the
+        # same second. A simple liveness update preserves the pending decision.
+        db.execute(
+            f"""UPDATE an_activity SET approval_at=?,after_seq=max(0,after_seq)
+                WHERE {CHAT_KEY} AND state='running'""",
+            (t, *scope, msg.session),
+        )
+        db.execute(
+            """UPDATE an_jobs SET approval_at=? WHERE uid=? AND device=? AND project=?
+                AND session=? AND mode='reply' AND status IN ('received','running')
+                AND (device!='owner' OR mid IN (SELECT id FROM messages WHERE source=?))""",
+            (t, uid, actor.device, msg.project, msg.session, msg.source),
+        )
     if mode == "push" and config["vapid_key"]:
         tasks.add_task(fanout, uid, category, mid, min(300, msg.ttl_seconds), msg.project)
     return view(lookup(db, mid))
@@ -2236,6 +2446,7 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
             if query.source is not None:
                 scope = project_scope(actor.uid, actor.device, query.source, query.project)
                 result.update(
+                    supports_heartbeat=True,
                     supports_prompts=True,
                     prompt_sync=result["sync"] and not paused(db, scope),
                     supports_live_prompts=True,
@@ -2245,6 +2456,8 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
                 result["job_valid"] = job_valid(db, actor, query, cfg)
             return result
     with connect(True) as db:
+        if action == "heartbeat":
+            return heartbeat(db, actor, parse(wire.Heartbeat, data))
         if action == "activity":
             return activity(db, actor, parse(wire.Activity, data))
         if action == "history_claim":

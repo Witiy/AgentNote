@@ -42,6 +42,7 @@ from agentnote_common import (
     project_row,
     project_rows,
     read_owned,
+    remember_turn,
     session_key,
     validate,
 )
@@ -159,7 +160,7 @@ def configure(pair=False):
         if db is not None:
             # Switching accounts must also invalidate pending prompt hooks.
             db.execute("BEGIN IMMEDIATE")
-            for table in ("prompt_grants", "history_grants"):
+            for table in ("prompt_grants", "history_grants", "tracking", "desktop_runs"):
                 db.execute(
                     f"""DELETE FROM {table}
                        WHERE scope IN (SELECT scope FROM projects WHERE profile<>?)""",
@@ -394,13 +395,7 @@ def history_permission(cfg, row, enabled):
             "项目或账户已更改，请核对后重试。",
         )
         if enabled:
-            count = db.execute(
-                "SELECT count(*) FROM projects JOIN history_grants USING(scope) WHERE profile=?",
-                (profile,),
-            ).fetchone()[0]
-            require(count < 100, "本设备已授权 100 个历史项目，请先停用不用的项目。")
-            db.execute("INSERT INTO history_grants VALUES(?,?)", (row["scope"], uuid4().hex))
-            db.execute("INSERT OR IGNORE INTO history_advertised VALUES(?)", (profile,))
+            add_history_grant(db, profile, row["scope"])
         else:
             db.execute("DELETE FROM history_grants WHERE scope=?", (row["scope"],))
     if enabled:
@@ -549,7 +544,7 @@ def verify_permission(row, job, mode, running_id):
 
 def validate_job(cfg, job, mode, expected, running_id=None):
     """The remote peer can send text only. Never use a thread ID or cwd from a request."""
-    row = bindings(cfg).get(job.get("session"))
+    row = bindings(cfg, session=job.get("session")).get(job.get("session"))
     require(
         valid_job_id(job)
         and row is not None
@@ -593,7 +588,7 @@ def check_before_submit(cfg, job, row):
         "追问已失效，请检查项目设置和设备授权。",
     )
     require(
-        bindings(cfg).get(row["session"]) == row and configuration() == cfg,
+        bindings(cfg, session=row["session"]).get(row["session"]) == row and configuration() == cfg,
         "会话或设备已变化。",
     )
 
@@ -658,6 +653,8 @@ def daemon_socket() -> Path:
         )
         # Connect to the validated endpoint, never traverse the link a second time.
         return target
+    except FileNotFoundError:
+        raise DaemonOffline("未找到 Codex 控制入口或套接字，请确认本机 daemon 正在运行。") from None
     except AgentNoteError:
         raise
     except (OSError, RuntimeError):
@@ -686,6 +683,8 @@ def daemon(*, history=False):
             # opt-in history reads need a larger (still bounded) local frame.
             max_size=(32 if history else 8) * 1024 * 1024,
         )
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise DaemonOffline("无法连接本机 Codex daemon，请确认服务正在运行。") from None
     except (OSError, WebSocketException, TimeoutError):
         raise AgentNoteError("无法连接本机 Codex daemon，请核对版本和登录账户。") from None
     try:
@@ -758,7 +757,7 @@ class LocalCodex:
 
     def initialize(self):
         self.call(
-            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.7.1")
+            "initialize", clientInfo=dict(name="agentnote", title="AgentNote", version="0.7.2")
         )
         self.write({"method": "initialized"})
 
@@ -807,11 +806,55 @@ class LocalCodex:
         require(canonical_id(tid), "Codex 返回的回合编号无法验证。")
         return tid
 
-    def wait(self, cfg, row, job, turn):
-        deadline = time.monotonic() + 600
+    def snapshot(self, row):
+        """Check local identity and read only the latest turn header, never resume."""
+        info = self.call("thread/read", threadId=self.thread, includeTurns=False)["thread"]
+        require(
+            info["id"] == self.thread
+            and not any(
+                info.get(k)
+                for k in (
+                    "ephemeral",
+                    "parentThreadId",
+                    "forkedFromId",
+                    "attachedToThreadId",
+                    "agentRole",
+                    "agentNickname",
+                )
+            )
+            and os.path.isabs(info["cwd"])
+            and str(Path(info["cwd"]).resolve(strict=True)) == row["cwd"],
+            "原会话或目录已变化，暂停跟踪。",
+        )
+        latest = self.latest_turn("notLoaded")
+        flags = info["status"].get("activeFlags") or []
+        state = None
+        if info["status"]["type"] == "active" and latest.get("status") == "inProgress":
+            state = "approval" if "waitingOnApproval" in flags else "running"
+        return latest, state
+
+    def latest_turn(self, view):
+        page = self.call(
+            "thread/turns/list", threadId=self.thread, itemsView=view, limit=1, sortDirection="desc"
+        )
+        require(page["data"] and canonical_id(page["data"][0].get("id")), "暂时无法确认原回合。")
+        return page["data"][0]
+
+    def final_text(self, turn):
+        value = self.latest_turn("summary")
+        require(value["id"] == turn and value["status"] == "completed", "原回合已变化。")
+        answer = final_answer(value["items"])
+        if not answer:
+            raise TurnEnded("此轮没有可同步的最终答复，请在原终端核对。")
+        return answer
+
+    def wait(self, cfg, row, job, turn, *, recovering=False):
+        # The original socket receives completion notifications. After a
+        # restart we only poll the exact local turn, without a second resume.
         check = time.monotonic() + 4
+        beat = time.monotonic() if recovering else time.monotonic() + HEARTBEAT
         answer = None
-        while time.monotonic() < deadline:
+        while True:
             while self.events:
                 kind, tid, data = self.events.popleft()
                 if tid != turn:
@@ -819,17 +862,32 @@ class LocalCodex:
                 if kind == "message":
                     answer = data
                 else:
-                    require(
-                        data == "completed" and isinstance(answer, str) and answer.strip(),
-                        "Codex 未正常结束或没有返回可同步的正文。",
-                    )
-                    return answer
-            if time.monotonic() >= check:
+                    if data != "completed":
+                        raise TurnEnded("Codex 回合已中断或失败，请在原终端核对。")
+                    if isinstance(answer, str) and answer.strip():
+                        return answer
+                    return self.final_text(turn)
+            now = time.monotonic()
+            if now >= beat or (recovering and now >= check):
+                verify_tracking(cfg, row)
+                latest, state = self.snapshot(row)
+                if latest["id"] != turn:
+                    raise TurnEnded("原会话已进入新回合，已停止跟踪。")
+                if latest["status"] == "completed":
+                    return self.final_text(turn)
+                if latest["status"] in ("failed", "interrupted"):
+                    raise TurnEnded("Codex 回合已中断或失败，请在原终端核对。")
+                require(state, "暂未确认回合运行状态。")
+                if now >= beat:
+                    result = heartbeat(cfg, [task_ref(row, job["id"], "reply", state)])
+                    if result is not None and job["id"] not in result["active"]:
+                        raise TurnEnded("追问授权已失效，已停止跟踪。")
+                    beat = time.monotonic() + HEARTBEAT
+            if now >= check:
                 if row["steer"]:
                     self.try_steer(cfg, row, job, turn)
                 check = time.monotonic() + 4
-            self.read(min(deadline, check))
-        raise AgentNoteError("等待超过 10 分钟，请在原终端查看，任务可能仍在执行。")
+            self.read(min(beat, check))
 
     def try_steer(self, cfg, row, parent, turn):
         try:
@@ -850,22 +908,185 @@ class LocalCodex:
             print("未能确认追加状态。请在原终端核对。", file=sys.stderr)
 
 
+HEARTBEAT = 60
+MAX_PARALLEL = 6
+BRIDGE_ERRORS = (
+    AgentNoteError,
+    OSError,
+    http.client.HTTPException,
+    ValueError,
+    KeyError,
+    sqlite3.Error,
+)
+
+
+class TurnEnded(AgentNoteError):
+    """A definite terminal outcome, as opposed to an unavailable transport."""
+
+
+def task_ref(row, mid, kind, state=None):
+    task = dict(kind=kind, id=mid, session=row["session"], project=row["project"])
+    if state:
+        task["state"] = state
+    return task
+
+
+def heartbeat(cfg, tasks, *, probe=False):
+    # Backwards-compatible while upgrading the service. No paths, thread IDs,
+    # model output, local grant keys or prompts are part of this protocol.
+    data = dict(action="heartbeat", source=cfg[2], tasks=tasks)
+    if probe:
+        data["probe"] = True
+    code, result = api(cfg[0], "/api/messages", cfg[1], data)
+    if code == 422 and not probe:
+        return None
+    require(code == 200 and isinstance(result.get("active"), list), "未确认任务跟踪状态。")
+    return result
+
+
+def verify_tracking(cfg, row):
+    require(
+        configuration() == cfg and bindings(cfg, session=row["session"]).get(row["session"]) == row,
+        "会话或授权已变化，暂停跟踪。",
+    )
+
+
+def release_tracking(jid):
+    with mobile_db() as db:
+        db.execute("DELETE FROM tracking WHERE id=?", (jid,))
+
+
+def track_turn(job, turn):
+    with mobile_db() as db:
+        updated = db.execute(
+            "UPDATE runs SET turn=? WHERE id=? AND turn IS NULL", (turn, job["id"])
+        )
+        require(updated.rowcount == 1, "回合已记录，未重复处理。")
+
+
+def finish_tracked(cfg, row, job, turn, text):
+    verify_tracking(cfg, row)
+    send_turn(cfg, row, row["thread"], turn, stop_id(cfg, row["thread"], turn), text, job["id"])
+    release_tracking(job["id"])
+
+
 def run_job(cfg, job, expected):
     row = validate_job(cfg, job, "reply", expected)
     with daemon() as conn:
         agent = LocalCodex(conn, row["thread"])
         agent.attach(row)
         check_before_submit(cfg, job, row)
-        turn = agent.submit(row, job)
+        # The recovery marker precedes the only start attempt. A lost ACK
+        # can only trigger a read by exact clientUserMessageId, never replay.
         with mobile_db() as db:
-            db.execute("UPDATE runs SET turn=? WHERE id=?", (turn, job["id"]))
+            db.execute("INSERT INTO tracking VALUES(?,?,?)", (job["id"], row["scope"], row["mid"]))
+        turn = agent.submit(row, job)
+        track_turn(job, turn)
         receipt(cfg, job, "running", steerable=bool(row["steer"]))
         text = agent.wait(cfg, row, job, turn)
-    require(
-        bindings(cfg).get(row["session"]) == row and configuration() == cfg,
-        "会话已变化，未上传本轮回答。",
-    )
-    send_turn(cfg, row, row["thread"], turn, stop_id(cfg, row["thread"], turn), text, job["id"])
+    finish_tracked(cfg, row, job, turn, text)
+
+
+def pending_tasks(cfg):
+    with mobile_db() as db:
+        if db is None:
+            return []
+        return db.execute(
+            """SELECT r.id,r.session,r.turn,r.started,t.parent,t.scope
+            FROM tracking t JOIN runs r ON r.id=t.id JOIN projects p ON p.scope=t.scope
+            WHERE p.profile=? ORDER BY r.started""",
+            (profile_id(cfg),),
+        ).fetchall()
+
+
+def recover_job(cfg, job, row):
+    """Recover a submitted phone job by identity; never issue turn/start."""
+    jid = job["id"]
+    if row is None or row["scope"] != job["scope"] or row["mid"] != job["parent"]:
+        release_tracking(jid)
+        return
+    verify_tracking(cfg, row)
+    require(row["session"] == session_key(row["scope"], row["thread"]), "会话绑定异常。")
+    probe = heartbeat(cfg, [task_ref(row, jid, "reply")], probe=True)
+    turn = job["turn"]
+    if jid not in probe["active"] and jid not in probe.get("received", []):
+        # The final POST may have committed just before the connection died.
+        result = probe.get("result_ids", {}).get(jid)
+        if turn and result == stop_id(cfg, row["thread"], turn):
+            verify_tracking(cfg, row)
+            remember_turn(row, result, row["thread"], turn, replyable=True)
+        release_tracking(jid)
+        return
+    with daemon() as conn:
+        agent = LocalCodex(conn, row["thread"])
+        agent.initialize()
+        latest, _ = agent.snapshot(row)
+        if not turn:
+            # Only an exact local request ID can close the submission/ACK gap.
+            # Never infer ownership from prompt contents or timestamps.
+            candidate = agent.latest_turn("summary")
+            require(
+                candidate["id"] == latest["id"]
+                and any(
+                    item.get("type") == "userMessage" and item.get("clientId") == jid
+                    for item in candidate["items"]
+                ),
+                "尚未确认原追问，未重复提交。",
+            )
+            turn = latest["id"]
+            track_turn(job, turn)
+        if latest["id"] != turn:
+            raise TurnEnded("原会话已进入新回合，无法继续同步旧回合。")
+        if jid in probe.get("received", []):
+            receipt(cfg, job, "running", steerable=bool(row["steer"]))
+        text = agent.wait(cfg, row, job, turn, recovering=True)
+    finish_tracked(cfg, row, job, turn, text)
+
+
+def observe_desktop(cfg):
+    """Only observe exact desktop turns reported by a local Hook."""
+    with mobile_db() as db:
+        if db is None:
+            return
+        rows = db.execute(
+            """SELECT d.*,p.cwd,p.project FROM desktop_runs d JOIN projects p USING(scope)
+               WHERE p.profile=? AND d.started>? ORDER BY d.started DESC""",
+            (profile_id(cfg), int(time.time()) - 30 * 86400),
+        ).fetchall()
+    if not rows:
+        return
+    tasks = []
+    with daemon() as conn:
+        agent = LocalCodex(conn, None)
+        agent.initialize()
+        for row in rows:
+            if row["session"] != session_key(row["scope"], row["thread"]):
+                continue
+            agent.thread = row["thread"]
+            try:
+                latest, state = agent.snapshot(row)
+            except BRIDGE_ERRORS:
+                continue
+            if latest["id"] != row["turn"] or latest["status"] in (
+                "completed",
+                "failed",
+                "interrupted",
+            ):
+                # An asynchronous submit hook can arrive before the turn is visible.
+                if time.time() - row["started"] > HEARTBEAT:
+                    with mobile_db() as db:
+                        db.execute(
+                            "DELETE FROM desktop_runs WHERE session=? AND turn=?",
+                            (row["session"], row["turn"]),
+                        )
+            elif state:
+                current = grant(cfg, row["cwd"])
+                if current and current["scope"] == row["scope"]:
+                    tasks.append(task_ref(row, row["mid"], "desktop", state))
+    # Even escaped, full-length project labels fit the existing HTTPS gateway.
+    for i in range(0, len(tasks), 40):
+        require(configuration() == cfg, "配置已变化。")
+        heartbeat(cfg, tasks[i : i + 40])
 
 
 def stop_id(cfg, thread, turn):
@@ -981,7 +1202,7 @@ def discover_history(agent, row, *, titles=False, previews=False):
         yield entry
 
 
-def history_text(items, prompts):
+def final_answer(items):
     # Only the explicit final answer, or the terminal assistant text of a legacy turn.
     # Exclude commentary, command output, attachments, reasoning, and structured metadata.
     last = next(
@@ -1005,7 +1226,13 @@ def history_text(items, prompts):
         or PRIVATE_VALUE.search(answer)
     ):
         return None
-    answer = answer.strip()
+    return answer.strip()
+
+
+def history_text(items, prompts):
+    answer = final_answer(items)
+    if not answer:
+        return None
     result = dict(full_text=answer[:120000], truncated=len(answer) > 120000)
     if prompts:
         prompt = "\n".join(
@@ -1220,8 +1447,8 @@ def history_once(cfg):
         )
 
 
-def history_worker(cfg):
-    while True:
+def history_worker(cfg, watch=None):
+    while watch is None or bridge_continue(watch):
         try:
             if configuration() != cfg:
                 return
@@ -1238,21 +1465,99 @@ def history_worker(cfg):
         time.sleep(4)
 
 
-def bridge_once(cfg):
-    current = bindings(cfg)
-    if not current:
-        return False
-    job = post(cfg, dict(action="claim", sessions=list(current)))["job"]
-    if job is None:
-        return False
+def observe_worker(cfg, watch):
+    while bridge_continue(watch):
+        try:
+            if cfg != configuration():
+                return
+            observe_desktop(cfg)
+        except BRIDGE_ERRORS:
+            print("暂时无法确认电脑任务状态，将稍后重试。", file=sys.stderr)
+        time.sleep(HEARTBEAT)
+
+
+def handle_task(cfg, job, row, recovery):
     try:
-        run_job(cfg, job, current.get(job.get("session")))
+        if recovery:
+            recover_job(cfg, job, row)
+        else:
+            run_job(cfg, job, row)
     except Exception as exc:
-        report_failure(cfg, job, exc)
-    return True
+        # Once a request may have reached Codex, transport failure is not
+        # evidence of a failed task. Leave its marker for a read-only probe.
+        if not isinstance(exc, TurnEnded) and (
+            recovery or any(p["id"] == job.get("id") for p in pending_tasks(cfg))
+        ):
+            print("等待重新连接并核对原回合，未重复提交。", file=sys.stderr)
+            return
+        report_failure(cfg, dict(job), exc)
+        if isinstance(exc, TurnEnded):
+            release_tracking(job["id"])
 
 
-def bridge(once=False, check=False):
+class BridgeWorkers:
+    """A single claim loop owns all slots. Sessions never share a Codex socket."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.workers = {}
+        self.retry_at = {}
+
+    def _work(self, job, row, recovery):
+        try:
+            handle_task(self.cfg, job, row, recovery)
+        except Exception:
+            # Never log untrusted response bodies or remote error details.
+            print("任务回执暂不可用，请核对电脑端和云端连接。", file=sys.stderr)
+
+    def poll(self, once=False):
+        self.workers = {key: t for key, t in self.workers.items() if t.is_alive()}
+        if len(self.workers) >= MAX_PARALLEL:
+            return False
+        current = bindings(self.cfg)
+        pending = pending_tasks(self.cfg)
+        blocked = {r["session"] for r in pending}
+        self.retry_at = {k: v for k, v in self.retry_at.items() if k in blocked}
+        now = time.monotonic()
+        job = next(
+            (
+                dict(r)
+                for r in pending
+                if r["session"] not in self.workers and self.retry_at.get(r["session"], 0) <= now
+            ),
+            None,
+        )
+        recovery = job is not None
+        if not recovery:
+            available = [s for s in current if s not in self.workers and s not in blocked]
+            if not available:
+                return False
+            job = post(self.cfg, dict(action="claim", sessions=available))["job"]
+            if job is None:
+                return False
+            require(
+                isinstance(job, dict) and job.get("session") in available and valid_job_id(job),
+                "无效的任务领取回执。",
+            )
+        key = job["session"]
+        # A long-running turn may leave the latest 100 eligible sessions while
+        # it is active. Recover its exact binding without widening new claims.
+        row = current.get(key)
+        if recovery and row is None:
+            row = bindings(self.cfg, session=key).get(key)
+        args = job, row, recovery
+        if once:
+            handle_task(self.cfg, *args)
+        else:
+            if recovery:
+                self.retry_at[key] = now + 30
+            worker = threading.Thread(target=self._work, args=args, daemon=True)
+            self.workers[key] = worker
+            worker.start()
+        return True
+
+
+def bridge(once=False, check=False, *, background=False):
     cfg = configuration()
     # Never take pending work before checking that this account can reach the daemon.
     with daemon() as conn:
@@ -1273,33 +1578,297 @@ def bridge(once=False, check=False):
         print(
             f"本机已绑定会话数 {len(bindings(cfg))}，历史项目数 {history_count}。未领取消息或启动模型。"
         )
-        return
+        return data["version"]
     lock = config_file().with_name("bridge.lock")
     with os.fdopen(os.open(lock, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600), "r+b") as fp:
         fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        watch = bridge_watch(fp, background)
         print("手机会话桥接已启动。等待已授权目录的手机请求，按 Ctrl+C 停止。", flush=True)
+        workers = BridgeWorkers(cfg)
         if not once:
-            # A long history read must not block a separate follow-up or steer.
-            threading.Thread(target=history_worker, args=(cfg,), daemon=True).start()
-        while True:
+            for worker in (history_worker, observe_worker):
+                threading.Thread(target=worker, args=(cfg, watch), daemon=True).start()
+        while bridge_continue(watch):
             require(cfg == configuration(), "配置已变化，请核对后重启桥接。")
             try:
-                claimed = bridge_once(cfg)
+                claimed = workers.poll(once=once)
                 if once and not claimed:
                     history_once(cfg)
-            except (AgentNoteError, OSError, http.client.HTTPException, ValueError, KeyError):
+            except BRIDGE_ERRORS:
                 if once:
                     raise
                 print("领取或回报失败，请检查服务与设备授权。未自动重放操作。", file=sys.stderr)
+                claimed = False
             if once:
                 return
-            time.sleep(4)
+            if not claimed:
+                time.sleep(4)
+
+
+class DaemonOffline(AgentNoteError):
+    """A missing/refused local endpoint, distinct from an unsafe or incompatible one."""
+
+
+def check_start():
+    try:
+        return bridge(check=True)
+    except DaemonOffline:
+        print("正在启动本机 Codex daemon…", flush=True)
+    subprocess.run(
+        ["codex", "app-server", "daemon", "start"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+    )
+    # Another terminal may have started it concurrently. Check the socket and
+    # complete the real handshake, regardless of the CLI's exit status.
+    for _ in range(25):
+        try:
+            return bridge(check=True)
+        except DaemonOffline:
+            time.sleep(0.2)
+    raise AgentNoteError("未能启动 Codex daemon，请检查 codex app-server daemon version。")
+
+
+def bridge_files():
+    paths = ("manage.py", "agentnote_common.py", "agentnote_hook.py")
+    return tuple((s.st_dev, s.st_ino, s.st_mtime_ns) for s in ((HERE / p).stat() for p in paths))
+
+
+def bridge_host():
+    # A shared home directory does not mean the Unix daemon is on this node.
+    return digest(os.fsencode(os.uname().nodename) + b"\0" + os.fsencode(CODEX.resolve()))
+
+
+def bridge_watch(fp, background):
+    # Only the holder of bridge.lock publishes its identity. Never signal a PID:
+    # a late stop request can only affect the run that generated this ticket.
+    st = os.fstat(fp.fileno())
+    require(
+        stat.S_ISREG(st.st_mode)
+        and st.st_uid == os.getuid()
+        and st.st_nlink == 1
+        and stat.S_IMODE(st.st_mode) == 0o600,
+        "请核对 bridge.lock 的类型、归属及 600 权限。",
+    )
+    ticket = uuid4().hex if background else None
+    fp.seek(0)
+    fp.write(encode(dict(host=bridge_host(), ticket=ticket)))
+    fp.truncate()
+    fp.flush()
+    return (ticket, bridge_files()) if background else None
+
+
+def bridge_continue(watch):
+    if watch is None:
+        return True
+    ticket, files = watch
+    return (
+        files == bridge_files() and read(config_file().with_name("bridge.stop")) != ticket.encode()
+    )
+
+
+def bridge_state():
+    lock = config_file().with_name("bridge.lock")
+    try:
+        lock.parent.lstat()
+        directory(lock.parent, private=True)
+        fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "r+b") as fp:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raw = fp.read(1024)
+            if not raw:
+                return {}  # Pre-0.7.2 foreground bridge.
+            state = json.loads(raw)
+            require(
+                state["host"] == bridge_host(),
+                "其他节点或 CODEX_HOME 的桥接正在运行，请先在原终端核对。",
+            )
+            return state
+    return None
+
+
+def bridge_control(stop=False):
+    state = bridge_state()
+    if state is None:
+        print("桥接未运行。")
+    elif not state.get("ticket"):
+        print("已有手动或旧版桥接，请在原终端按 Ctrl+C 停止。")
+    elif stop:
+        ticket = state["ticket"]
+        require(re.fullmatch("[a-f0-9]{32}", ticket), "无法确认后台桥接的运行标识。")
+        atomic(config_file().with_name("bridge.stop"), ticket.encode())
+        print("已请求后台桥接退出，可用 bridge --status 核对。")
+        print("不会停止 Codex。进行中的任务将暂停跟踪，重启桥接后再核对。")
+    else:
+        print("后台桥接正在运行。")
+
+
+def ensure_bridge():
+    state = bridge_state()
+    if state is not None:
+        if state.get("ticket"):
+            require(
+                read(config_file().with_name("bridge.stop")) != state["ticket"].encode(),
+                "后台桥接正在退出，请稍后重试。",
+            )
+        print("已复用正在运行的桥接。")
+        return
+    child = subprocess.Popen(
+        [sys.executable, "-IB", str(HERE / "manage.py"), "bridge", "--background"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        cwd=Path.home(),
+        env={**os.environ, "CODEX_HOME": str(CODEX)},
+    )
+    deadline = time.monotonic() + 32
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+        if bridge_state() is not None:
+            print("后台桥接已启动。停止请用 agentnote-client bridge --stop。")
+            return
+        if child.poll() is not None:
+            break
+    raise AgentNoteError(
+        "未确认后台桥接启动，请用 bridge --status 和 manage.py bridge --check 核对。"
+    )
+
+
+def add_history_grant(db, profile, scope):
+    count = db.execute(
+        "SELECT count(*) FROM projects JOIN history_grants USING(scope) WHERE profile=?",
+        (profile,),
+    ).fetchone()[0]
+    require(count < 100, "本设备已授权 100 个历史项目，请先停用不用的项目。")
+    db.execute("INSERT INTO history_grants VALUES(?,?)", (scope, uuid4().hex))
+    db.execute("INSERT OR IGNORE INTO history_advertised VALUES(?)", (profile,))
+
+
+def project_name(cwd, db, profile):
+    base = "".join(c if c.isprintable() and c != chr(92) else "-" for c in cwd.name)
+    base = "项目" if PRIVATE_VALUE.search(base) else base.strip()[:60].rstrip() or "项目"
+    used = {row["project"] for row in project_rows(db, profile)} if db is not None else set()
+    name, number = base, 2
+    while name in used:
+        suffix = f"-{number}"
+        name = base[: 60 - len(suffix)] + suffix
+        number += 1
+    return name
+
+
+def authorize_start(cfg, cwd, name):
+    profile = profile_id(cfg)
+    scope = uuid4().hex
+    key = "anp_" + secrets.token_urlsafe(18)
+    with mobile_db(create=True) as db:
+        db.execute("BEGIN IMMEDIATE")
+        require(
+            configuration() == cfg
+            and Path.cwd().resolve(strict=True) == cwd
+            and project_row(db, profile, str(cwd)) is None
+            and project_name(cwd, db, profile) == name,
+            "目录、项目或账户已更改，请核对后重试。",
+        )
+        db.execute("INSERT INTO projects VALUES(?,?,?,?,1,1)", (scope, profile, str(cwd), name))
+        db.execute("INSERT INTO inherited_grants(scope,project_key) VALUES(?,?)", (scope, key))
+        db.execute("INSERT INTO prompt_grants VALUES(?,?)", (scope, uuid4().hex))
+        add_history_grant(db, profile, scope)
+    require_private_terminal()
+    print("项目验证码长期有效，仅在自己的手机输入。勿发给 Codex 或他人。")
+    print(key, flush=True)
+
+
+def start_hooks(prompts):
+    # Registration is not proof of trust. Preserve existing Codex choices and
+    # point to the appropriate installer only when the expected command is absent.
+    try:
+        entries = parse(read(HOOKS))["hooks"]
+    except (AgentNoteError, OSError, ValueError):
+        print("无法检查 hooks.json，请在 Codex /hooks 确认同步命令和信任状态。")
+        return
+
+    def installed(event):
+        if not isinstance(entries.get(event), list):
+            return False
+        expected = group(event)["hooks"][0]["command"]
+        return any(
+            isinstance(h, dict) and h.get("command") == expected
+            for item in entries[event]
+            if isinstance(item, dict) and isinstance(item.get("hooks"), list)
+            for h in item["hooks"]
+        )
+
+    cmd = shlex.join([sys.executable, "-IB", str(HERE / "manage.py"), "hooks"])
+    if not installed("Stop"):
+        print(f"未检测到此客户端的 Stop，自动同步回答需要安装并信任 Hook。可运行 {cmd} install")
+    if prompts and not all(installed(e) for e in PROMPT_EVENTS):
+        print(f"同步电脑输入需要附加 Hook，请在安装 Stop 后运行 {cmd} prompts")
+    print("请在 Codex /hooks 核对并信任所需命令。")
+
+
+def start():
+    require_private_terminal()
+    cfg = configuration()
+    cwd = Path.cwd().resolve(strict=True)
+    profile = profile_id(cfg)
+    with mobile_db() as db:
+        old = project_row(db, profile, str(cwd)) if db is not None else None
+        name = old["project"] if old else project_name(cwd, db, profile)
+    print(f"当前项目「{name}」 · 仅限 {str(cwd)!r} · 同步至 {cfg[0]}。")
+    start_hooks(old is None or bool(old["epoch"]))
+    if old is None:
+        print("将公开项目简称，同步最终回答和电脑输入（每轮最多 4000 字，可能实时上传）。")
+        print("手机可按需查找标题和提问预览、读取历史问答，包括以前未上传或已从云端删除的输入。")
+        print("允许手机追问和追加，继承原会话权限，可能产生费用、写文件、执行命令或联网。")
+        print("原会话可能具有完全访问权限或无需审批。服务器管理员和收件箱读者能查看同步内容。")
+        print("请核对目录、服务器、MCP 和 Hook。勿在此目录输入密钥或其他敏感信息。")
+        if input("确认开启以上全部权限并启动？[y/N]  ").strip().lower() != "y":
+            print("已取消，未授权或启动。")
+            return
+    else:
+        print("沿用已有授权，保留原绑定、验证码和各项开关。")
+    with os.fdopen(
+        os.open(
+            config_file().with_name("start.lock"), os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600
+        ),
+        "r+b",
+    ) as fp:
+        try:
+            fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise AgentNoteError("另一个终端正在启动，请稍后重试。") from None
+        require(configuration() == cfg, "发送端配置已变化，请重新核对。")
+        version = check_start()
+        if old is None:
+            require(version.startswith("0.7."), "按需读取历史需要 v0.7 云端。")
+            require(
+                post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
+                "服务器不支持继承电脑权限，请先升级。",
+            )
+        ensure_bridge()
+        if old is None:
+            authorize_start(cfg, cwd, name)
+        else:
+            require(
+                configuration() == cfg and grant(cfg, str(cwd)) == old,
+                "项目或账户已更改，请核对后重试。",
+            )
+        require(Path.cwd().resolve(strict=True) == cwd, "目录已变化，请重新启动。")
+    sys.stdout.flush()
+    os.execvp("codex", ["codex", "--remote", "unix://", "-C", str(cwd)])
 
 
 def main():
-    os.umask(0o077)
     parser = argparse.ArgumentParser(description="AgentNote 发送端")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("start", help="在当前项目启动手机桥接和 Codex")
     for cmd in ("configure", "pair", "register", "status"):
         commands.add_parser(cmd)
     commands.add_parser("hooks").add_argument(
@@ -1329,13 +1898,22 @@ def main():
     ).add_mutually_exclusive_group()
     options.add_argument("--once", action="store_true", help="最多处理一次领取请求后退出")
     options.add_argument("--check", action="store_true", help="检查 daemon、服务与配置，不领取消息")
+    options.add_argument("--status", action="store_true", help="检查本机桥接运行状态")
+    options.add_argument("--stop", action="store_true", help="请求本机后台桥接退出")
+    options.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.command == "start":
+        return start()
+    os.umask(0o077)
     if args.command in ("configure", "pair"):
         configure(args.command == "pair")
     elif args.command == "mobile":
         mobile_project(args)
     elif args.command == "bridge":
-        bridge(args.once, args.check)
+        if args.status or args.stop:
+            bridge_control(args.stop)
+        else:
+            bridge(args.once, args.check, background=args.background)
     elif args.command == "register":
         register()
     elif args.command == "hooks":

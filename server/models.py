@@ -119,6 +119,27 @@ class Receipt(Strict):
     steerable: Flag = False
 
 
+class TrackedTask(Strict):
+    kind: Literal["reply", "desktop"]
+    id: UUID4
+    session: Session
+    project: Project
+    state: Literal["running", "approval"] | None = None
+
+
+class Heartbeat(Strict):
+    action: Literal["heartbeat"]
+    source: Source
+    tasks: list[TrackedTask] = Field(min_length=1, max_length=100)
+    probe: Flag = False
+
+    @model_validator(mode="after")
+    def unique(self):
+        if len({item.id for item in self.tasks}) != len(self.tasks):
+            raise ValueError("请勿重复提交任务")
+        return self
+
+
 class Policy(Strict):
     action: Literal["policy"]
     source: Source | None = None

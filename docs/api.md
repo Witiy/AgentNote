@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.7.1"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.7.2"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -93,8 +93,14 @@
 
 - 手机向 `POST /api/preferences` 提交 `{"action":"organize","id":"目录项的消息 UUID","title":"新名称"}`。服务器根据实际消息或有效的首轮临时目录项确定账户内的设备、项目和对话。消息已清理或不属于当前账户时返回 404。
 - 每次只改一项。可选字段为 `title`（去掉首尾空白后最多 48 个可打印字符，空字符串恢复默认）、`pinned`（对话置顶）、`project_pinned`（项目置顶）、`prompt_sync`（允许接收本机已授权的电脑输入）。后三项为布尔值。项目设置仅适用于同一台电脑的这个项目。目录项和 `conversation` 都包含这些布尔值、`custom_title`（默认空字符串）以及本机最近上报的 `prompt_allowed`（默认 false）。客户端可按置顶标记分组展示。
-- `task` 是最近任务的显示状态。手机追问依次为 `queued`、`received`、`running`，终态为 `completed`、`failed` 或 `expired`。电脑端开始和中断分别显示 `running` 和 `failed`，收到最终回答显示 `completed`。等待权限审批显示 `approval`。运行或审批超过 10 分钟没有新状态则显示 `unknown`，请在电脑端核对。显示状态不改变原有追问的有效期，也不会自动重试或批准操作。
-- 电脑端可向 `POST /api/messages` 提交 `action=activity`，包含该轮最终回答的 UUID v4 `id`、`project`、`session`、`source`、`prompt_allowed`、`state`（`running` 或 `interrupted`），可携带 Unix 秒数 `started_at`。活动不生成消息或新的回复目标。v0.6.1 支持在获准的运行事件里附带本轮输入，首轮可在目录显示 `temporary=true`、`count=0` 的「新对话」，使用本轮 `id`。没有输入时仍只显示已有对话。电脑端运行或等待审批期间不能新建竞争的追问，已在运行的手机任务仍按原有规则处理补充说明。
+- `task` 是最近任务的显示状态。手机追问依次为 `queued`、`received`、`running`，终态为 `completed`、`failed` 或 `expired`。电脑端开始和中断分别显示 `running` 和 `failed`，收到最终回答显示 `completed`。等待权限审批显示 `approval`。未收到心跳的回合超过 10 分钟没有新状态则显示 `unknown`。已收到过心跳的回合连续 180 秒失去更新显示 `disconnected`。请在电脑端核对。
+- 电脑端可向 `POST /api/messages` 提交 `action=activity`，包含该轮最终回答的 UUID v4 `id`、`project`、`session`、`source`、`prompt_allowed`、`state`（`running` 或 `interrupted`），可携带 Unix 秒数 `started_at`。活动不生成消息或新的回复目标。v0.6.1 支持在获准的运行事件里附带本轮输入，首轮可在目录显示 `temporary=true`、`count=0` 的「新对话」，使用本轮 `id`。从 v0.7.2 开始，无输入的新对话可在首个有效心跳后展示。电脑端运行或等待审批期间不能新建竞争的追问，已在运行的手机任务仍按原有规则处理补充说明。
+
+### v0.7.2 长任务状态
+
+- `POST /api/messages` 的 `policy` 返回 `supports_heartbeat: true` 表示支持跟踪。发送端提交 `action=heartbeat`、`source` 和 `tasks`，最多 100 项，仍需符合请求体大小限制。每项包含 `kind`、`id`、`session`、`project`。手机任务用 `reply` 和已领取任务编号，电脑任务用 `desktop` 和同轮 Stop 编号。每分钟核对实际运行状态后提交 `state=running` 或 `approval`。不发送输入、回答、原始路径或 Codex 会话编号。
+- 返回的 `active` 列出已核实的任务编号。指定 `probe=true` 时不续期，另返回仍可确认的 `received` 编号和已完成任务的 `result_ids` 映射。恢复前核对原任务及绑定，不重发输入。运行中追问连续 24 小时无更新会过期。心跳不延长原消息和输入的保留期。
+- 收件箱返回 `server_now` 用于校准手机时钟。目录和对话按需提供 Unix 秒数 `started_at`、`last_heartbeat`、`approval_at`，以及结束后的 `duration_seconds`。无可靠时间时字段可为空。计时无需额外轮询。
 
 ### v0.6 电脑端输入同步
 

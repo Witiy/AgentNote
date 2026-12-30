@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -170,6 +171,52 @@ class Manager:
                     data is not None and release.digest(data) == hashes[key],
                     f"客户端文件与受管版本不一致 {key}，请先核对修改。",
                 )
+            return target
+
+    def shortcut(self):
+        """The 0.7.1 updater installs these tools but runs its own (old) launcher()."""
+        shortcut = self.command.with_name("anc")
+        script = (
+            f'#!/bin/sh\n# AgentNote client v1\nexec {shlex.quote(str(self.command))} start "$@"\n'
+        )
+        try:
+            self.command_check()
+            found = shutil.which("anc")
+            if found and Path(found).absolute() != shortcut:
+                raise FileExistsError
+            if os.path.lexists(shortcut):
+                data, mode = self.module.read(shortcut)
+                if data == script.encode() and mode == 0o700:
+                    return
+                raise FileExistsError
+            # Publish an already complete executable without ever replacing another command.
+            with tempfile.NamedTemporaryFile(dir=shortcut.parent) as tmp:
+                tmp.write(script.encode())
+                tmp.flush()
+                os.fchmod(tmp.fileno(), 0o700)
+                os.link(tmp.name, shortcut)
+            print(f"已创建 {shortcut}，以后可在项目目录运行。", flush=True)
+        except (OSError, RuntimeError):
+            print(f"未安装 anc，命令冲突或目录不可写。请用 {self.command} start。", flush=True)
+
+    def client_entry(self, action, *, stop=False):
+        require(self.role == "client", "此命令仅用于客户端。")
+        with lock(self.root):
+            require(not self.pending.exists(), "上次操作中断，请先核对并执行 rollback。")
+            current = self.current()
+            require(
+                current and release.version(current["version"]) >= (0, 7, 2),
+                "请先将客户端升级至 v0.7.2 或更高版本。",
+            )
+            target = self.installed_files(current["files"])
+            args = [target.python, "-IB", target.root / "manage.py", action]
+            if action == "start":
+                self.shortcut()
+            else:
+                args.append("--stop" if stop else "--status")
+            # Preserve the calling terminal, working directory and environment. The
+            # maintenance lock is close-on-exec, so it won't live as long as Codex.
+            os.execv(target.python, args)
 
     def change(self, source, action, yes=False, dry_run=False, sha=None):
         # Use exactly the bytes we validated, even if the local checkout changes mid-flight.
@@ -250,6 +297,8 @@ class Manager:
             self.pending.unlink(missing_ok=True)
         print(f"已安装 v{number} · {self.command} status")
         if self.role == "client":
+            if release.version(number) >= (0, 7, 2):
+                self.shortcut()
             print("请重新打开 Codex，在 /hooks 核对原来的通知规则。")
 
     def rollback(self, yes=False):
@@ -308,6 +357,11 @@ def main():
     parser.add_argument("role", choices=["server", "client"])
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status").add_argument("--offline", action="store_true")
+    commands.add_parser("start", help="在当前项目启动手机桥接和 Codex（仅客户端）")
+    bridge = commands.add_parser("bridge", help="检查或停止后台桥接（仅客户端）")
+    control = bridge.add_mutually_exclusive_group(required=True)
+    control.add_argument("--status", action="store_true")
+    control.add_argument("--stop", action="store_true")
     commands.add_parser("init", help="登记已安装的同版程序")
     for name in ("migrate", "update", "rollback"):
         command = commands.add_parser(name)
@@ -317,7 +371,8 @@ def main():
             command.add_argument("--source", type=Path, help="可信的本地发布目录")
     args = parser.parse_args()
     require(sys.version_info >= (3, 11), "请使用 Python 3.11 或更高版本。")
-    os.umask(0o077)
+    if args.action not in ("start", "bridge"):
+        os.umask(0o077)
     require(
         (args.role == "server") == (os.getuid() == 0),
         "服务端请使用 root，客户端请使用 Codex 账号。",
@@ -325,7 +380,9 @@ def main():
     if args.role == "server":
         os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
     mgr = Manager(args.role)
-    if args.action == "status":
+    if args.action in ("start", "bridge"):
+        mgr.client_entry(args.action, stop=getattr(args, "stop", False))
+    elif args.action == "status":
         mgr.status(args.offline)
     elif args.action == "init":
         mgr.change(release.ROOT, "init")

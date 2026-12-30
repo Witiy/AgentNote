@@ -1668,6 +1668,7 @@ main:has(#inbox.chatting:not([hidden])) {
 }
 .author {
   font-size: 14px;
+  flex-wrap: wrap;
 }
 .author img {
   width: 25px;
@@ -1899,6 +1900,14 @@ main:has(#inbox.chatting:not([hidden])) {
   gap: 5px;
   color: #506760;
   flex-shrink: 0;
+  white-space: nowrap;
+}
+.task-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.task-time:empty {
+  display: none;
 }
 .task-status::before {
   content: '';
@@ -1918,7 +1927,8 @@ main:has(#inbox.chatting:not([hidden])) {
 .task-status[data-state='running']::before {
   box-shadow: 0 0 0 3px #e0eef9;
 }
-.task-status[data-state='approval'] {
+.task-status[data-state='approval'],
+.task-status[data-state='disconnected'] {
   color: #935400;
 }
 .task-status[data-state='approval']::before {
@@ -1932,7 +1942,17 @@ main:has(#inbox.chatting:not([hidden])) {
   flex-basis: 100%;
   margin: 4px 0 0 36px;
   align-items: center;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+@media (max-width: 375px) {
+  #threadBar #threadMeta {
+    margin-left: 0;
+    column-gap: 8px;
+  }
+  .session-foot {
+    gap: 6px;
+  }
 }
 #threadMeta:not(:has(.permission-mode, .task-status)) {
   display: none;

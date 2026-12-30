@@ -231,6 +231,15 @@ def mobile_db(create=False):
                 epoch TEXT REFERENCES prompt_grants(epoch) ON DELETE CASCADE,
                 session TEXT, turn TEXT, stamp INTEGER NOT NULL,
                 prompt TEXT, truncated INTEGER, PRIMARY KEY(epoch,session,turn))""")
+            # Only local identifiers. Neither queue can authorize a turn/start.
+            # Keep the four-column runs tombstone table usable after rollback.
+            db.execute("""CREATE TABLE IF NOT EXISTS tracking (
+                id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL REFERENCES projects(scope) ON DELETE CASCADE,
+                parent TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS desktop_runs (
+                session TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES projects(scope) ON DELETE CASCADE,
+                thread TEXT NOT NULL, turn TEXT NOT NULL, mid TEXT NOT NULL, started INTEGER NOT NULL)""")
             stale = (int(time.time()) - 3600,)
             if db.execute("SELECT 1 FROM prompt_turns WHERE stamp<=? LIMIT 1", stale).fetchone():
                 db.execute("DELETE FROM prompt_turns WHERE stamp<=?", stale)
@@ -297,7 +306,7 @@ def remember_turn(project, mid, thread, turn, *, replyable):
         )
 
 
-def bindings(cfg):
+def bindings(cfg, *, session=None):
     with mobile_db() as db:
         if db is None:
             return {}
@@ -305,7 +314,8 @@ def bindings(cfg):
             """SELECT * FROM bindings JOIN projects USING(scope)
                     LEFT JOIN inherited_grants USING(scope)
                     WHERE profile=? AND reply=1 AND updated>=?
+                    AND (? IS NULL OR session=?)
                     ORDER BY updated DESC LIMIT 100""",
-            (profile_id(cfg), int(time.time()) - 30 * 86400),
+            (profile_id(cfg), int(time.time()) - 30 * 86400, session, session),
         )
         return {r["session"]: r for r in rows}

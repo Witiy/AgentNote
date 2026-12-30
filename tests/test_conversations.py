@@ -610,6 +610,223 @@ class Conversations(AccountFixture):
         self.assertFalse(new["prompt_allowed"])
         self.assertEqual(new["task"], "completed")
 
+    def beat(self, *tasks, token=None, source="demo", probe=False, status=200):
+        return self.post(
+            AGENT,
+            token or self.agent,
+            dict(action="heartbeat", source=source, tasks=list(tasks), probe=probe),
+            status,
+        )
+
+    def test_long_reply_heartbeat_recovery_and_final_timing(self):
+        t = self.package.now()
+        with patch.object(self.package, "now", return_value=t) as clock:
+            mid = self.post(AGENT, self.agent, answer())["id"]
+            jid = self.ask(mid)["id"]
+            task = dict(id=jid, kind="reply", session=SESSION, project="Study")
+            self.assertEqual(
+                self.beat(task, probe=True), dict(active=[], received=[], result_ids={})
+            )
+            self.assertEqual(self.claim()["id"], jid)
+            self.assertEqual(self.beat(task, probe=True)["received"], [jid])
+            self.assertFalse(self.beat(task)["active"])
+            self.assertIsNone(self.catalog()[0]["started_at"])
+            clock.return_value = t + 4
+            receipt = dict(action="receipt", status="running", id=jid, steerable=True)
+            self.post(AGENT, self.agent, receipt)
+            clock.return_value = t + 1200
+            self.assertEqual(self.catalog()[0]["task"], "unknown")
+            self.assertEqual(self.beat(task), dict(active=[jid]))
+            self.post(AGENT, self.agent, receipt)
+            (row,) = self.catalog()
+            self.assertEqual(row["task"], "running")
+            self.assertEqual(row["started_at"], t + 4)
+            self.assertEqual(row["last_heartbeat"], t + 1200)
+            self.assertIsNone(row["duration_seconds"])
+            self.assertEqual(self.chat(row)["server_now"], t + 1200)
+            self.assertTrue(self.note(mid)["followup"]["steerable"])
+            clock.return_value = t + 1380
+            self.assertEqual(self.beat(task, probe=True)["active"], [jid])
+            self.assertEqual(self.catalog()[0]["task"], "disconnected")
+            job = self.note(mid)["followup"]
+            self.assertEqual((job["status"], job["task"]), ("running", "disconnected"))
+            self.assertFalse(job["steerable"])
+            self.assertIsNone(self.claim())
+            self.post(
+                respond(mid),
+                self.phone,
+                dict(action="steer", id=uid(), running_id=jid, text="too late"),
+                409,
+            )
+            # Heartbeats extend the idle window but never the original start.
+            clock.return_value = t + 86430
+            self.assertEqual(self.beat(dict(task, state="approval"))["active"], [jid])
+            active = self.catalog()[0]
+            self.assertEqual((active["task"], active["approval_at"]), ("approval", t + 86430))
+            clock.return_value = t + 86460
+            self.beat(dict(task, state="running"))
+            self.assertTrue(self.note(mid)["followup"]["steerable"])
+            clock.return_value = t + 86470
+            final = answer(job_id=jid)
+            self.post(AGENT, self.agent, final)
+            clock.return_value = t + 87000
+            self.post(AGENT, self.agent, final)
+            self.assertFalse(self.beat(task)["active"])
+            self.assertEqual(
+                self.beat(task, probe=True),
+                dict(active=[], received=[], result_ids={jid: final["id"]}),
+            )
+            self.assertFalse(self.beat(task, probe=True, token=self.other)["result_ids"])
+            (done,) = self.catalog()
+            self.assertEqual(done["task"], "completed")
+            latest, first = self.chat(done)["items"]
+            for entry in (done, latest, first["followup"]):
+                self.assertEqual(entry["started_at"], t + 4)
+                self.assertEqual(entry["last_heartbeat"], t + 86460)
+                self.assertEqual(entry["duration_seconds"], 86466)
+            self.post(AGENT, self.agent, answer())
+            self.assertFalse(self.beat(task, probe=True)["result_ids"])
+
+    def test_desktop_heartbeat_preserves_approval_but_not_preview(self):
+        t = self.package.now()
+        with patch.object(self.package, "now", return_value=t) as clock:
+            event = self.desktop(started_at=t)
+            task = dict(id=event["id"], kind="desktop", session=SESSION, project="Study")
+            self.post(AGENT, self.agent, event)
+            clock.return_value = t + 15
+            self.post(AGENT, self.agent, message("permission", session=SESSION, project="Study"))
+            clock.return_value = t + 590
+            self.assertEqual(self.beat(task)["active"], [event["id"]])
+            (row,) = self.catalog()
+            self.assertEqual(self.chat(row)["pending_input"]["created_at"], t)
+            clock.return_value = t + 605
+            self.beat(dict(task, state="approval"))
+            current = self.chat(row)
+            self.assertIsNone(current["pending_input"])
+            self.assertEqual(current["conversation"]["task"], "approval")
+            self.assertEqual(current["conversation"]["approval_at"], t + 15)
+            self.assertNotIn(event["desktop_prompt"], str(current))
+            with self.package.connect() as db:
+                self.assertIsNone(
+                    db.execute(
+                        "SELECT desktop_prompt FROM an_activity WHERE mid=?",
+                        (event["id"],),
+                    ).fetchone()[0]
+                )
+            self.beat(dict(task, state="running"))
+            self.assertEqual(self.catalog()[0]["task"], "running")
+            self.assertIsNone(self.catalog()[0]["approval_at"])
+            clock.return_value = t + 800
+            self.assertEqual(self.catalog()[0]["task"], "disconnected")
+            self.beat(task)
+            clock.return_value = t + 910
+            self.post(AGENT, self.agent, answer(id=event["id"]))
+            (done,) = self.catalog()
+            self.assertEqual(done["task"], "completed")
+            self.assertEqual(done["duration_seconds"], 910)
+            self.assertEqual(self.chat(done)["items"][0]["last_heartbeat"], t + 800)
+            self.assertFalse(self.beat(task)["active"])
+
+    def test_metadata_only_tracking_scope_and_interrupt(self):
+        t = self.package.now()
+        with patch.object(self.package, "now", return_value=t) as clock:
+            event = self.desktop(prompt_allowed=False, started_at=t)
+            del event["desktop_prompt"], event["prompt_truncated"]
+            mid = event["id"]
+            task = dict(id=mid, kind="desktop", session=SESSION, project="Study")
+            caps = self.post(
+                AGENT, self.agent, dict(action="policy", source="demo", project="Study")
+            )
+            self.assertTrue(caps["supports_heartbeat"])
+            self.post(AGENT, self.agent, event)
+            self.beat(task, token=self.phone, status=401)
+            self.beat(task, task, status=422)
+            self.beat(dict(task, text="secret"), status=422)
+            self.beat(dict(task, state="failed"), status=422)
+            self.assertFalse(self.beat(task, token=self.other)["active"])
+            self.assertFalse(self.beat(task, token=self.original)["active"])
+            for change in (
+                dict(project="Other"),
+                dict(session="x" * 32),
+                dict(id=uid()),
+                dict(kind="reply"),
+            ):
+                self.assertFalse(self.beat(dict(task, **change))["active"])
+            self.assertFalse(self.catalog())
+            clock.return_value = t + 45
+            self.beat(task)
+            (row,) = self.catalog()
+            self.assertTrue(row["temporary"])
+            self.assertFalse(self.chat(row)["pending_input"])
+            self.assertFalse(self.inbox(self.phone))
+            clock.return_value = t + 650
+            self.beat(task)
+            with patch.object(self.package.database, "now", return_value=t + 650):
+                self.package.database.cleanup()
+            self.assertEqual(self.catalog()[0]["task"], "running")
+            clock.return_value = t + 704
+            self.post(AGENT, self.agent, dict(event, state="interrupted"))
+            self.assertFalse(self.beat(task)["active"])
+            (stopped,) = self.catalog()
+            self.assertEqual((stopped["task"], stopped["duration_seconds"]), ("failed", 704))
+            self.post(AGENT, self.original, event | {"started_at": t + 704})
+            self.assertFalse(self.beat(task, token=self.original, source="other")["active"])
+            self.assertEqual(self.beat(task, token=self.original)["active"], [mid])
+            self.post(AGENT, self.original, answer(id=mid))
+
+    def test_heartbeat_never_extends_parent_retention_or_creates_reply(self):
+        t = self.package.now()
+        self.post(PHONE, self.phone, dict(self.prefs(), action="mobile", retention=1))
+        with patch.object(self.package, "now", return_value=t - 86350) as clock:
+            parent = self.post(AGENT, self.agent, answer())["id"]
+            clock.return_value = t
+            event = self.desktop(started_at=t)
+            task = dict(id=event["id"], kind="desktop", session=SESSION, project="Study")
+            self.post(AGENT, self.agent, event)
+            self.beat(task)
+            self.assertFalse(self.note(parent)["can_reply"])
+            clock.return_value = t + 60
+            self.beat(task)
+            with patch.object(self.package.database, "now", return_value=t + 60):
+                self.package.database.cleanup()
+            (current,) = self.catalog()
+            self.assertEqual((current["id"], current["task"]), (event["id"], "running"))
+            self.assertFalse(self.chat(current)["items"])
+            self.post(PHONE, self.phone, dict(action="organize", id=current["id"], title="测试"))
+            self.assertEqual(self.catalog()[0]["title"], "测试")
+            self.assertFalse(self.inbox(self.phone))
+            self.assertIsNone(self.claim())
+            clock.return_value = t + 86400
+            self.assertFalse(self.beat(task)["active"])
+            self.assertFalse(self.catalog())
+
+    def test_distinct_sessions_claim_and_probe_permissions(self):
+        others = "b" * 32
+        jobs = []
+        for session in (SESSION, others):
+            mid = self.post(AGENT, self.agent, answer(session=session))["id"]
+            jobs.append(
+                dict(kind="reply", id=self.ask(mid)["id"], session=session, project="Study")
+            )
+        request = dict(action="claim", sessions=[SESSION, others])
+        with ThreadPoolExecutor(2) as pool:
+            received = list(
+                pool.map(lambda _: self.post(AGENT, self.agent, request)["job"]["id"], range(2))
+            )
+        self.assertCountEqual(received, [j["id"] for j in jobs])
+        for jid in received:
+            self.post(AGENT, self.agent, dict(action="receipt", id=jid, status="running"))
+        self.assertFalse(self.post(AGENT, self.agent, request)["job"])
+        self.assertCountEqual(self.beat(*jobs)["active"], received)
+        self.assertFalse(self.beat(*jobs, token=self.other, probe=True)["active"])
+        self.assertFalse(self.beat(dict(jobs[0], session=others))["active"])
+        self.post(AGENT, self.agent, message("permission", session=SESSION, project="Study"))
+        states = {r["session"]: r["task"] for r in self.catalog()}
+        self.assertEqual(states, {SESSION: "approval", others: "running"})
+        self.post(PHONE, self.phone, dict(self.prefs(), action="mobile", reply=False))
+        self.assertFalse(self.beat(*jobs, probe=True)["active"])
+        self.assertFalse(self.beat(*jobs)["active"])
+
     def test_atomic_claim_and_result_scope(self):
         orig = answer()
         mid = self.post(AGENT, self.agent, orig)["id"]
@@ -830,6 +1047,10 @@ class Conversations(AccountFixture):
             for table in ("an_notes", "an_jobs"):
                 row = db.execute(f"SELECT mid,permission_mode FROM {table}").fetchone()
                 self.assertEqual(row, ("note", "readonly"))
+                self.assertEqual(
+                    db.execute(f"SELECT started_at,last_heartbeat FROM {table}").fetchone(),
+                    (None, None),
+                )
 
     def test_same_name_and_late_notification(self):
         a, b = answer(), answer(session="b" * 32)

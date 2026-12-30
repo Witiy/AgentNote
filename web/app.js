@@ -860,13 +860,26 @@ function conversationInput(item, tools, root, steering) {
     await sync();
   };
 }
+function receiptLabel(entry) {
+  const task = entry.task || entry.status;
+  const label = states[task] || taskLabels[task] || '未知状态';
+  const duration = finishedTime(task, entry.duration_seconds);
+  return duration ? label + ' · ' + duration : label;
+}
+// A heartbeat alone changes neither the answer nor the available controls.
+// Preserve selection, expanded code and any text currently being composed.
+function visibleFollowup(step) {
+  if (!step) return null;
+  const { last_heartbeat, ...visible } = step;
+  return visible;
+}
 function receipt(entry, steering) {
   const container = element('div', 'answer response', '');
   container.append(
     element('b', '', steering ? '你的补充' : '你的追问'),
     document.createTextNode(entry.text),
   );
-  const status = element('div', 'receipt ' + entry.status, states[entry.status] || entry.status);
+  const status = element('div', 'receipt ' + entry.status, receiptLabel(entry));
   status.setAttribute('role', 'status');
   if (entry.error) status.append(document.createTextNode(' · ' + entry.error));
   container.append(status);
@@ -1063,6 +1076,7 @@ const taskLabels = {
   received: '已接收',
   running: '运行中',
   approval: '等待审批',
+  disconnected: '已失联',
   completed: '已完成',
   failed: '失败',
   expired: '已过期',
@@ -1075,12 +1089,69 @@ function taskState(row) {
   const state = row?.task || row?.state;
   return Object.hasOwn(taskLabels, state) ? state : 'unknown';
 }
+// Use the same server clock as the activity records, even when the phone's
+// clock is wrong. Never derive elapsed time from message order or polling count.
+let taskClock = null;
+function elapsed(seconds) {
+  if (seconds < 60) return seconds + ' 秒';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return minutes + ' 分 ' + (seconds % 60) + ' 秒';
+  return Math.floor(minutes / 60) + ' 小时 ' + (minutes % 60) + ' 分';
+}
+function finishedTime(state, seconds) {
+  if (state !== 'completed' && state !== 'failed') return '';
+  return Number.isSafeInteger(seconds) && seconds >= 0 ? '用时 ' + elapsed(seconds) : '';
+}
+function tickTask(badge) {
+  const { task, since } = badge.dataset;
+  // A lost connection to the server says nothing about the computer.
+  const state = !$('offline').hidden && task !== 'disconnected' ? 'unknown' : task;
+  if (badge.dataset.state !== state) {
+    badge.dataset.state = state;
+    badge.firstElementChild.textContent = taskLabels[state];
+  }
+  const age =
+    taskClock === null ? -1 : Math.round(taskClock + performance.now() / 1000) - Number(since);
+  const value =
+    state === 'unknown' || age < 0 ? '' : elapsed(age) + (state === 'disconnected' ? '前更新' : '');
+  const time = badge.lastElementChild;
+  if (time.textContent !== value) time.textContent = value;
+}
+function tickTasks() {
+  if (document.hidden || $('inbox').hidden) return;
+  const root = thread?.chat ? $('threadTask') : directory && catalog ? $('directory') : null;
+  if (root) root.querySelectorAll('.task-status[data-task]').forEach(tickTask);
+}
+// One local ticker for the visible view. Never re-render messages, the
+// directory or the composer on a tick, and leave network polling unchanged.
+setInterval(tickTasks, 1000);
 function taskBadge(row) {
   const state = taskState(row);
-  const badge = element('span', 'task-status', taskLabels[state]);
+  const badge = element('span', 'task-status', '');
   badge.dataset.state = state;
   badge.title = 'Codex 当前回合状态';
-  badge.setAttribute('aria-label', '回合状态 · ' + taskLabels[state]);
+  const label = element('span', '', taskLabels[state]);
+  badge.append(label);
+  const since =
+    state === 'approval'
+      ? row.approval_at
+      : state === 'disconnected'
+        ? row.last_heartbeat
+        : state === 'running'
+          ? row.started_at
+          : null;
+  if (Number.isSafeInteger(since) && since > 0) {
+    badge.dataset.task = state;
+    badge.dataset.since = since;
+    const time = element('span', 'task-time', '');
+    time.setAttribute('role', 'timer');
+    time.setAttribute('aria-live', 'off');
+    badge.append(time);
+    tickTask(badge);
+  } else {
+    const duration = finishedTime(state, row?.duration_seconds);
+    if (duration) badge.append(element('span', 'task-time', duration));
+  }
   return badge;
 }
 function withActions(node, row, project = false) {
@@ -2121,6 +2192,8 @@ function chatTurn(item) {
     mark.alt = '';
     mark.src = '/icon.svg';
     header.append(mark, element('b', '', 'Codex'), element('time', '', time));
+    const duration = finishedTime('completed', item.duration_seconds);
+    if (duration) header.append(element('span', 'task-time', duration));
     if (item.history) header.append(element('span', 'source-history', '历史同步'));
     if (item.archived) header.append(element('span', '', '已归档'));
     const content = item.full_text || item.body;
@@ -2148,7 +2221,7 @@ function chatTurn(item) {
     user.append(element('div', '', entry.text));
     const line = element('div', 'user-status ' + entry.status, stamp(entry.created_at));
     if (entry.status === 'completed') line.append(icon('check'));
-    else line.append(document.createTextNode(' · ' + (states[entry.status] || '未知状态')));
+    else line.append(document.createTextNode(' · ' + receiptLabel(entry)));
     if (entry.error) line.append(document.createTextNode(' · ' + entry.error));
     block.append(user, line);
   }
@@ -2169,9 +2242,12 @@ const seenInChat = new IntersectionObserver(
 function chatComposer(latest) {
   const root = $('composer');
   const step = latest?.followup;
-  const steering = step?.status === 'running' && step.steerable;
   const task = taskState(thread.info);
-  const busy = task === 'approval' || liveStates.has(task);
+  const uncertain =
+    task === 'disconnected' ||
+    (task === 'unknown' && (step?.status === 'running' || thread.info?.started_at));
+  const steering = !uncertain && step?.status === 'running' && step.steerable;
+  const busy = uncertain || task === 'approval' || liveStates.has(task);
   const allowed =
     latest && permissionMode(latest) && (steering || (!busy && !step && latest.can_reply));
   const next = JSON.stringify([
@@ -2188,8 +2264,9 @@ function chatComposer(latest) {
   if (allowed) {
     conversationInput(latest, null, root, steering);
   } else {
-    const message =
-      task === 'approval'
+    const message = uncertain
+      ? '暂时无法确认进度，请在电脑端核对。'
+      : task === 'approval'
         ? '等待电脑端审批，请在原会话中确认。'
         : busy && !step
           ? 'Codex 正在处理本轮输入。'
@@ -2227,8 +2304,17 @@ function drawChat(prepend = false) {
       .join(' / ');
   }
   const task = taskState(current.info);
-  if ($('threadTask').firstChild?.dataset.state !== task)
+  const timing = JSON.stringify([
+    task,
+    current.info?.started_at,
+    current.info?.approval_at,
+    current.info?.duration_seconds,
+    task === 'disconnected' && current.info.last_heartbeat,
+  ]);
+  if (!$('threadTask').firstChild || current.timing !== timing) {
+    current.timing = timing;
     $('threadTask').replaceChildren(taskBadge(current.info));
+  }
   const nearEnd = document.documentElement.scrollHeight - window.innerHeight - window.scrollY < 145;
   const latest = items.find((i) => i.category === 'stop' && !i.history);
   // The pending input shares its ID with the final answer. It is never a
@@ -2262,9 +2348,10 @@ function drawChat(prepend = false) {
     let n = nodes.get(item.id);
     const signature = JSON.stringify([
       item.category,
+      item.duration_seconds,
       item.history,
       item.history && item.full_text,
-      item.followup,
+      visibleFollowup(item.followup),
       item.desktop_prompt,
       item.prompt_truncated,
       item.can_reply,
@@ -2292,7 +2379,9 @@ function drawChat(prepend = false) {
   $('empty').querySelector('p').textContent = current.info?.temporary
     ? task === 'failed'
       ? '本轮已中断，没有生成回答。'
-      : '正在等待本轮回答。'
+      : task === 'disconnected' || task === 'unknown'
+        ? '尚未收到本轮回答。'
+        : '正在等待本轮回答。'
     : current.info?.stub
       ? '云端暂无记录。原电脑仍保留对话时，可在上方重新同步。'
       : '该对话的记录已清理或已过期。';
@@ -2402,7 +2491,7 @@ function render() {
       item.count,
       item.archived,
       item.received_at,
-      item.followup,
+      visibleFollowup(item.followup),
       item.can_reply,
       item.has_full,
       item.truncated,
@@ -2463,6 +2552,7 @@ function clearLogin() {
   projectKeys.clear();
   keyTransaction((store) => store.clear());
   token = '';
+  taskClock = null;
   revision++;
   sessionStorage.removeItem(storageKey);
   localStorage.removeItem(storageKey);
@@ -2527,6 +2617,9 @@ async function sync() {
           : '?catalog=1';
     const result = await api('inbox' + query);
     if (key !== revision) return;
+    taskClock = Number.isFinite(result.server_now)
+      ? result.server_now - performance.now() / 1000
+      : null;
     if (thread?.chat) {
       const resetHistory = thread.historyRevision !== result.history_revision;
       thread.historyRevision = result.history_revision;
@@ -2586,6 +2679,7 @@ async function sync() {
         hour12: false,
       }) + ' 更新';
     render();
+    tickTasks();
     if (!base && $('panel').hidden && !loadingPrefs) loadPreferences(true);
     return true;
   } catch (err) {
@@ -2596,7 +2690,10 @@ async function sync() {
     } else if (!$('intro').hidden) {
       token = '';
       show(err.status ? err.message : '连接失败，请确认服务地址与网络。');
-    } else $('offline').hidden = false;
+    } else {
+      $('offline').hidden = false;
+      tickTasks();
+    }
   } finally {
     if (syncInFlight === key) syncInFlight = 0;
   }

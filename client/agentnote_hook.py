@@ -118,6 +118,11 @@ def finish_prompt(project, session, turn):
         return saved
 
 
+def clear_observation(session, turn):
+    with mobile_db() as db:
+        db.execute("DELETE FROM desktop_runs WHERE session=? AND turn=?", (session, turn))
+
+
 def activity(cfg, project, event):
     # Submission and Stop share a message id, never a raw Codex identifier.
     # Only a server advertising live support may receive text before Stop.
@@ -128,6 +133,7 @@ def activity(cfg, project, event):
     session = session_key(project["scope"], thread)
     cancelled = event["hook_event_name"] == "Interrupt"
     if cancelled:
+        clear_observation(session, turn)
         finish_prompt(project, session, turn)
     with keep_alive(cfg[0]):
         policy = desktop_policy(cfg, project)
@@ -156,6 +162,15 @@ def activity(cfg, project, event):
             active = project_row(db, profile_id(cfg), project["cwd"])
             if configuration() != cfg or active != project:
                 return
+            if not cancelled and policy.get("supports_heartbeat") is True:
+                db.execute("DELETE FROM desktop_runs WHERE started<=?", (started - 30 * 86400,))
+                db.execute(
+                    """INSERT INTO desktop_runs VALUES(?,?,?,?,?,?)
+                       ON CONFLICT(session) DO UPDATE SET
+                       turn=excluded.turn,mid=excluded.mid,started=excluded.started
+                       WHERE desktop_runs.started<=excluded.started AND desktop_runs.turn!=excluded.turn""",
+                    (session, project["scope"], thread, turn, payload["id"], started),
+                )
             if project["epoch"] and not cancelled and policy.get("prompt_sync") is True:
                 text = event.get("prompt")
                 if (
@@ -331,6 +346,7 @@ def deliver(event, expected, testing=False):
                         "SELECT 1 FROM runs WHERE session=? AND turn=?", (session, turn)
                     ).fetchone():
                         return
+                clear_observation(session, turn)
                 return send_turn(
                     cfg, project, thread, turn, mid, event.get("last_assistant_message")
                 )

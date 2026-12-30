@@ -332,6 +332,117 @@ def check_widths(page):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
+def timing_smoke(page):
+    """Run a local clock a day ahead of the server and count actual inbox requests."""
+    fixture = Fixture()
+    errors = []
+    requests = []
+    scope = dict(device="owner", project="资料整理", session="x" * 24, source="电脑")
+    row = dict(
+        **scope,
+        id="turn",
+        task="running",
+        title="整理最新资料",
+        started_at=SECONDS - 12,
+        created_at=SECONDS,
+        pinned=False,
+        count=1,
+        unread=42,
+    )
+    job = dict(id="next", status="running", text="继续", created_at=SECONDS, steerable=True)
+    message = dict(
+        **scope,
+        id="turn",
+        category="stop",
+        body="本轮结果。\n\n" * 50,
+        created_at=SECONDS - 60,
+        duration_seconds=206,
+        read=True,
+        followup=job,
+    )
+    server_now = SECONDS
+    online = True
+
+    def serve(route):
+        if urlsplit(route.request.url).path != "/api/inbox":
+            return fixture.serve(route)
+        requests.append(route.request.url)
+        if not online:
+            return route.abort()
+        data = dict(server_now=server_now, items=[message], version="0.7.2")
+        if "chat=1" in route.request.url:
+            data.update(conversation=row)
+        else:
+            data.update(catalog=[row])
+        return route.fulfill(json=data)
+
+    page.set_default_timeout(6000)
+    page.on("pageerror", lambda err: errors.append(err))
+    page.route("**/*", serve)
+    page.add_init_script(MOCK_BROWSER + "sessionStorage.setItem('agentnote.phone','example')")
+    page.clock.install(time=NOW)
+    page.clock.pause_at((SECONDS + 86400) * 1000)
+    page.goto(ORIGIN)
+    recent = page.locator("#recentRows .task-time")
+    assert recent.inner_text() == "12 秒"
+    page.clock.run_for(2000)
+    assert recent.inner_text() == "14 秒" and len(requests) == 1
+    page.click("#deviceRows .device-row")
+    page.click("#projectRows .project-row")
+    assert page.inner_text("#sessionRows .task-time") == "14 秒"
+    check_widths(page)
+    server_now += 2
+    row["started_at"] = server_now - 4980
+    page.click("#sessionRows .session-row")
+    timer = page.locator("#threadTask .task-time")
+    assert timer.inner_text() == "1 小时 23 分"
+    assert page.inner_text(".author .task-time") == "用时 3 分 26 秒"
+    page.clock.run_for(32)  # Allow the initial scroll into the chat to settle.
+    check_widths(page)
+    page.fill("#composer textarea", "补充草稿")
+    page.evaluate("window.scrollTo(0, 120)")
+    answer = page.locator(".agent-text").element_handle()
+    server_now += 1
+    row["last_heartbeat"] = job["last_heartbeat"] = server_now
+    with page.expect_response(lambda r: "chat=1" in r.url):
+        page.clock.run_for(1000)
+    page.clock.run_for(1000)
+    assert len(requests) == 3
+    assert answer.evaluate("node => node.isConnected")
+    assert page.evaluate("scrollY === 120 && document.activeElement.matches('#composer textarea')")
+    assert page.input_value("#composer textarea") == "补充草稿"
+
+    def refresh(task, **timing):
+        row.update(task=task, **timing)
+        job.update(task=task, steerable=False)
+        page.click("#chatRefresh")
+        page.wait_for_selector(f'#threadTask .task-status[data-state="{task}"]')
+
+    refresh("approval", approval_at=server_now - 206)
+    assert timer.inner_text() == "3 分 26 秒"
+    online = False
+    page.click("#chatRefresh")
+    page.wait_for_selector("#offline")
+    assert "状态未知" in page.inner_text("#threadTask")
+    online = True
+    refresh("disconnected", last_heartbeat=server_now - 208)
+    assert timer.inner_text() == "3 分 28 秒前更新"
+    assert "Codex 处理中" not in page.inner_text("#cards")
+    check_widths(page)
+    refresh("unknown")
+    assert not timer.count()
+    job.update(status="failed", duration_seconds=61)
+    refresh("failed", duration_seconds=61)
+    assert timer.inner_text() == "用时 1 分 1 秒"
+    assert "用时 1 分 1 秒" in page.inner_text(".user-status")
+    page.clock.run_for(1000)
+    assert timer.inner_text() == "用时 1 分 1 秒"
+    refresh("completed", duration_seconds=None)
+    assert not timer.count()
+    assert not errors, errors
+    page.close()
+
+
 def directory_smoke(page, origin, tokens, http):
     """Two senders can have both the same project label and the same session ID."""
     code = post_api(
@@ -615,8 +726,10 @@ def organization_smoke(page, origin, tokens, http):
         body="请在设备上确认。",
     )
     refresh("approval")
+    assert "秒" in page.inner_text("#threadTask .task-time")
     send(**scope, **answer, id=turn, body="完成", full_text="第二轮结果", prompt_allowed=True)
     refresh("completed")
+    assert "用时" in page.inner_text("#threadTask .task-time")
     assert title == page.inner_text("#threadName")
     assert page.locator("#cards .desktop-prompt").count() == 1
     assert page.locator("#composer form.continue").count() == 1
@@ -672,7 +785,8 @@ def live_prompt_smoke(page, origin, tokens, http):
             prompt_truncated=False,
         )
 
-        send(turn, action="activity", state="running")
+        started = int(time.time()) - (206 if index == 1 else 0)
+        send(turn, action="activity", state="running", started_at=started)
         if previous is None:
             with page.expect_response(lambda r: "catalog=1" in r.url) as response:
                 page.click("#loginSubmit")
@@ -680,12 +794,14 @@ def live_prompt_smoke(page, origin, tokens, http):
             assert not listing["items"] and marker not in str(listing)
             assert listing["catalog"][0]["temporary"] is True
             page.wait_for_selector('#recentRows .task-status[data-state="running"]')
+            assert "3 分" in page.inner_text("#recentRows .task-time")
             with page.expect_response(lambda r: "chat=1" in r.url) as response:
                 page.click("#recentRows .session-row")
             detail = response.value.json()
             assert not detail["items"] and detail["pending_input"]["text"] == turn["desktop_prompt"]
         # Leave the idle chat open. A new desktop input must appear without a manual refresh.
         page.wait_for_selector('#threadBar .task-status[data-state="running"]')
+        assert "秒" in page.inner_text("#threadTask .task-time")
         if paused:
             assert marker not in page.inner_text("#cards") and not live.count()
         else:
@@ -708,6 +824,10 @@ def live_prompt_smoke(page, origin, tokens, http):
             page.click("#chatRefresh")
         page.wait_for_selector(f'article.turn[data-id="{mid}"] .agent-text')
         page.wait_for_selector('#threadBar .task-status[data-state="completed"]')
+        elapsed = page.inner_text("#threadTask .task-time")
+        assert elapsed.startswith("用时 ") and elapsed == page.inner_text(
+            f'article.turn[data-id="{mid}"] .author .task-time'
+        )
         assert not live.count()
         assert prompts.filter(has_text=marker).count() == (0 if paused else 1)
         assert prompts.count() == min(index, 2)
@@ -867,6 +987,7 @@ def conversation_smoke(page, origin, tokens, http):
     page.click("article:visible .history")
     page.wait_for_selector("#composer .continue textarea")
     page.wait_for_selector('#threadBar .task-status[data-state="running"]')
+    assert "秒" in page.inner_text("#threadTask .task-time")
     page.fill("#composer textarea", "补充要求")
     assert page.inner_text("#composer .continue .solid") == "按电脑权限补充"
     page.wait_for_selector("#composer .continue .solid:enabled")
@@ -880,6 +1001,7 @@ def conversation_smoke(page, origin, tokens, http):
     result = post("Project B", sid, job_id=job["id"], **INHERIT)
     page.click("#chatRefresh")
     page.wait_for_selector(f'article.turn[data-id="{result["id"]}"]')
+    assert "用时" in page.inner_text("#threadTask .task-time")
     assert page.locator("article.turn").evaluate_all("xs=>xs.map(x=>x.dataset.id)") == [
         start["id"],
         result["id"],
@@ -1195,6 +1317,7 @@ def main():
             )
             smoke(context.new_page(), args.screenshots)
             permission_smoke(context.new_page())
+            timing_smoke(browser.new_page(is_mobile=True, service_workers="block"))
             if args.conversations or all(
                 importlib.util.find_spec(name) for name in ("fastapi", "uvicorn", "pywebpush")
             ):
@@ -1204,7 +1327,7 @@ def main():
                 loopback(context.new_page(), history_smoke)
                 loopback(context.new_page())
                 print(
-                    "PASS loopback directory, pins, rename, live prompts, status, chat, pagination, "
+                    "PASS loopback directory, pins, rename, live prompts, timing, chat, pagination, "
                     "full text, steering, archive, invites and pairing"
                 )
         finally:

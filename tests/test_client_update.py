@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 import client_update as updater
+import manager
 
 SOURCE = Path(__file__).resolve().parents[1]
 discover = updater.installation
@@ -93,6 +94,63 @@ class ClientUpdateTests(unittest.TestCase):
         updater.rollback(self.backup)
         self.restored()
 
+    def test_first_start_after_old_updater_installed_new_tools(self):
+        # 0.7.1 only replaces the maintenance command and files during update.
+        mgr = manager.Manager("client")
+        meta = manager.release.describe(SOURCE)
+        with patch.object(updater, "probe"):
+            updater.apply(SOURCE, self.backup)
+        with manager.lock(mgr.root):
+            mgr.launcher(SOURCE, meta)
+            manager.store(mgr.state, {**meta, "role": "client"})
+        shortcut = mgr.command.with_name("anc")
+        self.assertFalse(shortcut.exists())
+        with (
+            patch.dict(os.environ, PATH=str(mgr.command.parent)),
+            patch.object(os, "execv") as launch,
+        ):
+            mgr.client_entry("start")
+            prefix = [self.python, "-IB", self.root / "manage.py"]
+            launch.assert_called_once_with(self.python, [*prefix, "start"])
+            self.assertEqual(shortcut.stat().st_mode & 0o777, 0o700)
+            self.assertNotIn(self.token, shortcut.read_text())
+            result = subprocess.run([shortcut, "--help"], capture_output=True, check=True)
+            self.assertIn(b" start ", result.stdout)
+            mgr.client_entry("bridge", stop=True)
+            launch.assert_called_with(self.python, [*prefix, "bridge", "--stop"])
+            mgr.pending.touch()
+            with self.assertRaisesRegex(RuntimeError, "中断"):
+                mgr.client_entry("start")
+            mgr.pending.unlink()
+            (self.root / "manage.py").write_text("modified")
+            with self.assertRaisesRegex(RuntimeError, "不一致"):
+                mgr.client_entry("start")
+            manager.store(mgr.state, {**meta, "role": "client", "version": "0.7.1"})
+            with self.assertRaisesRegex(RuntimeError, "升级"):
+                mgr.client_entry("start")
+            self.assertEqual(launch.call_count, 2)
+        self.unchanged()
+
+    def test_shortcut_never_replaces_or_shadows_an_existing_command(self):
+        mgr = manager.Manager("client")
+        mgr.command.parent.mkdir(mode=0o700)
+        shortcut = mgr.command.with_name("anc")
+        shortcut.write_bytes(b"unrelated")
+        mgr.shortcut()
+        self.assertEqual(shortcut.read_bytes(), b"unrelated")
+        shortcut.unlink()
+        shortcut.symlink_to(self.home / "missing")
+        mgr.shortcut()
+        self.assertTrue(shortcut.is_symlink())
+        other = self.home / "anc"
+        other.write_bytes(b"unrelated")
+        other.chmod(0o700)
+        shortcut.unlink()
+        with patch.dict(os.environ, PATH=str(self.home)):
+            mgr.shortcut()
+        self.assertFalse(shortcut.exists())
+        self.assertEqual(other.read_bytes(), b"unrelated")
+
     def test_school_configure_rotation_and_version_gate(self):
         with patch.object(updater, "probe"):
             updater.apply(SOURCE, self.backup)
@@ -102,7 +160,7 @@ import secrets, sys
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 import manage, agentnote_hook
-for version in ("0.3", "0.3.01", "0.3.1a", "0.3.2-dev", "0.8.0", "0.7.01", "0.6.01", "0.5.01", "0.4.01", 3, None, "0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1"):
+for version in ("0.3", "0.3.01", "0.3.1a", "0.3.2-dev", "0.8.0", "0.7.01", "0.6.01", "0.5.01", "0.4.01", 3, None, "0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1", "0.7.2"):
     previous = manage.configuration()
     token = "an_agent_" + secrets.token_urlsafe(32)
     responses = [(200, {"version": version}), (404, {})]
@@ -112,10 +170,10 @@ for version in ("0.3", "0.3.01", "0.3.1a", "0.3.2-dev", "0.8.0", "0.7.01", "0.6.
         try:
             manage.configure()
         except manage.AgentNoteError:
-            assert version not in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1")
+            assert version not in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1", "0.7.2")
             assert manage.configuration() == previous
         else:
-            assert version in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1")
+            assert version in ("0.2", "0.3.0", "0.3.42", "0.4.0", "0.4.17", "0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0", "0.7.1", "0.7.2")
             assert agentnote_hook.configuration()[1] == token
 """
         subprocess.run(
