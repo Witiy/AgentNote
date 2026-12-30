@@ -47,6 +47,24 @@ def cancel_queued(db, uid, mode=None, device=None):
         sql += " AND phone=?"
         params += (device,)
     db.execute(sql, params)
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='an_creates'"
+    ).fetchone():
+        where = {"agent": " AND device=?", "phone": " AND phone=?"}.get(mode, "")
+        db.execute(
+            """UPDATE an_creates SET status='failed',text=NULL,proof=NULL,error='账户或设备已停用，未发送。'
+               WHERE uid=? AND status IN ('queued','received')"""
+            + where,
+            params,
+        )
+        db.execute(
+            """UPDATE an_creates SET revoked=1 WHERE uid=? AND status='bound'
+            AND id IN (SELECT id FROM an_jobs WHERE uid=an_creates.uid AND status='received')"""
+            + where,
+            params,
+        )
+        if mode != "phone":
+            db.execute("DELETE FROM an_create_sources WHERE uid=?" + where, params)
     if "progress" in columns:
         # A disabled account or revoked device cannot leave a live preview
         # behind, or have it restored by a late completion after reactivation.

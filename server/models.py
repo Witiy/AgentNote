@@ -469,3 +469,89 @@ class Erase(Strict):
         if self.ids and len(set(self.ids)) != len(self.ids):
             raise ValueError("请勿重复选择")
         return self
+
+
+# The phone selects an advertised grant. It never supplies a path, a session,
+# a permission profile, an approval policy or arbitrary model configuration.
+Epoch = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+ModelID = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")]
+Effort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
+CreateAccess = Literal["readonly", "workspace"]
+
+
+class CreateProject(Strict):
+    project: Project
+    epoch: Epoch
+    access: CreateAccess
+    key_id: KeyID | None = None
+
+    @model_validator(mode="after")
+    def signed_workspace(self):
+        if self.access == "workspace" and not self.key_id:
+            raise ValueError("项目写入需要独立的项目签名")
+        return self
+
+
+class CreateModel(Strict):
+    model: ModelID
+    efforts: list[Effort] = Field(max_length=6)
+
+
+class CreateClaim(Strict):
+    action: Literal["create_claim"]
+    source: Source
+    projects: list[CreateProject] = Field(max_length=50)
+    models: list[CreateModel] = Field(default_factory=list, max_length=32)
+
+    @model_validator(mode="after")
+    def unique(self):
+        if (
+            len({p.project for p in self.projects}) != len(self.projects)
+            or len({m.model for m in self.models}) != len(self.models)
+            or any(len(set(m.efforts)) != len(m.efforts) for m in self.models)
+        ):
+            raise ValueError("请勿重复提交项目、模型或推理强度")
+        return self
+
+
+class ProjectTarget(Strict):
+    device: Device
+    source: Source
+    project: Project
+
+
+class ProjectPin(ProjectTarget):
+    action: Literal["project_pin"]
+    pinned: Flag
+
+
+class CreateRequest(ProjectTarget):
+    action: Literal["create"]
+    id: UUID4
+    epoch: Epoch
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    access: CreateAccess
+    model: ModelID | None = None
+    effort: Effort | None = None
+    proof: Proof | None = None
+
+    @model_validator(mode="after")
+    def choice(self):
+        if self.effort and not self.model:
+            raise ValueError("选择推理强度前请选择模型")
+        if self.access == "workspace" and not self.proof:
+            raise ValueError("写入需要签名")
+        return self
+
+
+class CreateStatus(Strict):
+    action: Literal["create_status"]
+    id: UUID4
+
+
+class CreateBind(Strict):
+    action: Literal["create_bind"]
+    id: UUID4
+    source: Source
+    epoch: Epoch
+    session: Session

@@ -52,16 +52,25 @@ class LauncherTests(unittest.TestCase):
         ):
             manage.start()
 
-    def test_upgrade_keeps_grants_with_history_on_both_servers(self):
+    def test_upgrade_keeps_grants_with_history_on_compatible_servers(self):
         self.launch()
         before = common.grant(self.cfg, str(self.cwd))
         with patch.object(manage, "daemon"), patch.object(manage, "LocalCodex"):
-            for number in ("0.7.3", "0.8.0"):
+            for number in ("0.7.3", "0.8.0", "0.8.2", "0.9.0", "0.9.42"):
                 with patch.object(
                     manage, "api", side_effect=[(200, {"version": number}), (404, {})]
                 ):
                     self.assertEqual(manage.bridge(check=True), number)
-            for number in ("0.6.1", "0.7.", "0.8.evil", "0.8.01", "0.9.0", "1.0.0", None):
+            for number in (
+                "0.6.1",
+                "0.7.",
+                "0.8.evil",
+                "0.8.01",
+                "0.9.01",
+                "0.10.0",
+                "1.0.0",
+                None,
+            ):
                 with patch.object(manage, "api", return_value=(200, {"version": number})):
                     with self.assertRaises(manage.AgentNoteError):
                         manage.bridge(check=True)

@@ -227,3 +227,24 @@ CREATE INDEX IF NOT EXISTS an_history_prompt_expiry ON an_history_turns(uid,prom
 CREATE TABLE IF NOT EXISTS an_history_erased(
  uid TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(uid,fingerprint));
 """
+
+
+# A new conversation is isolated from the session-based reply queue until the
+# desktop has durably recorded a fresh local thread. A v0.8 Bridge cannot claim it.
+CREATION = """
+CREATE TABLE IF NOT EXISTS an_create_sources(
+ uid TEXT NOT NULL, device TEXT NOT NULL, origin TEXT NOT NULL, stamp INTEGER NOT NULL,
+ grants TEXT NOT NULL, models TEXT NOT NULL, PRIMARY KEY(uid,device,origin));
+CREATE TABLE IF NOT EXISTS an_creates(
+ uid TEXT NOT NULL, id TEXT NOT NULL, device TEXT NOT NULL, origin TEXT NOT NULL,
+ project TEXT NOT NULL, phone TEXT NOT NULL, mid TEXT NOT NULL, fingerprint TEXT NOT NULL,
+ stamp INTEGER NOT NULL, epoch TEXT NOT NULL, access TEXT NOT NULL, key_id TEXT,
+ model TEXT, effort TEXT, proof TEXT, text TEXT, status TEXT NOT NULL, session TEXT,
+ error TEXT, revoked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(uid,id), UNIQUE(uid,mid));
+CREATE INDEX IF NOT EXISTS an_create_queue ON an_creates(uid,status,device,origin,stamp);
+CREATE INDEX IF NOT EXISTS an_create_recent ON an_creates(uid,stamp);
+CREATE INDEX IF NOT EXISTS an_received_jobs ON an_jobs(uid) WHERE status='received';
+CREATE TRIGGER IF NOT EXISTS an_remove_start AFTER DELETE ON an_notes BEGIN
+ DELETE FROM an_creates WHERE uid=OLD.uid AND mid=OLD.mid;
+END;
+"""

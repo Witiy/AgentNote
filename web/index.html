@@ -4,18 +4,18 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <meta name="theme-color" content="#f4f6f3" />
-    <title>AgentNote · 对话与收件箱</title>
+    <title>AgentNote · 对话</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/style.css?v=0.8.2" />
-    <script src="/app.js?v=0.8.2" defer></script>
+    <link rel="stylesheet" href="/style.css?v=0.9.0" />
+    <script src="/app.js?v=0.9.0" defer></script>
   </head>
   <body>
     <main>
       <section id="intro">
         <div class="brand"><img src="/icon.svg" alt="" width="36" height="36" />AgentNote</div>
-        <h1>连接收件箱</h1>
+        <h1>连接 AgentNote</h1>
         <p class="lead">查看 Codex 回复，接着原来的会话提问。</p>
         <form id="login">
           <label for="token">手机端令牌、邀请码或手机配对码</label>
@@ -39,7 +39,7 @@
             邀请码或配对码已使用。令牌只在这里显示一次，请存到密码管理器，勿转发或截图。
           </p>
           <div id="issuedKey"></div>
-          <button id="continueLogin" type="button" class="solid">已保存，进入收件箱</button>
+          <button id="continueLogin" type="button" class="solid">已保存，进入对话</button>
         </section>
         <p class="tip">
           在 iPhone 的 Safari 里轻点「分享」→「添加到主屏幕」。从主屏幕打开并登录即可设置推送。
@@ -48,15 +48,15 @@
       <section id="inbox" hidden>
         <header id="appTop">
           <div class="brand"><img src="/icon.svg" alt="" width="32" height="32" />AgentNote</div>
+          <button id="openInbox" hidden aria-label="通知中心">
+            <span data-icon="bell"></span><span id="inboxCount" hidden></span>
+          </button>
           <button id="settings" aria-controls="panel"><span data-icon="sliders"></span>设置</button>
         </header>
-        <nav id="areas" aria-label="主导航" hidden>
-          <button id="openDirectory"><span data-icon="chat"></span>对话</button>
-          <button id="openInbox"><span data-icon="inbox"></span>收件箱<span id="inboxCount" hidden></span></button>
-        </nav>
+        <button id="openDirectory" class="plain" hidden><span data-icon="prev"></span>返回对话</button>
         <div id="inboxHeading" class="row">
-          <h1>收件箱</h1>
-          <button id="refresh" aria-label="刷新收件箱">
+          <h1>通知中心</h1>
+          <button id="refresh" aria-label="刷新通知中心">
             <span data-icon="refresh"></span>
             <span id="clock">刷新</span>
           </button>
@@ -70,32 +70,44 @@
             <span id="dirParent"></span>
           </div>
           <div class="row" id="dirHeading">
-            <h1 id="dirTitle">设备</h1>
+            <h1 id="dirTitle">对话</h1>
+            <button id="dirRefresh" class="plain" aria-label="刷新目录"><span data-icon="refresh"></span></button>
             <button id="searchToggle" class="plain" aria-label="搜索对话" aria-expanded="false"><span data-icon="search"></span></button>
           </div>
           <div id="searchBar" hidden>
             <input type="search" id="search" autocomplete="off" placeholder="搜索设备、项目或对话" aria-label="搜索设备、项目或对话" />
             <button id="searchClose" class="plain">取消</button>
           </div>
-          <section id="pinned" hidden>
-            <div id="pinnedRows" class="dir-list"></div>
-            <h2>全部设备</h2>
+          <section id="running" class="home-section" hidden>
+            <h2>运行中</h2>
+            <div id="runningRows" class="dir-list"></div>
           </section>
-          <div id="deviceRows" class="dir-list"></div>
+          <section id="pinned" class="home-section" hidden>
+            <h2>已置顶</h2>
+            <div id="pinnedRows" class="dir-list"></div>
+          </section>
+          <section id="devices" class="home-section" hidden>
+            <h2>设备</h2>
+            <div id="deviceRows" class="dir-list"></div>
+          </section>
           <div id="projectRows" class="dir-list"></div>
+          <button type="button" id="newChat" class="solid" hidden>
+            <span data-icon="plus"></span><span id="newLabel">新建对话</span>
+          </button>
           <button type="button" id="findLocal" hidden>
             <span data-icon="desktop"></span>查找电脑端对话<span data-icon="next"></span>
           </button>
           <div id="sessionRows" class="dir-list"></div>
-          <section id="recent">
+          <section id="recent" class="home-section" hidden>
             <h2>最近对话</h2>
             <div id="recentRows" class="dir-list"></div>
           </section>
           <p id="dirEmpty" hidden></p>
         </section>
         <nav id="tabs" aria-label="消息筛选">
-          <button id="all" aria-pressed="true">全部消息</button
-          ><button id="pending" aria-pressed="false">待回复 <span id="count">0</span></button>
+          <button id="notices" hidden aria-pressed="false">通知</button>
+          <button id="pending" aria-pressed="false">待回复 <span id="count">0</span></button>
+          <button id="all" aria-pressed="true">全部</button>
           <button id="archived" hidden aria-pressed="false">已归档</button>
         </nav>
         <div id="projectBar" hidden>
@@ -175,7 +187,7 @@
 
       <section id="panel" hidden aria-labelledby="panelTitle">
         <div class="bar">
-          <button id="back"><span data-icon="prev"></span>收件箱</button>
+          <button id="back"><span data-icon="prev"></span>返回</button>
           <h1 id="panelTitle" tabindex="-1">设置</h1>
           <button id="save" class="solid" disabled>保存</button>
         </div>
@@ -256,10 +268,10 @@
           <div class="subhead"><h2>消息分类</h2></div>
           <div class="sheet list" id="categories"></div>
           <p class="note">
-            推送会保留消息并提醒你。静默只存入收件箱。关闭后不再接收该类新消息，历史消息不受影响。
+            推送会保留消息并提醒你。静默只存入通知中心。关闭后不再接收该类新消息，历史消息不受影响。
           </p>
           <p id="askWarning" class="notice" role="status" hidden>
-            关闭主动提问后，新问题不会进入收件箱，你也无法在手机上回复。
+            关闭主动提问后，新问题不会进入通知中心，你也无法在手机上回复。
           </p>
 
           <div class="subhead">
@@ -325,7 +337,7 @@
       </section>
 
       <div role="status" id="message" hidden></div>
-      <noscript>请启用 JavaScript 后打开收件箱。</noscript>
+      <noscript>请启用 JavaScript 后打开通知中心。</noscript>
     </main>
   </body>
 </html>

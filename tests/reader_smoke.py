@@ -178,7 +178,7 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False):
     page.goto(case.url)
     page.fill("#token", phone.headers["Authorization"].split()[1])
     page.click("#loginSubmit")
-    page.click("#recentRows .session-row")
+    page.click("#runningRows .session-row")
     page.wait_for_selector(".live-progress li")
     snap("progress")
     page.click(".live-progress summary")

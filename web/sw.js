@@ -8,7 +8,7 @@ self.addEventListener('push', (e) => {
   } catch {}
   e.waitUntil(
     self.registration.showNotification(msg.title || 'AgentNote', {
-      body: msg.body || '有新消息，请打开收件箱。',
+      body: msg.body || '有新消息，请打开通知中心。',
       icon: '/icon-192.png',
       data: { id: msg.id || '' },
     }),

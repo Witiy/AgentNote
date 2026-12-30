@@ -1,5 +1,31 @@
 # 升级与回退
 
+## 从 v0.8.2 升至 v0.9.0
+
+仅在 `stable` 已发布目标版本后执行。原 v0.8.2 电脑端会拒绝 v0.9 服务的启动检查。**先更新所有运行 Codex 的电脑，再更新云端。** 先确认备份并等当前任务、同步、文件传输结束。保留现有数据库、配置、密钥、配对和项目授权。
+
+1. 在原节点用普通用户停止后台 Bridge，检查状态。前台 Bridge 请在原终端按 Ctrl+C。退出交互式 Codex。更新预检确认目标为 v0.9.0，再执行正式更新并按提示输入 `UPDATE`。
+
+   ```bash
+   ~/.local/bin/agentnote-client bridge --stop
+   ~/.local/bin/agentnote-client bridge --status
+   ~/.local/bin/agentnote-client update --dry-run
+   ~/.local/bin/agentnote-client update
+   ~/.local/bin/agentnote-client status --offline
+   ```
+
+2. 在云端检查目标版本，再按提示更新。继续使用格式 1 的 27 个文件和原有 API 路径，无需修改网关。
+
+   ```bash
+   sudo /usr/local/bin/agentnote update --dry-run
+   sudo /usr/local/bin/agentnote update
+   sudo /usr/local/bin/agentnote status --offline
+   ```
+
+3. 回到每台电脑的原项目目录，用 `anc` 或原前台命令重启桥接。关闭并重新打开手机主屏幕应用，核对设置中的版本。可用 `anc manage` 查看授权，按需单独开启新建。原有目录升级后默认不允许新建。v0.9 电脑连接 v0.8.2 云端时继续支持原有操作，新建请求被旧端拒绝后退避约 5 分钟。
+
+**回退**　先在电脑端关闭已授权项目的新建，等任务、回执和传输结束后停止 Bridge。核对备份版本，先在云端执行 `sudo /usr/local/bin/agentnote rollback`，再在各台电脑执行 `~/.local/bin/agentnote-client rollback`，重启桥接并刷新手机。v0.8.2 不管理新增的授权和队列表，保留下来的授权在再次升级后可能生效。旧界面可能将新建会话首条输入所在的记录显示为普通消息。
+
 ## v0.8.2 附件兼容修复
 
 在线更新以 `stable` 为准，预检显示目标版本为 v0.8.2 后再更新。从 v0.8.0 或 v0.8.1 升级时，按下节顺序停旧 Bridge、更新电脑、更新云端，核对两端版本后在原节点重启 Bridge，关闭并重新打开手机主屏幕应用。旧网关需要两端同时具备新能力，单独升级网页仍可能等不到电脑响应。可直接从 v0.7.3 升至 v0.8.2，沿用下节的旧版本注意事项。

@@ -1,4 +1,4 @@
-"""AgentNote v0.8. All inbox and conversation operations use authenticated account scope.
+"""AgentNote v0.9. All inbox and conversation operations use authenticated account scope.
 
 The existing HTTPS gateway accepts a narrow list of paths. Actions share those paths
 and their original phone/agent role boundaries, including on migrated installations.
@@ -100,6 +100,7 @@ def setup(db):
       PRIMARY KEY(uid,device,origin,project,session));
     """)
     db.executescript(database.HISTORY)
+    db.executescript(database.CREATION)
     # v0.4 inserts name their columns. This keeps both old rows and any rows written
     # during a rollback read-only. Jobs record what the phone actually confirmed.
     with db:
@@ -197,6 +198,12 @@ def expire(db, uid, t):
 
 def cleanup(db, t, uid):
     prune_history(db, uid, t)
+    expire_creates(db, uid, t)
+    db.execute("DELETE FROM an_create_sources WHERE uid=? AND stamp<=?", (uid, t - CREATE_TTL))
+    db.execute(
+        "DELETE FROM an_creates WHERE uid=? AND status IN ('failed','expired') AND stamp<=?",
+        (uid, t - 86400),
+    )
     life = mobile_settings(db, uid).retention * 86400
     db.execute("DELETE FROM messages WHERE created_at<=?", (t - life,))
     db.execute("DELETE FROM an_chunks WHERE uid=? AND stamp<=?", (uid, t - 600))
@@ -213,6 +220,7 @@ def cleanup(db, t, uid):
         (uid, t - RUN_IDLE_LIMIT, t - life),
     )
     for table in ("an_topics", "an_activity"):
+        retain_pins = "AND NOT (session='' AND pinned=1)" if table == "an_topics" else ""
         db.execute(
             f"""DELETE FROM {table} WHERE uid=? AND NOT EXISTS (
               SELECT 1 FROM an_notes n JOIN messages m ON m.id=n.mid
@@ -230,7 +238,7 @@ def cleanup(db, t, uid):
                 SELECT 1 FROM an_history_chats c WHERE c.uid={table}.uid AND c.device={table}.device
                 AND c.origin={table}.origin AND c.project={table}.project
                 AND ({table}.session='' OR c.session={table}.session)
-                AND '{table}'='an_topics')""",
+                AND '{table}'='an_topics') {retain_pins}""",
             (uid, t - 600, t - life, t - RUN_IDLE_LIMIT),
         )
     expire(db, uid, t)
@@ -318,6 +326,7 @@ def save_mobile(db, new, uid):
                 (uid, row[0]),
             )
     revoke_blocked_inputs(db, uid, cfg)
+    cancel_blocked_creates(db, uid)
     cancel_blocked_history(db, uid)
     if cfg.retention < current.retention:
         cleanup(db, now(), uid)
@@ -360,6 +369,12 @@ def update_preferences(request: Request, data: dict):
             return save_mobile(db, parse(wire.MobileUpdate, data), uid)
         if action == "organize":
             return organize(db, uid, parse(wire.Organize, data))
+        if action == "create":
+            return phone_create(db, identity(), parse(wire.CreateRequest, data))
+        if action == "create_status":
+            return phone_create(db, identity(), parse(wire.CreateStatus, data))
+        if action == "project_pin":
+            return pin_project(db, uid, parse(wire.ProjectPin, data))
         if action == "history_request":
             return request_history(db, identity(), parse(wire.HistoryRequest, data))
         if action == "history_status":
@@ -379,6 +394,7 @@ def update_preferences(request: Request, data: dict):
         if result is None:
             raise HTTPException(409, "设置已在其他设备上更新，请重新加载后再保存。")
         revoke_blocked_inputs(db, uid, mobile_settings(db, uid))
+        cancel_blocked_creates(db, uid)
         cancel_blocked_history(db, uid)
         return result.export(t)
 
@@ -389,6 +405,7 @@ MESSAGE_FIELDS = """SELECT m.*,d.category,d.mode,d.times,n.device,n.session,n.pr
  n.parent_id,n.seen,n.archived,n.received_at,n.truncated,n.can_reply,
  n.started_at,n.last_heartbeat,n.duration_seconds,
  n.full_text IS NOT NULL AS has_full,n.seq,n.key_id,
+ EXISTS(SELECT 1 FROM an_creates c WHERE c.uid=n.uid AND c.mid=n.mid) AS mobile_start,
  coalesce(n.permission_mode,'readonly') AS permission_mode"""
 MESSAGE_TABLES = """
  FROM messages m LEFT JOIN an_delivery d ON m.id=d.mid
@@ -562,6 +579,8 @@ def card(row, job, can_reply, detail):
         followup=job,
         can_reply=can_reply,
     )
+    if row["mobile_start"]:
+        data["mobile_start"] = True
     if detail:
         data["full_text"] = row["full_text"]
         if "desktop_prompt" in row.keys():
@@ -972,7 +991,13 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
     )
     restrict = ""
     transient = ""
-    visible = "" if include_archived else "HAVING min(n.archived)=0"
+    # A silent mobile parent alone keeps a pending/failed chat visible, but
+    # must not bring back a chat when all real messages have been archived.
+    visible = (
+        ""
+        if include_archived
+        else ("HAVING coalesce(min(CASE WHEN e.mid IS NULL THEN n.archived END),min(n.archived))=0")
+    )
     if selected:
         device, project, session, source = selected
         params.update(device=device, project=project, session=session, source=source)
@@ -987,11 +1012,12 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
             coalesce(n.project,'') AS project,n.session,min(n.seq) AS first_seq,max(n.seq) AS last_seq,
             min(CASE WHEN d.category='stop' THEN n.seq END) AS first_stop,
             max(CASE WHEN d.category='stop' THEN n.seq END) AS last_stop,
-            count(CASE WHEN d.category='stop' THEN 1 END) AS turns,
+            count(CASE WHEN d.category='stop' AND e.mid IS NULL THEN 1 END) AS turns,
             sum(n.archived=0 AND n.seen=0) AS unread
           FROM an_notes n JOIN messages m ON m.id=n.mid LEFT JOIN an_delivery d ON d.mid=m.id
+          LEFT JOIN an_creates e ON e.uid=n.uid AND e.mid=n.mid
           WHERE n.uid=:uid AND n.session IS NOT NULL AND m.created_at>:cutoff {restrict}
-          GROUP BY n.device,origin,n.project,n.session {visible}
+          GROUP BY n.device,CASE WHEN n.device='owner' THEN m.source ELSE '' END,n.project,n.session {visible}
         ), anchors AS (
           SELECT a.*,count(h.mid) AS cached,count(h.prompt_stamp) AS cached_prompts,
                  sum(CASE WHEN m.id IS NULL AND h.full_text!='' THEN 1 ELSE 0 END) AS added,
@@ -1033,7 +1059,7 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
         SELECT coalesce(m.id,CASE WHEN act.stamp>:active OR act.last_heartbeat>:tracked THEN act.mid END,b.id) AS id,
           c.device,coalesce(dev.name,m.source,b.name,c.origin) AS device_name,
           coalesce(m.source,dev.name,b.name,c.origin) AS source,
-          c.project,c.session,coalesce(opening.body,'新对话') AS title,
+          c.project,c.session,coalesce(substr(initial.text,1,180),opening.body,'新对话') AS title,
           b.id AS anchor,b.last_sync,b.revision,coalesce(b.cached,0) AS history_count,b.cached_prompts,
           substr(CASE WHEN a.created_at>=m.created_at THEN a.text ELSE coalesce(m.body,'') END,1,180) AS body,
           max(coalesce(m.created_at,0),coalesce(a.created_at,0),coalesce(act.stamp,0),
@@ -1052,6 +1078,8 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
         LEFT JOIN messages m ON m.id=n.mid
         LEFT JOIN an_notes first ON first.seq=coalesce(c.first_stop,c.first_seq) AND first.uid=:uid
         LEFT JOIN messages opening ON opening.id=first.mid
+        LEFT JOIN an_creates start ON start.uid=:uid AND start.mid=first.mid
+        LEFT JOIN an_jobs initial ON initial.uid=:uid AND initial.id=start.id
         LEFT JOIN an_delivery d ON d.mid=m.id
         LEFT JOIN an_devices dev ON dev.uid=:uid AND dev.id=c.device
         LEFT JOIN an_notes stop ON stop.seq=c.last_stop AND stop.uid=:uid
@@ -1314,7 +1342,8 @@ def erase_chat(db, uid, data):
         raise HTTPException(409, "此对话正在处理任务或同步，请结束后再清理。")
     chat = history_chat(db, key, row["device_name"], t)
     actual = db.execute(
-        """SELECT n.mid,m.answer,m.expires_at,d.category,n.parent_id
+        """SELECT n.mid,m.answer,m.expires_at,d.category,n.parent_id,
+        EXISTS(SELECT 1 FROM an_creates c WHERE c.uid=n.uid AND c.mid=n.mid) AS mobile_start
         FROM an_notes n JOIN messages m ON m.id=n.mid LEFT JOIN an_delivery d ON d.mid=n.mid
         WHERE n.uid=? AND n.device=? AND (?='' OR m.source=?) AND n.project=? AND n.session=?
         ORDER BY n.seq DESC""",
@@ -1359,6 +1388,7 @@ def erase_chat(db, uid, data):
         # completed result is its own message. Remove the matching question
         # and steers when its result is selected, without deleting the parent.
         parents = {r["parent_id"] for r in actual if r["mid"] in native and r["parent_id"]}
+        native.update(r["mid"] for r in actual if r["mobile_start"] and r["mid"] in parents)
         db.executemany(
             "DELETE FROM an_jobs WHERE uid=? AND mid=?", [(uid, mid) for mid in parents | native]
         )
@@ -1501,11 +1531,12 @@ def inbox(
                 extra["catalog"] = conversation_catalog(db, uid, cutoff)
                 extra["history_projects"] = history_projects(db, uid, cfg)
                 extra["history_titles"] = True
+                extra["create_projects"] = create_projects(db, uid, cfg, t)
             if session:
                 condition = "n.session=? AND n.device=?"
                 args = (session, device)
             else:
-                condition = "coalesce(n.archived,0)=?"
+                condition = "coalesce(n.archived,0)=? AND NOT mobile_start"
                 args = (archived,)
             rows = db.execute(
                 WITH_DELIVERY
@@ -1674,9 +1705,32 @@ def heartbeat(db, actor, data):
 
 
 def job_valid(db, actor, request, cfg):
-    """Recheck a received inherited request after connecting to the local daemon."""
+    """Recheck a new conversation or an inherited request just before submission."""
     t = now()
     expire(db, actor.uid, t)
+    start = create_row(db, actor.uid, request.job_id)
+    if start:
+        expire_creates(db, actor.uid, t)
+        start = create_row(db, actor.uid, request.job_id)
+        if (
+            not request.source
+            or history_scope(start)
+            != project_scope(actor.uid, actor.device, request.source, request.project)
+            or not create_valid(db, start, cfg, t)
+        ):
+            return False
+        if start["status"] == "received":
+            return True
+        if start["status"] != "bound":
+            return False
+        job = job_for(db, actor, start["id"])
+        note = lookup(db, start["mid"])
+        return bool(
+            job["status"] == "received"
+            and note
+            and note["can_reply"]
+            and latest(db, actor.uid, note, idle=True)
+        )
     job = job_for(db, actor, request.job_id)
     if (
         job["status"] != "received"
@@ -1720,6 +1774,8 @@ def enqueue(db, row, data, actor, t):
         raise HTTPException(422, "请核对要补充的轮次。")
     if row["permission_mode"] != data.permission_mode:
         raise HTTPException(409, "权限模式不匹配，请刷新收件箱并核对原消息。")
+    if create_row(db, uid, jid) or (mode == "reply" and row["mobile_start"]):
+        raise HTTPException(409, "不能将新建请求重复用于续聊。")
     existing = db.execute("SELECT * FROM an_jobs WHERE uid=? AND id=?", (uid, jid)).fetchone()
     if existing:
         if (
@@ -1847,6 +1903,16 @@ def claim(db, actor, data):
 def receipt(db, actor, data):
     t = now()
     expire(db, actor.uid, t)
+    if data.status == "failed":
+        start = create_row(db, actor.uid, data.id)
+        if start and start["status"] in ("received", "failed") and start["device"] == actor.device:
+            if start["status"] == "received":
+                db.execute(
+                    """UPDATE an_creates SET status='failed',text=NULL,proof=NULL,error=?
+                              WHERE uid=? AND id=?""",
+                    (data.error or "未能创建会话，请检查电脑授权。", actor.uid, start["id"]),
+                )
+            return {"ok": True}
     row = job_for(db, actor, data.id)
     if row["status"] == data.status:
         return {"ok": True}
@@ -1959,6 +2025,331 @@ def history_scope(row):
     return row["uid"], row["device"], row["origin"], row["project"]
 
 
+# Project-scoped creation is a short, non-retrying handoff to one Bridge.
+# A capability announcement alone never authorizes a phone to run a turn.
+CREATE_TTL = 45
+CREATE_WAIT = 20
+CREATE_BIND = 90
+CREATE_SOURCE = "uid=? AND device=? AND origin=?"
+CREATE_PENDING = "status IN ('queued','received')"
+
+
+def expire_creates(db, uid, t):
+    db.execute(
+        """UPDATE an_creates SET status='expired',text=NULL,proof=NULL,
+            error=CASE WHEN status='queued' THEN '电脑未及时领取，请检查 Bridge。'
+                 ELSE '未收到新会话信息，请在电脑核对，未自动重发。' END
+           WHERE uid=? AND ((status='queued' AND stamp<=?) OR (status='received' AND stamp<=?))""",
+        (uid, t - CREATE_WAIT, t - CREATE_BIND),
+    )
+
+
+def accepts_create(cfg, policy, project):
+    return cfg.allowed(project)["reply"] and cfg.override(policy, project).levels.stop != "off"
+
+
+def create_projects(db, uid, cfg, t):
+    policy = prefs.read(db)
+    enabled = enabled_devices(uid, db)
+    pinned = {
+        history_scope(r)
+        for r in db.execute(
+            "SELECT * FROM an_topics WHERE uid=? AND session='' AND pinned=1", (uid,)
+        )
+    }
+    catalog = []
+    for row in db.execute(
+        """SELECT s.*,d.name FROM an_create_sources s
+           LEFT JOIN an_devices d ON d.uid=s.uid AND d.id=s.device
+           WHERE s.uid=? AND s.stamp>? ORDER BY s.stamp DESC""",
+        (uid, t - CREATE_TTL),
+    ):
+        if row["device"] not in enabled:
+            continue
+        name = row["name"] or row["origin"]
+        models = json.loads(row["models"])
+        for project, grant in json.loads(row["grants"]).items():
+            if accepts_create(cfg, policy, project):
+                catalog.append(
+                    dict(
+                        **grant,
+                        device=row["device"],
+                        source=name,
+                        device_name=name,
+                        updated=row["stamp"],
+                        project_pinned=(uid, row["device"], row["origin"], project) in pinned,
+                        permission_mode="inherit" if grant["key_id"] else "readonly",
+                        models=models,
+                    )
+                )
+    return catalog
+
+
+def create_grant(db, cfg, scope, t):
+    uid, device, _, project = scope
+    if not device_enabled(uid, device, db) or not accepts_create(cfg, prefs.read(db), project):
+        return None, []
+    source = db.execute(
+        f"SELECT grants,models FROM an_create_sources WHERE {CREATE_SOURCE} AND stamp>?",
+        (*scope[:3], t - CREATE_TTL),
+    ).fetchone()
+    if not source:
+        return None, []
+    return json.loads(source["grants"]).get(project), json.loads(source["models"])
+
+
+def pin_project(db, uid, data):
+    scope = project_scope(uid, data.device, data.source, data.project)
+    cfg = mobile_settings(db, uid)
+    if history_grant(db, cfg, scope) is None and not create_grant(db, cfg, scope, now())[0]:
+        raise HTTPException(404, "项目未授权或电脑已离线，请刷新。")
+    set_topic(db, scope, "", pinned=data.pinned)
+    return {"ok": True}
+
+
+def matches_grant(grant, models, request):
+    return bool(
+        grant
+        and grant["epoch"] == request["epoch"]
+        and grant["access"] == request["access"]
+        and ("key_id" not in request.keys() or grant["key_id"] == request["key_id"])
+        and (
+            not request["model"]
+            or any(
+                m["model"] == request["model"]
+                and (not request["effort"] or request["effort"] in m["efforts"])
+                for m in models
+            )
+        )
+    )
+
+
+def create_valid(db, row, cfg, t):
+    if row["revoked"] or not device_enabled(row["uid"], row["phone"], db):
+        return False
+    grant, models = create_grant(db, cfg, history_scope(row), t)
+    return matches_grant(grant, models, row)
+
+
+def cancel_creation(db, row):
+    # An already bound turn may be in flight. Invalidate its final preflight
+    # without throwing away tracking for a turn that really did start.
+    if row["status"] == "bound":
+        db.execute("UPDATE an_creates SET revoked=1 WHERE uid=? AND id=?", (row["uid"], row["id"]))
+    else:
+        db.execute(
+            """UPDATE an_creates SET status='failed',text=NULL,proof=NULL,
+            error='项目授权或模型选项已改变，请刷新后核对。' WHERE uid=? AND id=?""",
+            (row["uid"], row["id"]),
+        )
+
+
+def active_creates(db, uid, target=None):
+    clause, args = ("uid=?", (uid,)) if target is None else (CREATE_SOURCE, target)
+    return db.execute(
+        f"""SELECT * FROM an_creates c WHERE {clause} AND {CREATE_PENDING}
+        UNION ALL SELECT * FROM an_creates c WHERE {clause} AND status='bound' AND revoked=0
+        AND id IN (SELECT id FROM an_jobs WHERE uid=? AND status='received')
+        ORDER BY stamp""",
+        (*args, *args, uid),
+    ).fetchall()
+
+
+def cancel_blocked_creates(db, uid):
+    cfg = mobile_settings(db, uid)
+    policy = prefs.read(db)
+    for row in active_creates(db, uid):
+        if not accepts_create(cfg, policy, row["project"]):
+            cancel_creation(db, row)
+
+
+def create_row(db, uid, jid):
+    return db.execute("SELECT * FROM an_creates WHERE uid=? AND id=?", (uid, str(jid))).fetchone()
+
+
+def create_info(row):
+    return {k: row[k] for k in ("id", "status", "session", "error")}
+
+
+def phone_create(db, actor, data):
+    uid, jid, t = actor.uid, str(data.id), now()
+    expire_creates(db, uid, t)
+    old = create_row(db, uid, jid)
+    if old and old["phone"] != actor.device:
+        raise HTTPException(404, "未找到本机新建请求。")
+    if data.action == "create_status":
+        if not old:
+            raise HTTPException(404, "未找到本机新建请求。")
+        return create_info(old)
+    fingerprint = digest(data.model_dump_json())
+    if old:
+        if old["fingerprint"] != fingerprint:
+            raise HTTPException(409, "新建编号已用于其他内容。")
+        return create_info(old)
+    # Keep only an anonymous replay marker after clearing a chat. An old
+    # signed first message must not start another thread after deletion.
+    marker = digest("agentnote.create.v1:" + jid)
+    if (
+        db.execute("SELECT 1 FROM an_jobs WHERE uid=? AND id=?", (uid, jid)).fetchone()
+        or db.execute(
+            "SELECT 1 FROM an_history_erased WHERE uid=? AND fingerprint=?", (uid, marker)
+        ).fetchone()
+    ):
+        raise HTTPException(409, "该请求已处理，请核对原对话。")
+    scope = project_scope(uid, data.device, data.source, data.project)
+    cfg = mobile_settings(db, uid)
+    grant, models = create_grant(db, cfg, scope, t)
+    if not matches_grant(grant, models, data.model_dump()):
+        raise HTTPException(409, "电脑离线、项目授权或模型选项已变化，请刷新。")
+    if bool(grant["key_id"]) != bool(data.proof):
+        raise HTTPException(422, "请核对项目签名与权限模式。")
+    if (
+        db.execute(
+            "SELECT count(*) FROM an_creates WHERE uid=? AND stamp>?", (uid, t - 60)
+        ).fetchone()[0]
+        >= 10
+    ):
+        raise HTTPException(429, "每分钟最多新建 10 次，请稍后再试。")
+    db.execute("INSERT INTO an_history_erased VALUES(?,?)", (uid, marker))
+    db.execute(
+        """INSERT INTO an_creates(uid,device,origin,project,phone,id,mid,fingerprint,stamp,
+          epoch,access,key_id,model,effort,proof,text,status)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued')""",
+        (
+            *scope,
+            actor.device,
+            jid,
+            str(uuid4()),
+            fingerprint,
+            t,
+            data.epoch,
+            data.access,
+            grant["key_id"],
+            data.model,
+            data.effort,
+            data.proof,
+            data.text,
+        ),
+    )
+    return create_info(create_row(db, uid, jid))
+
+
+def claim_create(db, actor, data):
+    uid, t = actor.uid, now()
+    target = project_scope(uid, actor.device, data.source, None)[:3]
+    grants = {p.project: p.model_dump() for p in data.projects}
+    models = [m.model_dump() for m in data.models]
+    if grants:
+        # Unchanged polls only refresh the presence timestamp every 15s.
+        db.execute(
+            """INSERT INTO an_create_sources VALUES(?,?,?,?,?,?)
+            ON CONFLICT(uid,device,origin) DO UPDATE SET stamp=excluded.stamp,
+             grants=excluded.grants,models=excluded.models
+            WHERE grants!=excluded.grants OR models!=excluded.models OR stamp<=?""",
+            (*target, t, json.dumps(grants, ensure_ascii=False), json.dumps(models), t - 15),
+        )
+    else:
+        db.execute(f"DELETE FROM an_create_sources WHERE {CREATE_SOURCE}", target)
+    expire_creates(db, uid, t)
+    rows = active_creates(db, uid, target)
+    if not rows:
+        return {"job": None}
+    cfg = mobile_settings(db, uid)
+    policy = prefs.read(db)
+    enabled = enabled_devices(uid, db)
+    job = None
+    for row in rows:
+        if (
+            not matches_grant(grants.get(row["project"]), models, row)
+            or row["phone"] not in enabled
+            or not accepts_create(cfg, policy, row["project"])
+        ):
+            cancel_creation(db, row)
+        elif job is None and row["status"] == "queued":
+            db.execute(
+                "UPDATE an_creates SET status='received',stamp=? WHERE uid=? AND id=?",
+                (t, uid, row["id"]),
+            )
+            job = {
+                k: row[k]
+                for k in ("id", "project", "epoch", "text", "model", "effort", "proof", "access")
+            }
+            job.update(
+                mode="create",
+                parent_id=row["mid"],
+                permission_mode="inherit" if row["key_id"] else "readonly",
+                progress_sync=live_enabled(db, cfg, history_scope(row)),
+            )
+    return {"job": job}
+
+
+def bind_create(db, actor, data):
+    uid, t = actor.uid, now()
+    expire_creates(db, uid, t)
+    row = create_row(db, uid, data.id)
+    if (
+        not row
+        or history_scope(row)[:3] != project_scope(uid, actor.device, data.source, None)[:3]
+        or row["epoch"] != data.epoch
+    ):
+        raise HTTPException(404, "未找到本机领取的新建请求。")
+    if row["status"] == "bound" and row["session"] == data.session:
+        return {"ok": True}
+    if row["status"] != "received" or not create_valid(db, row, mobile_settings(db, uid), t):
+        raise HTTPException(409, "新建请求已失效，请在电脑核对。")
+    if any(
+        db.execute(
+            f"SELECT 1 FROM {table} WHERE uid=? AND device=? AND session=? LIMIT 1",
+            (uid, actor.device, data.session),
+        ).fetchone()
+        for table in ("an_notes", "an_activity", "an_history_chats", "an_jobs")
+    ):
+        raise HTTPException(409, "会话已存在，无法绑定为新对话。")
+    # An invisible, non-pushing parent preserves the existing reply, steer,
+    # recovery and history protocols. The prompt lives only in an_jobs.
+    mid = row["mid"]
+    mode = "inherit" if row["key_id"] else "readonly"
+    db.execute(
+        """INSERT INTO messages(id,source,kind,title,body,options,created_at,request_hash)
+        VALUES(?,?,'notify','新对话','手机新建对话','[]',?,?)""",
+        (mid, actor.name or data.source, t, digest("start:" + mid)),
+    )
+    db.execute(
+        """INSERT INTO an_delivery(mid,category,mode,first_at)
+        VALUES(?,'stop','silent',?)""",
+        (mid, t),
+    )
+    db.execute(
+        """INSERT INTO an_notes(uid,mid,device,project,session,seen,can_reply,permission_mode,key_id)
+        VALUES(?,?,?,?,?,1,1,?,?)""",
+        (uid, mid, actor.device, row["project"], data.session, mode, row["key_id"]),
+    )
+    db.execute(
+        """INSERT INTO an_jobs(uid,id,device,mid,session,project,mode,text,created_at,status,phone,updated,
+        permission_mode,proof) VALUES(?,?,?,?,?,?,'reply',?,?,'received',?,?,?,?)""",
+        (
+            uid,
+            row["id"],
+            actor.device,
+            mid,
+            data.session,
+            row["project"],
+            row["text"],
+            t,
+            row["phone"],
+            t,
+            mode,
+            row["proof"],
+        ),
+    )
+    db.execute(
+        """UPDATE an_creates SET status='bound',session=?,proof=NULL,text=NULL
+        WHERE uid=? AND id=?""",
+        (data.session, uid, row["id"]),
+    )
+    return {"ok": True}
+
+
 def expire_history(db, uid, t):
     db.execute(
         """UPDATE an_history_jobs SET status='expired',error='请求超时，请确认电脑已联网并运行桥接。'
@@ -2014,9 +2405,12 @@ def history_projects(db, uid, cfg):
             project=r["project"],
             prompts=bool(r["prompts"] and pause_key(history_scope(r)) not in pauses),
             updated=r["stamp"],
+            project_pinned=bool(r["project_pinned"]),
         )
         for r in db.execute(
-            """SELECT p.*,d.name FROM an_history_projects p
+            """SELECT p.*,d.name,x.pinned AS project_pinned FROM an_history_projects p
+           LEFT JOIN an_topics x ON x.uid=p.uid AND x.device=p.device AND x.origin=p.origin
+             AND x.project=p.project AND x.session=''
            LEFT JOIN an_devices d ON d.uid=p.uid AND d.id=p.device
            WHERE p.uid=? AND p.stamp>? ORDER BY p.stamp DESC,p.project""",
             (uid, now() - PROJECT_TTL),
@@ -2683,6 +3077,13 @@ def publish(db, actor, msg, tasks, *, recovered=False):
         ):
             raise HTTPException(409, "会话或轮次不匹配。")
         parent = job["mid"]
+        if (
+            actor.device == "owner"
+            and not db.execute(
+                "SELECT 1 FROM messages WHERE id=? AND source=?", (parent, msg.source)
+            ).fetchone()
+        ):
+            raise HTTPException(409, "会话来源不匹配。")
         if not recovered:
             start, beat = job["started_at"], job["last_heartbeat"]
             if (
@@ -2884,6 +3285,10 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
             return heartbeat(db, actor, parse(wire.Heartbeat, data))
         if action == "activity":
             return activity(db, actor, parse(wire.Activity, data))
+        if action == "create_claim":
+            return claim_create(db, actor, parse(wire.CreateClaim, data))
+        if action == "create_bind":
+            return bind_create(db, actor, parse(wire.CreateBind, data))
         if action == "history_claim":
             return claim_history(db, actor, parse(wire.HistoryClaim, data))
         if isinstance(action, str) and action in HISTORY_WRITES:

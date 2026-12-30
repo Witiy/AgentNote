@@ -37,6 +37,8 @@ from agentnote_common import (
     configuration,
     grant,
     keep_alive,
+    management_row,
+    management_rows,
     mobile_db,
     origin,
     permission_mode,
@@ -113,7 +115,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.8.2"
+CLIENT_VERSION = "0.9.0"
 
 
 def compatible_service(number, minimum=2):
@@ -122,7 +124,7 @@ def compatible_service(number, minimum=2):
         return False
     if number == "0.2":
         return minimum <= 2
-    match = re.fullmatch(r"0\.([3-8])\.(?:0|[1-9][0-9]{0,5})", number)
+    match = re.fullmatch(r"0\.([3-9])\.(?:0|[1-9][0-9]{0,5})", number)
     return bool(match and int(match[1]) >= minimum)
 
 
@@ -143,14 +145,14 @@ def configure(pair=False):
     version = data.get("version")
     require(
         code == 200 and compatible_service(version),
-        f"需要兼容的 AgentNote 服务（0.2 至 0.8.x），HTTP {code}。",
+        f"需要兼容的 AgentNote 服务（0.2 至 0.9.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
             require(
                 compatible_service(version, 4),
-                "配对需要 0.4.x 至 0.8.x 服务。",
+                "配对需要 0.4.x 至 0.9.x 服务。",
             )
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
@@ -181,6 +183,7 @@ def configure(pair=False):
                 "history_grants",
                 "progress_grants",
                 "media_grants",
+                "create_grants",
                 "tracking",
                 "desktop_runs",
             ):
@@ -343,7 +346,7 @@ def hooks(action):
 
 
 def project_list(db, profile):
-    for row in project_rows(db, profile):
+    for row in management_rows(db, profile):
         mode = "仅全文"
         if row["reply"]:
             mode = "继承电脑权限" if permission_mode(row) == "inherit" else "只读追问"
@@ -351,12 +354,9 @@ def project_list(db, profile):
             mode += "，可追加"
         mode += "，电脑提示词已授权" if row["epoch"] else "，电脑提示词关闭"
         mode += "，可按需查找历史" if row["history_epoch"] else "，历史同步关闭"
-        if db.execute("SELECT 1 FROM progress_grants WHERE scope=?", (row["scope"],)).fetchone():
-            mode += "，运行过程已授权"
-        else:
-            mode += "，运行过程关闭"
-        shared = db.execute("SELECT 1 FROM media_grants WHERE scope=?", (row["scope"],)).fetchone()
-        mode += "，可按需取图和 PDF" if shared else "，图片和 PDF 关闭"
+        mode += "，运行过程已授权" if row["progress"] else "，运行过程关闭"
+        mode += "，可按需取图和 PDF" if row["media_epoch"] else "，图片和 PDF 关闭"
+        mode += "，新建对话" + CREATE_LABELS[row["access"]]
         print(row["project"], mode, row["cwd"])
 
 
@@ -379,7 +379,7 @@ def prompt_permission(cfg, row, enabled):
     with mobile_db() as db:
         db.execute("BEGIN IMMEDIATE")
         require(
-            configuration() == cfg and project_row(db, profile_id(cfg), row["cwd"]) == row,
+            configuration() == cfg and management_row(db, profile_id(cfg), row["cwd"]) == row,
             "项目或账户已更改，请核对后重试。",
         )
         if enabled:
@@ -396,6 +396,21 @@ def require_private_terminal(
     reason="请直接在交互终端中确认并查看项目验证码，不要重定向或记录输出。",
 ):
     require(sys.stdin.isatty() and sys.stdout.isatty(), reason)
+
+
+def show_project_key(cfg, row):
+    require_private_terminal()
+    if input(f"仅在自己的手机输入。显示「{row['project']}」验证码请输入 SHOW  ") != "SHOW":
+        return
+    require_private_terminal()
+    with mobile_db() as db:
+        require(
+            configuration() == cfg
+            and db is not None
+            and management_row(db, profile_id(cfg), row["cwd"]) == row,
+            "授权已变化，请重新核对。",
+        )
+        print(row["project_key"])
 
 
 def history_permission(cfg, row, enabled):
@@ -420,7 +435,7 @@ def history_permission(cfg, row, enabled):
     with mobile_db() as db:
         db.execute("BEGIN IMMEDIATE")
         require(
-            configuration() == cfg and project_row(db, profile, row["cwd"]) == row,
+            configuration() == cfg and management_row(db, profile, row["cwd"]) == row,
             "项目或账户已更改，请核对后重试。",
         )
         if enabled:
@@ -446,7 +461,7 @@ def progress_permission(cfg, row, enabled):
     with mobile_db() as db:
         db.execute("BEGIN IMMEDIATE")
         require(
-            configuration() == cfg and project_row(db, profile_id(cfg), row["cwd"]) == row,
+            configuration() == cfg and management_row(db, profile_id(cfg), row["cwd"]) == row,
             "项目或账户已更改，请核对后重试。",
         )
         if enabled:
@@ -498,7 +513,7 @@ def media_permission(cfg, row, enabled):
     with mobile_db() as db:
         db.execute("BEGIN IMMEDIATE")
         require(
-            configuration() == cfg and project_row(db, profile_id(cfg), row["cwd"]) == row,
+            configuration() == cfg and management_row(db, profile_id(cfg), row["cwd"]) == row,
             "项目或账户已更改，请核对后重试。",
         )
         if enabled:
@@ -514,24 +529,302 @@ def media_permission(cfg, row, enabled):
         print("已停止发送图片和 PDF，已同步或已保存的文件不受影响。")
 
 
+PERMISSIONS = {
+    "sync": "同步全文",
+    "prompt": "同步电脑输入",
+    "progress": "运行过程",
+    "reply": "手机追问",
+    "steer": "运行时追加",
+    "inherit": "继承电脑权限",
+    "history": "按需读取历史",
+    "media": "图片和 PDF",
+    "create": "新建对话",
+}
+CREATE_LABELS = {None: "关闭", "readonly": "只读", "workspace": "项目写入"}
+
+
+def permission_settings(row):
+    return dict(
+        sync=bool(row),
+        prompt=bool(row and row["epoch"]),
+        progress=bool(row and row["progress"]),
+        reply=bool(row and row["reply"]),
+        steer=bool(row and row["steer"]),
+        inherit=bool(row and row["project_key"]),
+        history=bool(row and row["history_epoch"]),
+        media=bool(row and row["media_epoch"]),
+        create=row and row["access"],
+    )
+
+
+def toggle_permission(settings, number):
+    field = tuple(PERMISSIONS)[int(number) - 1]
+    if field == "sync" and settings["sync"]:
+        settings.update(permission_settings(None))
+    elif field != "sync" and not settings["sync"]:
+        print("请先用 1 开启同步全文。")
+    elif field in ("steer", "inherit", "create") and not settings["reply"]:
+        print("请先用 4 开启手机追问。")
+    elif field == "reply" and settings["reply"]:
+        settings.update(reply=False, steer=False, inherit=False, create=None)
+    elif field == "inherit" and settings["inherit"]:
+        # Never turn a signed create grant into an unsigned one implicitly.
+        settings.update(inherit=False, create=None)
+    elif field == "create":
+        modes = [None, "readonly"]
+        if settings["inherit"]:
+            modes.append("workspace")
+        settings[field] = modes[(modes.index(settings[field]) + 1) % len(modes)]
+    else:
+        settings[field] = not settings[field]
+
+
+def permission_label(field, value):
+    if field == "create":
+        return CREATE_LABELS[value]
+    return "开启" if value else "关闭"
+
+
+def review_permissions(cfg, name, cwd, old, new, rotate):
+    print(f"确认变更 · {cfg[2]} / {name} · 仅限 {cwd!r} · 同步至 {cfg[0]}")
+    for field, title in PERMISSIONS.items():
+        if old[field] != new[field]:
+            print(
+                f"  {title}  {permission_label(field, old[field])} → {permission_label(field, new[field])}"
+            )
+    if rotate or not new["sync"]:
+        print("旧绑定、验证码和附件引用将失效。请等待进行中的任务结束后再操作。")
+    if not new["sync"]:
+        print("撤销本机授权不会删除已上传内容或停止已开始的 Codex 任务。")
+    else:
+        print("项目简称和最终回答会同步，服务器管理员和收件箱读者能查看。勿在敏感目录开启。")
+        if new["prompt"]:
+            print("电脑输入可能暂存并实时上传，每轮最多 4000 字。")
+        if new["progress"]:
+            print("每轮最多 12 条公开进展和工具类别，每条最多 180 字，可能包含项目内容。")
+        if new["history"]:
+            print("手机可查找本目录的历史标题、时间和回答。")
+            if new["prompt"]:
+                print("也可读取提问预览和历史输入，包括以前未上传或已从云端删除的输入。")
+        if new["media"]:
+            print("手机可按需读取回答链接指向的本目录及子目录内的图片和 PDF 原件，最大 8 MiB。")
+        if new["reply"]:
+            print("追问、追加和新建可能产生模型费用。")
+            if new["inherit"]:
+                print(
+                    "原会话可写文件、执行命令、联网甚至完全访问，可能无需审批。请核对 MCP 和 Hook。"
+                )
+                print("继承项目需在手机验证项目验证码，包括新建只读对话。")
+            else:
+                print("追问仅允许只读、沙箱无网络且人工审批的原会话。")
+        if new["create"]:
+            print("新建需 v0.9 云端与桥接。设备会同步可选模型和推理强度，手机可启动独立会话。")
+            print("新会话使用无网络沙箱，按需请求人工审批。关闭新建不影响已有会话的追问权限。")
+            if new["create"] == "workspace":
+                print("预授权新会话在项目内写文件、运行命令。请仅在受信任项目启用。")
+    confirm = "SAVE"
+    if new["inherit"] and not old["inherit"]:
+        confirm = "INHERIT"
+    if new["create"] == "workspace" and old["create"] != "workspace":
+        confirm = "WRITE"
+    return input(f"应用以上变更请输入 {confirm}，其他输入取消  ") == confirm
+
+
+def add_create_grant(db, profile, scope, access):
+    count = db.execute(
+        "SELECT count(*) FROM projects JOIN create_grants USING(scope) WHERE profile=?",
+        (profile,),
+    ).fetchone()[0]
+    require(count < 50, "本设备已授权 50 个新建项目，请先停用不用的项目。")
+    db.execute("INSERT INTO create_grants VALUES(?,?,?)", (scope, uuid4().hex, access))
+    db.execute("INSERT OR IGNORE INTO create_advertised VALUES(?)", (profile,))
+
+
+def write_permissions(db, profile, cwd, name, row, old, new, rotate):
+    if row and (rotate or not new["sync"]):
+        db.execute("DELETE FROM projects WHERE scope=?", (row["scope"],))
+        row, old = None, permission_settings(None)
+    if not new["sync"]:
+        return
+    if row is None:
+        scope = uuid4().hex
+        db.execute(
+            "INSERT INTO projects VALUES(?,?,?,?,?,?)",
+            (scope, profile, cwd, name, new["reply"], new["steer"]),
+        )
+        if new["inherit"]:
+            db.execute(
+                "INSERT INTO inherited_grants VALUES(?,?)",
+                (scope, "anp_" + secrets.token_urlsafe(18)),
+            )
+    else:
+        scope = row["scope"]
+        db.execute(
+            "UPDATE projects SET reply=?, steer=? WHERE scope=?",
+            (new["reply"], new["steer"], scope),
+        )
+    # Keep untouched epochs, pending prompts and file references intact.
+    for field in ("prompt", "progress", "history", "media", "create"):
+        if old[field] == new[field]:
+            continue
+        if old[field]:
+            db.execute(f"DELETE FROM {field}_grants WHERE scope=?", (scope,))
+        if not new[field]:
+            continue
+        if field == "history":
+            add_history_grant(db, profile, scope)
+        elif field == "create":
+            add_create_grant(db, profile, scope, new[field])
+        elif field == "progress":
+            db.execute("INSERT INTO progress_grants VALUES(?)", (scope,))
+        else:
+            db.execute(f"INSERT INTO {field}_grants VALUES(?,?)", (scope, uuid4().hex))
+
+
+def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
+    old = permission_settings(row)
+    if new == old:
+        print("授权未变化。")
+        return False
+    require(
+        new["reply"] or not (new["steer"] or new["inherit"] or new["create"]), "请先授权手机追问。"
+    )
+    require(new["create"] != "workspace" or new["inherit"], "项目写入需要先明确授权继承电脑权限。")
+    rotate = old["sync"] and (
+        new["inherit"] != old["inherit"] or (old["reply"] and not new["reply"])
+    )
+    if revoke_create:
+        require(new == dict(old, create=None), "仅允许撤销新建对话。")
+    else:
+        require_private_terminal("请在交互终端核对并保存授权。")
+        if not review_permissions(cfg, name, cwd, old, new, rotate):
+            print("已取消，未修改授权。")
+            return False
+    require(configuration() == cfg, "发送端配置已变化，请重新核对。")
+    if new["inherit"] and not old["inherit"]:
+        require(
+            post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
+            "服务器不支持继承电脑权限，请先升级。",
+        )
+    profile = profile_id(cfg)
+    with mobile_db(create=True) as db:
+        db.execute("BEGIN IMMEDIATE")
+        require(
+            configuration() == cfg
+            and management_row(db, profile, cwd) == row
+            and (row is not None or project_name(Path(cwd), db, profile) == name),
+            "项目授权或账户已更改，请核对后重试。",
+        )
+        if any(new[k] and new[k] != old[k] for k in new):
+            path = Path(cwd)
+            require(path.is_dir() and path.resolve(strict=True) == path, "目录已变化，请重新核对。")
+        write_permissions(db, profile, cwd, name, row, old, new, rotate)
+    if old["media"] and (rotate or not new["media"]):
+        stop_media(cfg, row)
+    if old["progress"] and (rotate or not new["progress"]):
+        stop_progress(cfg, row)
+    print("已保存本机授权。已上传内容不受影响。")
+    if new["inherit"] and not old["inherit"]:
+        print("请在管理菜单按 K 查看项目验证码。仅在自己的手机输入，勿发给 Codex 或他人。")
+    return True
+
+
+def select_project(profile, home):
+    choices = [home]
+    print(f"1  当前目录  {home!r}")
+    with mobile_db() as db:
+        if db is not None:
+            for item in project_rows(db, profile):
+                if item["cwd"] != home:
+                    choices.append(item["cwd"])
+                    print(f"{len(choices)}  {item['project']}  {item['cwd']!r}")
+    index = input("切换到项目编号，回车取消  ").strip()
+    if re.fullmatch("[1-9][0-9]{0,6}", index) and int(index) <= len(choices):
+        return choices[int(index) - 1]
+    return None
+
+
+def manage_permissions(mode=None):
+    if mode != "off":
+        require_private_terminal("请直接在交互终端管理项目授权，不要重定向或记录输出。")
+    cfg = configuration()
+    profile = profile_id(cfg)
+    home = cwd = str(Path.cwd().resolve(strict=True))
+    while True:
+        require(configuration() == cfg, "发送端配置已变化，请重新核对。")
+        with mobile_db() as db:
+            row = management_row(db, profile, cwd) if db is not None else None
+            name = row["project"] if row else project_name(Path(cwd), db, profile)
+        old = permission_settings(row)
+        if mode:
+            require(row is not None, "请先授权此项目。")
+            new = dict(old, create=None if mode == "off" else mode)
+            save_permissions(cfg, cwd, name, row, new, revoke_create=mode == "off")
+            return
+        new = old.copy()
+        while True:
+            print(f"\n手机授权 · {cfg[2]} / {name} · {cfg[0]}\n仅限 {cwd!r}")
+            for i, (field, title) in enumerate(PERMISSIONS.items(), 1):
+                marker = "*" if old[field] != new[field] else " "
+                print(f"{marker}{i}  {permission_label(field, new[field])}  {title}")
+            print("9 需开启追问，可切换关闭 / 只读。开启 6 后可选项目写入。")
+            print("T 切换项目   P 预设   D 本机诊断   K 显示验证码")
+            action = input("数字多选  * 未保存   S 保存   R 重置   Q 退出不保存  ").strip().lower()
+            if action == "q":
+                return
+            if action == "r":
+                new = old.copy()
+            elif action == "s":
+                if save_permissions(cfg, cwd, name, row, new):
+                    break
+            elif action == "p":
+                preset = input(
+                    "1 仅全文   2 全文和只读追问   3 全文、电脑输入与进展   回车取消  "
+                ).strip()
+                if preset in ("1", "2", "3"):
+                    new = permission_settings(None)
+                    new.update(
+                        sync=True, reply=preset == "2", prompt=preset == "3", progress=preset == "3"
+                    )
+            elif action == "d":
+                bridge_control()
+                start_hooks(new["prompt"] or new["progress"])
+            elif action in ("t", "k") and old != new:
+                print("请先保存或按 R 重置更改。")
+            elif action == "t":
+                selected = select_project(profile, home)
+                if selected:
+                    cwd = selected
+                    break
+            elif action == "k":
+                if not old["inherit"]:
+                    print("当前项目未开启继承。")
+                else:
+                    show_project_key(cfg, row)
+            elif re.fullmatch(r"[1-9 ,，]+", action):
+                for number in re.findall("[1-9]", action):
+                    toggle_permission(new, number)
+            else:
+                print("请输入 1–9 或菜单中的字母。")
+
+
 def mobile_project(args):
+    if args.operation == "manage":
+        return manage_permissions()
+    if args.operation == "create":
+        return manage_permissions(args.mode)
     cfg = configuration()
     profile = profile_id(cfg)
     cwd = str(Path.cwd().resolve(strict=True))
     with mobile_db(create=True) as db:
         if args.operation == "list":
             return project_list(db, profile)
-        old = project_row(db, profile, cwd)
-        media = (
-            old
-            and db.execute("SELECT 1 FROM media_grants WHERE scope=?", (old["scope"],)).fetchone()
-        )
-        progress = (
-            old
-            and db.execute(
-                "SELECT 1 FROM progress_grants WHERE scope=?", (old["scope"],)
-            ).fetchone()
-        )
+        if args.operation == "disable":
+            db.execute("BEGIN IMMEDIATE")
+            require(configuration() == cfg, "发送端配置已变化，请重新核对。")
+        old = management_row(db, profile, cwd)
+        media = old and old["media_epoch"]
+        progress = old and old["progress"]
         if args.operation == "disable":
             db.execute("DELETE FROM projects WHERE profile=? AND cwd=?", (profile, cwd))
     if args.operation == "disable":
@@ -566,10 +859,7 @@ def mobile_project(args):
         require(old is not None and old["reply"], "请先在这个目录启用手机追问。")
         if args.operation == "key":
             require(permission_mode(old) == "inherit", "当前项目未开启继承。")
-            require_private_terminal()
-            if input(f"在本机显示「{old['project']}」验证码？输入 SHOW  ") == "SHOW":
-                print(old["project_key"])
-            return
+            return show_project_key(cfg, old)
         inherit = args.mode == "inherit"
         if permission_mode(old) == args.mode:
             print("当前目录已使用该模式，原绑定和设置保留。")
@@ -603,6 +893,8 @@ def mobile_project(args):
             print("将同时关闭本机提示词同步，如需继续，请重新运行 mobile prompts on。")
         if old["history_epoch"]:
             print("将同时关闭历史同步，如需继续，请重新运行 mobile history on。")
+        if old["access"]:
+            print("将同时关闭新建对话，如需继续，请重新运行 mobile manage。")
     if not (args.operation == "permissions" and not inherit):
         confirm = "INHERIT" if inherit else "ENABLE"
         if input(f"确认授权请输入 {confirm}  ") != confirm:
@@ -612,7 +904,7 @@ def mobile_project(args):
     scope = uuid4().hex
     with mobile_db() as db:
         db.execute("BEGIN IMMEDIATE")
-        require(project_row(db, profile, cwd) == old, "授权已变化，请核对后重试。")
+        require(management_row(db, profile, cwd) == old, "授权已变化，请核对后重试。")
         db.execute("DELETE FROM projects WHERE profile=? AND cwd=?", (profile, cwd))
         require(
             not db.execute(
@@ -647,6 +939,18 @@ def valid_job_id(job):
     return canonical_id(key) and UUID(key).version == 4
 
 
+def verify_signature(row, proof, fields):
+    require(
+        isinstance(proof, str)
+        and re.fullmatch("[0-9a-f]{64}", proof)
+        and re.fullmatch(r"anp_[a-zA-Z0-9_-]{24}", row["project_key"]),
+        "手机验证信息不完整，请检查版本及权限设置。",
+    )
+    data = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
+    signature = hmac.new(row["project_key"].encode(), data, hashlib.sha256).hexdigest()
+    require(hmac.compare_digest(proof, signature), "手机验证失败，未向 Codex 提交本轮请求。")
+
+
 def verify_permission(row, job, mode, running_id):
     """A phone can acknowledge an existing grant, never create or widen one."""
     local = permission_mode(row)
@@ -659,11 +963,7 @@ def verify_permission(row, job, mode, running_id):
         require(proof is None, "只读项目不接受继承请求。")
         return
     require(
-        job.get("running_id") == running_id
-        and (mode == "steer") == bool(running_id)
-        and isinstance(proof, str)
-        and re.fullmatch("[0-9a-f]{64}", proof)
-        and re.fullmatch(r"anp_[a-zA-Z0-9_-]{24}", row["project_key"]),
+        job.get("running_id") == running_id and (mode == "steer") == bool(running_id),
         "手机验证信息不完整，请检查版本及权限设置。",
     )
     # Canonical JSON array shared with Web Crypto. Bind both message identifiers,
@@ -677,9 +977,91 @@ def verify_permission(row, job, mode, running_id):
         running_id or "",
         job["text"],
     ]
-    data = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
-    signature = hmac.new(row["project_key"].encode(), data, hashlib.sha256).hexdigest()
-    require(hmac.compare_digest(proof, signature), "手机验证失败，未向 Codex 提交本轮请求。")
+    verify_signature(row, proof, fields)
+
+
+def create_projects(db, profile):
+    if db is None:
+        return {}
+    rows = db.execute(
+        """SELECT p.*,i.project_key,c.create_epoch,c.access FROM projects p
+           JOIN create_grants c USING(scope) LEFT JOIN inherited_grants i USING(scope)
+           WHERE p.profile=? AND p.reply=1
+           AND (c.access='readonly' OR (c.access='workspace' AND i.project_key IS NOT NULL))
+           ORDER BY p.project LIMIT 50""",
+        (profile,),
+    )
+    return {row["project"]: row for row in rows}
+
+
+def create_offer(row):
+    return dict(
+        project=row["project"],
+        epoch=digest(row["create_epoch"].encode())[:32],
+        access=row["access"],
+        key_id=digest(row["project_key"].encode())[:24] if row["project_key"] else None,
+    )
+
+
+def validate_create(row, job):
+    require(
+        row is not None
+        and valid_job_id(job)
+        and job.get("mode") == "create"
+        and canonical_id(job.get("parent_id"))
+        and job.get("project") == row["project"]
+        and job.get("epoch") == create_offer(row)["epoch"]
+        and job.get("access") == row["access"]
+        and job.get("permission_mode") == permission_mode(row)
+        and isinstance(job.get("text"), str)
+        and job["text"].strip()
+        and len(job["text"]) <= 4000,
+        "新建授权或请求已变化，请核对项目和电脑设置。",
+    )
+    model, effort = job.get("model"), job.get("effort")
+    require(
+        (model is None and effort is None)
+        or (isinstance(model, str) and model and (effort is None or isinstance(effort, str))),
+        "请重新选择本机支持的模型和推理强度。",
+    )
+    if permission_mode(row) == "readonly":
+        require(row["access"] == "readonly" and job.get("proof") is None, "只读项目权限不符。")
+        return
+    verify_signature(
+        row,
+        job.get("proof"),
+        [
+            "agentnote.create.v1",
+            job["id"],
+            row["project"],
+            job["epoch"],
+            row["access"],
+            model or "",
+            effort or "",
+            job["text"],
+        ],
+    )
+
+
+def check_create_policy(cfg, row, job):
+    policy = post(
+        cfg, dict(action="policy", source=cfg[2], project=row["project"], job_id=job["id"])
+    )
+    require(
+        policy.get("job_valid") is True and allowed(row, policy, job["id"])[1],
+        "新建请求已失效，请检查项目设置和设备授权。",
+    )
+
+
+def check_create_grant(db, cfg, row):
+    path = Path(row["cwd"])
+    require(
+        configuration() == cfg
+        and create_projects(db, profile_id(cfg)).get(row["project"]) == row
+        and path.is_dir()
+        and path.resolve(strict=True) == path,
+        "新建授权、目录或账户已更改。",
+    )
 
 
 def validate_job(cfg, job, mode, expected, running_id=None):
@@ -919,6 +1301,69 @@ class LocalCodex:
         )
         self.write({"method": "initialized"})
 
+    def models(self):
+        """Only publish public model IDs and supported effort names, never account data."""
+        choices = []
+        known = ("none", "minimal", "low", "medium", "high", "xhigh")
+        page = self.call("model/list", limit=32, includeHidden=False, _timeout=5)
+        for entry in page["data"][:32]:
+            model = entry.get("model")
+            if (
+                entry.get("hidden")
+                or not isinstance(model, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", model)
+                or any(item["model"] == model for item in choices)
+            ):
+                continue
+            supported = [
+                option.get("reasoningEffort") for option in entry["supportedReasoningEfforts"]
+            ]
+            choices.append(dict(model=model, efforts=[key for key in known if key in supported]))
+        return choices
+
+    def create(self, row, job):
+        self.initialize()
+        write = row["access"] == "workspace"
+        options = dict(
+            cwd=row["cwd"],
+            ephemeral=False,
+            sandbox="workspace-write" if write else "read-only",
+            approvalPolicy="on-request",
+            approvalsReviewer="user",
+        )
+        model, effort = job.get("model"), job.get("effort")
+        if model is not None:
+            # The advertised list is a cache, never authority for a later start.
+            require(
+                any(
+                    item["model"] == model and (effort is None or effort in item["efforts"])
+                    for item in self.models()
+                ),
+                "本机不支持所选模型或推理强度，请刷新后重试。",
+            )
+            options["model"] = model
+        response = self.call("thread/start", **options)
+        thread, sandbox = response["thread"], response["sandbox"]
+        self.thread = thread["id"]
+        self.check_thread(thread, row)
+        require(
+            canonical_id(self.thread)
+            and thread.get("ephemeral") is False
+            and not any(
+                thread.get(k)
+                for k in ("turns", "preview", "attachedToThreadId", "agentRole", "agentNickname")
+            )
+            and response.get("cwd") == row["cwd"]
+            and response.get("runtimeWorkspaceRoots", [row["cwd"]]) == [row["cwd"]]
+            and (model is None or response.get("model") == model)
+            and response.get("approvalPolicy") == "on-request"
+            and response.get("approvalsReviewer") == "user"
+            and sandbox["type"] == ("workspaceWrite" if write else "readOnly")
+            and sandbox.get("networkAccess", False) is False
+            and sandbox.get("writableRoots", []) in ([], [row["cwd"]]),
+            "新会话的目录、模型或权限与授权不符，未提交问题。",
+        )
+
     def attach(self, row):
         self.initialize()
         self.check_thread(self.call("thread/read", threadId=self.thread)["thread"], row)
@@ -945,7 +1390,7 @@ class LocalCodex:
             "当前回合已变化，请只从最新的已完成回复继续。",
         )
 
-    def submit(self, row, job, turn=None):
+    def submit(self, row, job, turn=None, *, create_access=None):
         params = dict(
             threadId=self.thread,
             input=[dict(type="text", text=job["text"])],
@@ -955,9 +1400,23 @@ class LocalCodex:
             result = self.call("turn/steer", expectedTurnId=turn, **params)
             require(result["turnId"] == turn, "未确认追加到当前回合。")
             return
-        # Overrides can persist beyond one turn. In inherit mode send only the
-        # text and identifiers; Codex applies its live policy and reviewer.
-        if permission_mode(row) == "readonly":
+        # Only a first turn sets the new thread's policy. When continuing an
+        # inherited session, leave the live policy and reviewer untouched.
+        if create_access is not None:
+            params.update(approvalPolicy="on-request", approvalsReviewer="user")
+            if job.get("effort") is not None:
+                params["effort"] = job["effort"]
+            if create_access == "workspace":
+                params["sandboxPolicy"] = dict(
+                    type="workspaceWrite",
+                    writableRoots=[],
+                    networkAccess=False,
+                    excludeTmpdirEnvVar=True,
+                    excludeSlashTmp=True,
+                )
+            else:
+                params["sandboxPolicy"] = dict(type="readOnly", networkAccess=False)
+        elif permission_mode(row) == "readonly":
             params["sandboxPolicy"] = dict(type="readOnly", networkAccess=False)
         result = self.call("turn/start", **params)
         tid = result["turn"]["id"]
@@ -1239,22 +1698,72 @@ def finish_tracked(cfg, row, job, turn, text):
     release_tracking(job["id"])
 
 
+def submit_tracked(agent, cfg, row, job, *, create_access=None):
+    if job.get("progress_sync") is True and progress_active(row, job["id"], "reply"):
+        agent.progress = ReplyProgress(cfg, row, job["id"])
+    # Both callers durably mark the only start attempt. A lost ACK can
+    # only trigger a read by exact clientUserMessageId, never replay.
+    turn = agent.submit(row, job, create_access=create_access)
+    track_turn(job, turn)
+    receipt(cfg, job, "running", steerable=bool(row["steer"]))
+    return turn, agent.wait(cfg, row, job, turn)
+
+
 def run_job(cfg, job, expected):
     row = validate_job(cfg, job, "reply", expected)
     with daemon() as conn:
         agent = LocalCodex(conn, row["thread"])
         agent.attach(row)
-        if job.get("progress_sync") is True and progress_active(row, job["id"], "reply"):
-            agent.progress = ReplyProgress(cfg, row, job["id"])
         check_before_submit(cfg, job, row)
-        # The recovery marker precedes the only start attempt. A lost ACK
-        # can only trigger a read by exact clientUserMessageId, never replay.
         with mobile_db() as db:
             db.execute("INSERT INTO tracking VALUES(?,?,?)", (job["id"], row["scope"], row["mid"]))
-        turn = agent.submit(row, job)
-        track_turn(job, turn)
-        receipt(cfg, job, "running", steerable=bool(row["steer"]))
-        text = agent.wait(cfg, row, job, turn)
+        turn, text = submit_tracked(agent, cfg, row, job)
+    finish_tracked(cfg, row, job, turn, text)
+
+
+def run_create(cfg, job, project):
+    validate_create(project, job)
+    check_create_policy(cfg, project, job)
+    jid, scope = job["id"], project["scope"]
+    # Reserve before thread/start. A lost response may leave an empty thread,
+    # but the same request must never start a second thread or a second turn.
+    with mobile_db() as db:
+        check_create_grant(db, cfg, project)
+        saved = db.execute(
+            "INSERT OR IGNORE INTO runs VALUES(?,?,NULL,?)", (jid, jid, int(time.time()))
+        )
+        require(saved.rowcount == 1, "已处理相同的新建请求，请在电脑核对。")
+    with daemon() as conn:
+        agent = LocalCodex(conn, None)
+        agent.create(project, job)
+        session = session_key(scope, agent.thread)
+        with mobile_db() as db:
+            check_create_grant(db, cfg, project)
+            require(
+                not db.execute("SELECT 1 FROM bindings WHERE thread=?", (agent.thread,)).fetchone(),
+                "该会话已绑定，未提交新问题。",
+            )
+        result = post(
+            cfg,
+            dict(action="create_bind", source=cfg[2], id=jid, session=session, epoch=job["epoch"]),
+        )
+        require(result.get("ok") is True, "未确认新会话绑定，未提交问题。")
+        check_create_policy(cfg, project, job)
+        with mobile_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            check_create_grant(db, cfg, project)
+            # No previous turn exists yet. The request UUID is a temporary
+            # anchor for steering and recovery, never a resumable Codex turn.
+            db.execute(
+                "INSERT INTO bindings VALUES(?,?,?,?,?,?)",
+                (session, scope, agent.thread, jid, job["parent_id"], int(time.time())),
+            )
+            db.execute("UPDATE runs SET session=? WHERE id=?", (session, jid))
+            db.execute("INSERT INTO tracking VALUES(?,?,?)", (jid, scope, job["parent_id"]))
+            if job.get("progress_sync") is True:
+                register_progress(db, scope, session, jid, "reply")
+        row = bindings(cfg, session=session)[session]
+        turn, text = submit_tracked(agent, cfg, row, job, create_access=project["access"])
     finish_tracked(cfg, row, job, turn, text)
 
 
@@ -2292,6 +2801,8 @@ def handle_task(cfg, job, row, recovery):
     try:
         if recovery:
             recover_job(cfg, job, row)
+        elif job.get("mode") == "create":
+            run_create(cfg, job, row)
         else:
             run_job(cfg, job, row)
     except Exception as exc:
@@ -2314,6 +2825,68 @@ class BridgeWorkers:
         self.cfg = cfg
         self.workers = {}
         self.retry_at = {}
+        self.create_at = self.models_at = 0
+        self.models = []
+
+    def claim_create(self, now):
+        if now < self.create_at:
+            return None
+        self.create_at = now + 6
+        profile = profile_id(self.cfg)
+        with mobile_db() as db:
+            if db is None:
+                return None
+            projects = create_projects(db, profile)
+            sent = db.execute(
+                "SELECT 1 FROM create_advertised WHERE profile=?", (profile,)
+            ).fetchone()
+            if not sent:
+                if not projects:
+                    return None
+                db.execute("INSERT OR IGNORE INTO create_advertised VALUES(?)", (profile,))
+        if projects and now >= self.models_at:
+            self.models_at = now + 300
+            try:
+                with daemon() as conn:
+                    agent = LocalCodex(conn, None)
+                    agent.initialize()
+                    self.models = agent.models()
+            except (TypeError, AttributeError, *BRIDGE_ERRORS):
+                # An old daemon may still support starting with desktop defaults.
+                self.models = []
+        payload = dict(
+            action="create_claim",
+            source=self.cfg[2],
+            projects=[create_offer(row) for row in projects.values()],
+            models=self.models if projects else [],
+        )
+        require(configuration() == self.cfg, "配置已变化，请核对后重启桥接。")
+        code, result = api(self.cfg[0], "/api/messages", self.cfg[1], payload)
+        if code == 422:
+            # A pre-0.9 server can still handle replies and other work.
+            self.create_at = now + 300
+            return None
+        require(code == 200 and "job" in result, "未确认新建对话状态。")
+        if not projects:
+            with mobile_db() as db:
+                db.execute(
+                    """DELETE FROM create_advertised WHERE profile=? AND NOT EXISTS (
+                       SELECT 1 FROM projects JOIN create_grants USING(scope) WHERE profile=?)""",
+                    (profile, profile),
+                )
+            return None
+        job = result["job"]
+        if job is None:
+            return None
+        require(
+            isinstance(job, dict)
+            and valid_job_id(job)
+            and job["id"] not in self.workers
+            and job.get("mode") == "create"
+            and isinstance(job.get("project"), str),
+            "无效的新建对话回执。",
+        )
+        return job, projects.get(job["project"])
 
     def _work(self, job, row, recovery):
         try:
@@ -2341,12 +2914,30 @@ class BridgeWorkers:
             (
                 dict(r)
                 for r in pending
-                if r["session"] not in self.workers and self.retry_at.get(r["session"], 0) <= now
+                if r["session"] not in self.workers
+                and r["id"] not in self.workers
+                and self.retry_at.get(r["session"], 0) <= now
             ),
             None,
         )
         recovery = job is not None
-        if not recovery:
+        try:
+            created = None if recovery else self.claim_create(now)
+        except BRIDGE_ERRORS:
+            # An unavailable creation endpoint must not starve existing replies,
+            # even if its timeout exceeds the normal polling interval.
+            self.create_at = time.monotonic() + 30
+            raise
+        if created:
+            # The opaque session does not exist until the local thread is known.
+            job, row = created
+            key = job["id"]
+        elif recovery:
+            # A long-running turn may leave the latest 100 eligible sessions while
+            # it is active. Recover its exact binding without widening new claims.
+            key = job["session"]
+            row = current.get(key) or bindings(self.cfg, session=key).get(key)
+        else:
             available = [s for s in current if s not in self.workers and s not in blocked]
             if not available:
                 return False
@@ -2354,15 +2945,14 @@ class BridgeWorkers:
             if job is None:
                 return False
             require(
-                isinstance(job, dict) and job.get("session") in available and valid_job_id(job),
+                isinstance(job, dict)
+                and job.get("mode") == "reply"
+                and job.get("session") in available
+                and valid_job_id(job),
                 "无效的任务领取回执。",
             )
-        key = job["session"]
-        # A long-running turn may leave the latest 100 eligible sessions while
-        # it is active. Recover its exact binding without widening new claims.
-        row = current.get(key)
-        if recovery and row is None:
-            row = bindings(self.cfg, session=key).get(key)
+            key = job["session"]
+            row = current[key]
         args = job, row, recovery
         if once:
             handle_task(self.cfg, *args)
@@ -2388,9 +2978,10 @@ def bridge(once=False, check=False, *, background=False):
         )
         with mobile_db() as db:
             history_count = len(list(project_rows(db, profile_id(cfg), history=True))) if db else 0
+            create_count = len(create_projects(db, profile_id(cfg)))
         require(
             not history_count or compatible_service(data["version"], 7),
-            "历史同步需要 v0.7 或 v0.8 云端。",
+            "历史同步需要 v0.7 至 v0.9 云端。",
         )
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
         require(code == 404, f"发送端权限检查失败，HTTP {code}。")
@@ -2398,6 +2989,10 @@ def bridge(once=False, check=False, *, background=False):
         print(
             f"本机已绑定会话数 {len(bindings(cfg))}，历史项目数 {history_count}。未领取消息或启动模型。"
         )
+        if create_count:
+            print(f"本机允许手机新建对话的项目数 {create_count}。")
+            if not compatible_service(data["version"], 9):
+                print("新建对话需将云端升级至 v0.9。现有追问可继续使用。")
         return data["version"]
     lock = config_file().with_name("bridge.lock")
     with os.fdopen(os.open(lock, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600), "r+b") as fp:
@@ -2692,7 +3287,7 @@ def start():
         require(configuration() == cfg, "发送端配置已变化，请重新核对。")
         version = check_start()
         if old is None:
-            require(compatible_service(version, 7), "按需读取历史需要 v0.7 或 v0.8 云端。")
+            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.9 云端。")
             require(
                 post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
                 "服务器不支持继承电脑权限，请先升级。",
@@ -2722,6 +3317,9 @@ def main():
     commands.add_parser("test").add_argument("kind", choices=list(EVENTS))
     mobile = commands.add_parser("mobile", help="当前目录的手机同步授权")
     operation = mobile.add_subparsers(dest="operation", required=True)
+    operation.add_parser("manage", help="交互管理各项目的手机授权")
+    create = operation.add_parser("create", help="允许手机在当前项目新建对话")
+    create.add_argument("mode", choices=["off", "readonly", "workspace"])
     enable = operation.add_parser("enable")
     enable.add_argument("--project", required=True, help="在手机上显示的项目简称")
     enable.add_argument("--reply", action="store_true", help="允许手机追问本目录已同步的会话")

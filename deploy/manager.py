@@ -214,6 +214,8 @@ class Manager:
                 self.shortcut()
             elif action == "mobile":
                 require(release.version(current["version"]) >= (0, 8, 0), "请升级至 v0.8。")
+                if mobile and mobile[0] in ("manage", "create"):
+                    require(release.version(current["version"]) >= (0, 9, 0), "请升级至 v0.9。")
                 args.extend(mobile)
             else:
                 args.append("--stop" if stop else "--status")
@@ -360,10 +362,16 @@ def main():
     parser.add_argument("role", choices=["server", "client"])
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status").add_argument("--offline", action="store_true")
-    commands.add_parser("start", help="在当前项目启动手机桥接和 Codex（仅客户端）")
-    mobile = commands.add_parser("mobile", help="查看项目或管理文件、运行过程授权（仅客户端）")
+    start = commands.add_parser("start", help="在当前项目启动手机桥接和 Codex（仅客户端）")
+    # Installed anc shortcuts forward all arguments to start. Preserve their bytes.
+    start.add_argument("option", nargs="?", choices=["manage"], help="仅管理手机授权")
+    mobile = commands.add_parser("mobile", help="查看项目或管理手机授权（仅客户端）")
     feature = mobile.add_subparsers(dest="feature", required=True)
     feature.add_parser("list")
+    feature.add_parser("manage", help="交互管理各项目的手机授权")
+    feature.add_parser("create", help="允许手机新建对话").add_argument(
+        "state", choices=["off", "readonly", "workspace"]
+    )
     for name in ("media", "progress"):
         feature.add_parser(name).add_argument("state", choices=["on", "off"])
     bridge = commands.add_parser("bridge", help="检查或停止后台桥接（仅客户端）")
@@ -388,10 +396,14 @@ def main():
     if args.role == "server":
         os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
     mgr = Manager(args.role)
-    if args.action in ("start", "bridge"):
+    if args.action == "start" and args.option == "manage":
+        mgr.client_entry("mobile", mobile=["manage"])
+    elif args.action in ("start", "bridge"):
         mgr.client_entry(args.action, stop=getattr(args, "stop", False))
     elif args.action == "mobile":
-        options = ["list"] if args.feature == "list" else [args.feature, args.state]
+        options = [args.feature]
+        if hasattr(args, "state"):
+            options.append(args.state)
         mgr.client_entry("mobile", mobile=options)
     elif args.action == "status":
         mgr.status(args.offline)

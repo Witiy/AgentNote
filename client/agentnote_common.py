@@ -244,6 +244,14 @@ def mobile_db(create=False):
             # Send one final empty advertisement even after the last project is removed.
             db.execute("""CREATE TABLE IF NOT EXISTS history_advertised (
                 profile TEXT PRIMARY KEY)""")
+            # An existing reply grant never authorizes starting a thread. Each
+            # change of access invalidates pending requests from the old grant.
+            db.execute("""CREATE TABLE IF NOT EXISTS create_grants (
+                scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
+                create_epoch TEXT UNIQUE NOT NULL,
+                access TEXT NOT NULL CHECK (access IN ('readonly', 'workspace')))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS create_advertised (
+                profile TEXT PRIMARY KEY)""")
             db.execute("""CREATE TABLE IF NOT EXISTS prompt_turns (
                 epoch TEXT REFERENCES prompt_grants(epoch) ON DELETE CASCADE,
                 session TEXT, turn TEXT, stamp INTEGER NOT NULL,
@@ -281,6 +289,22 @@ PROJECTS = """SELECT p.*, i.project_key, g.epoch, h.history_epoch FROM projects 
 
 def project_row(db, profile, cwd):
     return db.execute(PROJECTS + " AND cwd=?", (profile, cwd)).fetchone()
+
+
+def management_rows(db, profile, cwd=None):
+    """Take a consistent snapshot for review and compare it again before saving."""
+    return db.execute(
+        f"""SELECT p.*, r.scope AS progress, m.media_epoch, c.create_epoch, c.access
+            FROM ({PROJECTS} AND (? IS NULL OR cwd=?)) AS p
+            LEFT JOIN progress_grants r USING(scope)
+            LEFT JOIN media_grants m USING(scope)
+            LEFT JOIN create_grants c USING(scope) ORDER BY p.project""",
+        (profile, cwd, cwd),
+    )
+
+
+def management_row(db, profile, cwd):
+    return management_rows(db, profile, cwd).fetchone()
 
 
 def project_rows(db, profile, *, history=False):

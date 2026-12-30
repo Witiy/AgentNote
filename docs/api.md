@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.8.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.9.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 ## 消息往返
 
@@ -192,6 +192,25 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 | 发送端 | POST `/api/messages` | `media_claim` 带 `source`，`media_upload` 带原分片或错误字段，`media_revoke` 带 `source,project` |
 
 原有角色、发送端来源限制、项目授权、分片上限和一次消费规则不变。两套路径共用请求编号、内存队列与上传限流。手机取回成功时直接返回二进制，等待中仍返回 202。阅读器代码由同源 `GET /api/version?pdfjs=5.6.205&asset=pdf.min.mjs` 等提供，限上述三个固定名称。
+
+## v0.9 项目新建对话
+
+以下动作复用原有 HTTPS 路径。项目按账户、设备和项目简称定位。共享旧发送端令牌的设备还须匹配 `source`。字段之外的数据会被拒绝，手机不能指定本机目录、已有会话、命令参数或审批策略。
+
+| 角色与路径 | 操作 | 必要数据及结果 |
+| --- | --- | --- |
+| 电脑 `POST /api/messages` | `create_claim` | `source`、完整 `projects` 列表和可选 `models`。返回 `job` 或空值。空项目列表撤销公告 |
+| 手机 `GET /api/inbox?catalog=1` | 查看目录 | `create_projects` 含设备、来源、项目、`updated`、`epoch`、`access`、`permission_mode`、`key_id`、`models` 和 `project_pinned`。历史目录也返回置顶状态 |
+| 手机 `POST /api/preferences` | `project_pin` | `device`、`source`、`project`、布尔值 `pinned`，用于已公告但还没有消息的项目。有消息时仍可使用 `organize` |
+| 手机同上 | `create` | `device`、`source`、`project`、本次 UUID v4 `id`、`epoch`、`access`、去首尾空白后 1 至 4000 字符的 `text`。按需包含 `model`、`effort`、`proof` |
+| 手机同上 | `create_status` | 仅 `id`。和创建时一样返回 `id`、`status`、可空的 `session` 与 `error`。仅原手机可查。404 时先核对项目，禁止自动重发 |
+| 电脑 `POST /api/messages` | `policy` | `source`、`project`、`job_id`。分别在新建本机线程和发送首条输入之前要求 `job_valid=true` |
+| 电脑同上 | `create_bind` | `source`、`id`、`epoch` 和由本机生成的 `session`。同一绑定重试返回 `ok=true`。拒绝已有会话或绑定到不同会话 |
+
+- 每次公告最多 50 个项目。每项含 `project`、32 位小写十六进制 `epoch`、`access`（`readonly` 或 `workspace`）和可空的 24 位 `key_id`。每台电脑最多 32 个模型，每项含 `model` 和去重的 `efforts` 数组，支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh` 中本机可用的子集。不指定模型时沿用电脑默认且不得单选强度。
+- 授权公告有效期 45 秒。每账户每分钟最多 10 次新建。相同手机、编号和内容重试只返回当前状态，内容冲突返回 409。领取前为 `queued`，20 秒内只能领取一次。领取后为 `received`，须在 90 秒内完成绑定。绑定时变为 `bound`，会话详情里的 `mobile_start=true` 表示只展示首条用户输入与任务，不渲染占位回答。绑定前可用 `receipt` 报告 `failed`，超时为 `expired`。绑定后首轮用相同编号复用追问回执、心跳和结果协议。
+- 电脑领取的 `job` 包含 `mode=create`、`id`、`parent_id`、`project`、`epoch`、`access`、`permission_mode`、`text`、`model`、`effort`、`proof`、`progress_sync`。授权代次、模式和选项必须匹配。普通只读项目无签名。继承项目无论只读还是写入均要求项目验证码签名。只有电脑在继承项目上明确授权写入时，才允许新建写入会话。
+- 签名与续聊同样采用 HMAC-SHA256 和紧凑 UTF-8 JSON。按顺序编码 `["agentnote.create.v1", id, project, epoch, access, model或空字符串, effort或空字符串, text]`，输出 64 位小写十六进制。签名只由电脑校验，项目验证码不上传。
 
 ## 参考实现
 

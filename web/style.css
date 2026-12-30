@@ -1321,15 +1321,26 @@ nav button {
 #appTop {
   margin-bottom: 18px;
 }
-#areas {
-  border: 0;
-  border-radius: 14px;
-  margin: 0 0 20px;
-  padding: 4px;
-  background: #e5ece7;
-  gap: 4px;
+#appTop .brand {
+  margin-right: auto;
 }
-#areas button,
+#tabs {
+  justify-content: space-between;
+  gap: 6px;
+}
+#tabs button {
+  font-size: 14px;
+}
+#openDirectory {
+  margin: -9px 0 6px -4px;
+}
+#inbox.browsing #quickState {
+  display: none;
+}
+#openInbox,
+#openDirectory,
+#dirRefresh,
+#newChat,
 #dirBack,
 #searchToggle,
 #searchBar,
@@ -1347,20 +1358,17 @@ nav button {
   align-items: center;
   gap: 7px;
 }
-#areas button {
-  border: 0;
-  border-radius: 11px;
-  flex: 1;
-  padding: 6px;
+#openInbox {
+  position: relative;
+  color: var(--green);
+  width: 44px;
+  border-radius: 50%;
+  padding: 0;
   justify-content: center;
-  min-height: 40px;
 }
-#areas [aria-pressed='true'] {
-  background: #fff;
-  box-shadow: 0 1px 5px #19302c14;
-}
-#areas svg {
-  width: 18px;
+#openInbox svg {
+  width: 21px;
+  height: 21px;
 }
 .dir-count,
 #inboxCount {
@@ -1373,21 +1381,11 @@ nav button {
   border-radius: 20px;
 }
 #inboxCount {
+  position: absolute;
+  right: -4px;
+  top: -4px;
   background: #a84e15;
-}
-#appTop #quickState {
-  margin: 0 0 0 auto;
-  border-radius: 50%;
-  width: 44px;
-  justify-content: center;
-  padding: 0;
-}
-#appTop #quickState span:not(:first-child) {
-  display: none;
-}
-#appTop #quickState svg {
-  width: 20px;
-  height: 20px;
+  box-shadow: 0 0 0 2px var(--back);
 }
 #dirPath {
   display: flex;
@@ -1406,12 +1404,14 @@ nav button {
   min-width: 0;
 }
 #dirTitle {
+  margin-right: auto;
   font-size: 23px;
   letter-spacing: -0.4px;
 }
 #dirHeading {
   margin-bottom: 8px;
 }
+#dirRefresh,
 #searchToggle,
 #chatRefresh,
 #exitThread {
@@ -1434,12 +1434,58 @@ nav button {
   border-radius: 12px;
   background: white;
 }
+.home-section + .home-section,
 #recent {
-  margin-top: 26px;
+  margin-top: 22px;
 }
-#recent h2 {
-  margin: 0 0 12px;
-  font-size: 18px;
+#running {
+  margin-top: 12px;
+}
+.home-section h2 {
+  margin: 0 0 10px;
+  font-size: 16px;
+  font-weight: 600;
+}
+#running h2 {
+  color: var(--green);
+}
+#newChat {
+  width: 100%;
+  justify-content: center;
+  min-height: 50px;
+  border-radius: 14px;
+  margin-bottom: 10px;
+  font-size: 16px;
+}
+.start-access {
+  margin: 4px 0 14px;
+}
+.start-access,
+.start-hint,
+.start-status {
+  font-size: 13px;
+  color: var(--muted);
+}
+.start-hint,
+.start-status {
+  margin-top: 12px;
+}
+.start-form textarea {
+  border-radius: 14px;
+  background: #fafcfa;
+  font-size: 16px;
+  margin-bottom: 18px;
+}
+.start-choices {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 12px;
+}
+.start-choices select {
+  margin-top: 6px;
+  width: 100%;
+  background: white;
+  text-overflow: ellipsis;
 }
 .dir-list:empty {
   display: none;
@@ -1845,9 +1891,6 @@ body:has(#inbox.chatting:not([hidden]) #composer .recover-turn) #message {
 }
 
 /* Directory actions and per-turn status */
-#pinned h2 {
-  margin: 24px 0 12px;
-}
 .dir-item,
 .task-status,
 .more,

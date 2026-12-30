@@ -383,7 +383,7 @@ def timing_smoke(page):
     page.clock.install(time=NOW)
     page.clock.pause_at((SECONDS + 86400) * 1000)
     page.goto(ORIGIN)
-    recent = page.locator("#recentRows .task-time")
+    recent = page.locator("#runningRows .task-time")
     assert recent.inner_text() == "12 秒"
     page.clock.run_for(2000)
     assert recent.inner_text() == "14 秒" and len(requests) == 1
@@ -793,10 +793,10 @@ def live_prompt_smoke(page, origin, tokens, http):
             listing = response.value.json()
             assert not listing["items"] and marker not in str(listing)
             assert listing["catalog"][0]["temporary"] is True
-            page.wait_for_selector('#recentRows .task-status[data-state="running"]')
-            assert "3 分" in page.inner_text("#recentRows .task-time")
+            page.wait_for_selector('#runningRows .task-status[data-state="running"]')
+            assert "3 分" in page.inner_text("#runningRows .task-time")
             with page.expect_response(lambda r: "chat=1" in r.url) as response:
-                page.click("#recentRows .session-row")
+                page.click("#runningRows .session-row")
             detail = response.value.json()
             assert not detail["items"] and detail["pending_input"]["text"] == turn["desktop_prompt"]
         # Leave the idle chat open. A new desktop input must appear without a manual refresh.
@@ -932,6 +932,8 @@ def conversation_smoke(page, origin, tokens, http):
     page.wait_for_selector("#directory")
     page.click("#openInbox")
     page.wait_for_selector("#tabs")
+    assert not page.locator("article:visible").count()
+    page.click("#all")
     assert page.inner_text(".permission-mode.readonly") == "只读"
     page.select_option("#project", "Project B")
     assert page.locator("article:visible").count() == 1
@@ -982,6 +984,7 @@ def conversation_smoke(page, origin, tokens, http):
     page.wait_for_selector("#openInbox")
     if page.is_visible("#directory"):
         page.click("#openInbox")
+        page.click("#all")
     page.wait_for_selector(".receipt.running")
     page.select_option("#project", "Project B")
     page.click("article:visible .history")
