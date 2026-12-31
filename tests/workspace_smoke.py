@@ -222,6 +222,8 @@ def workspace(page, output):
     assert page.inner_text("#inboxCount") == "1"
     snap("home")
     page.click("#openInbox")
+    assert page.locator("article:visible").count() == 5
+    page.click("#notices")
     assert page.locator("article:visible").count() == 2
     snap("notifications")
     page.click("#all")
@@ -1100,7 +1102,7 @@ def inbox_loopback(page, origin, tokens, http, output=None):
             "处理完成。\n**2 个文件校验失败。**\n请确认下载目录是否正确。",
         ]
     ):
-        post_api(
+        sent = post_api(
             http,
             origin,
             "messages",
@@ -1114,6 +1116,15 @@ def inbox_loopback(page, origin, tokens, http, output=None):
             title="Codex 回合结束",
             body=text,
             full_text=text,
+        )
+        post_api(
+            http,
+            origin,
+            "preferences",
+            tokens["phone"],
+            action="organize",
+            id=sent["id"],
+            title=("样本检查", "下载校验")[idx],
         )
     post_api(
         http,
@@ -1131,8 +1142,15 @@ def inbox_loopback(page, origin, tokens, http, output=None):
     page.fill("#token", tokens["phone"])
     page.click("#loginSubmit")
     page.click("#openInbox")
-    page.click("#all")
     page.wait_for_selector(".dismiss-notice")
+    assert page.get_attribute("#all", "aria-pressed") == "true"
+    assert page.text_content("#inboxCount") == "3"
+    assert page.locator(".turn-title").count() == 2
+    assert page.locator(".turn-title").first.inner_text() == "实验室电脑 - 测序质控 - 下载校验"
+    assert (
+        "请确认下载目录"
+        in page.locator("article", has_text="校验失败").locator(".body").inner_text()
+    )
     assert "12 个样本通过检查" in page.inner_text("#cards")
     assert "已完成。" not in page.inner_text("#cards")
     snap("inbox")

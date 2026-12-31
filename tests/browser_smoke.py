@@ -960,6 +960,8 @@ def conversation_smoke(page, origin, tokens, http):
     page.wait_for_selector("#directory")
     page.click("#openInbox")
     page.wait_for_selector("#tabs")
+    assert page.locator("article:visible .turn-title").count() == 2
+    page.click("#notices")
     assert not page.locator("article:visible").count()
     page.click("#all")
     assert page.inner_text(".permission-mode.readonly") == "只读"

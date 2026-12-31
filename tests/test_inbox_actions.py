@@ -128,6 +128,89 @@ class InboxActions(AccountFixture):
         self.assertEqual(summary("ok\n令牌：sensitive\n请确认 3 个样本"), "请确认 3 个样本")
         self.assertLessEqual(len(summary("很长" * 8000, 120)), 120)
 
+    def test_final_sections_and_retry_outcomes(self):
+        summary = self.package.push.summary
+        self.assertEqual(summary("可以。保持默认设置即可。"), "可以。保持默认设置即可。")
+        self.assertEqual(
+            summary("首次下载失败。第二次下载失败。最终 12 个文件通过校验。"),
+            "最终 12 个文件通过校验。",
+        )
+        self.assertEqual(
+            summary(
+                "## 总结\n第一次失败。\n## 三、核心结论\n**全部通过**。\n## 下一步\n请确认文件。"
+            ),
+            "全部通过。",
+        )
+        self.assertEqual(
+            summary("Error: 12 failed.\n**TL;DR:** All files passed.\n### Notes\nPlease confirm."),
+            "All files passed.",
+        )
+        self.assertEqual(
+            summary("请确认 3 件事。\n```\n## 最终结论\n虚构内容\n```\n**总结：** 2 项未通过。"),
+            "2 项未通过。",
+        )
+        self.assertEqual(
+            summary("## 总结\nAPI_KEY: sensitive\n> 请确认失败。\n下载速度为 3.5 MB/s。"),
+            "下载速度为 3.5 MB/s。",
+        )
+        self.assertEqual(
+            summary("可以直接读取现有结果。\n\n## 原理\n" + "第 2 步失败。" * 60),
+            "可以直接读取现有结果。",
+        )
+        self.assertLessEqual(len(summary("总结：" + "好" * 119990)), 120)
+
+    def test_shared_title_and_late_summary_for_each_turn(self):
+        sub = subscription()
+        sub["endpoint"] += "-turns"
+        self.post("/api/subscribe", self.phone, sub)
+        settings = self.c.get(PHONE + "?mobile=1", headers=self.phone).json()
+        rule = dict(project="Study", levels=dict(stop="push"))
+        self.action("mobile", **dict(settings, preview="summary", rules=[rule]))
+        first = self.send(answer(body="下载检查"))
+        self.action("organize", id=first, title="下载进度")
+        text = "此前 2 个文件失败。\n" + "背景。" * 5000 + "\n## 总结\n12 个文件均已通过校验。"
+        mid = uid()
+        for i in range(0, len(text), 5000):
+            self.post(
+                AGENT,
+                self.agent,
+                dict(
+                    action="chunk",
+                    id=mid,
+                    project="Study",
+                    index=i // 5000,
+                    text=text[i : i + 5000],
+                ),
+            )
+        self.send(answer(id=mid, body=text[:179] + "…", full_text=None, chunks=4))
+        expected = "Lab - Study - 下载进度"
+        self.assertEqual(self.push.call_args.args[-1], (expected, "12 个文件均已通过校验。"))
+        self.assertEqual(self.get(id=mid)["full_text"], text)
+        latest = self.send(answer(body="总结：报告已保存。", full_text="总结：报告已保存。"))
+        self.assertEqual(self.push.call_args.args[-1], (expected, "报告已保存。"))
+        rows = {r["id"]: r for r in self.get()["items"]}
+        self.assertEqual({r["notice_title"] for r in rows.values()}, {expected})
+        self.assertEqual(rows[mid]["body"], "12 个文件均已通过校验。")
+        self.assertEqual(rows[latest]["body"], "报告已保存。")
+        self.action("organize", id=latest, title="更名后")
+        self.assertEqual(self.get(id=first)["notice_title"], "Lab - Study - 更名后")
+        other = self.send(answer(project="Elsewhere", body="独立主题"))
+        self.assertEqual(self.get(id=other)["notice_title"], "Lab - Elsewhere - 独立主题")
+
+    def test_notice_title_isolation_and_private_names(self):
+        a = answer(source="A", body="A topic")
+        b = answer(source="B", body="B topic")
+        for item in [a, b]:
+            self.post(AGENT, self.original, item)
+        self.post(PHONE, self.owner, dict(action="organize", id=a["id"], title="安装"))
+        owner = {x["id"]: x["notice_title"] for x in self.inbox(self.owner)}
+        self.assertEqual(owner[a["id"]], "A - Study - 安装")
+        self.assertEqual(owner[b["id"]], "B - Study - B topic")
+        mid = self.send(answer(body="另一个账号", desktop_prompt="私人输入", prompt_allowed=True))
+        self.assertEqual(self.get(id=mid)["notice_title"], "Lab - Study - 另一个账号")
+        self.action("organize", id=mid, title="token: private")
+        self.assertNotIn("private", self.get(id=mid)["notice_title"])
+
     def test_notification_summary_and_privacy(self):
         self.post("/api/subscribe", self.phone, subscription())
         settings = self.c.get(PHONE + "?mobile=1", headers=self.phone).json()
@@ -152,7 +235,8 @@ class InboxActions(AccountFixture):
             if preview == "title":
                 self.assertEqual(banner, "回合结束")
             else:
-                self.assertEqual("Study", banner[0])
+                self.assertEqual("Lab - Study - 请确认剩余 2 个样本的名称", banner[0])
+                self.assertEqual(body, banner[1])
                 self.assertIn("12 个样本", banner[1])
                 self.assertNotIn("rm sample", str(banner))
         self.send(message("permission", body="hidden"))

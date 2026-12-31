@@ -908,6 +908,13 @@ nav button {
   font-size: 12px;
   color: #dcf4ec;
 }
+.turn-title {
+  overflow-wrap: anywhere;
+  font-size: 16px;
+  line-height: 1.45;
+  color: var(--green);
+}
+.unread .turn-title::before,
 .unread .source::before {
   display: inline-block;
   content: '';

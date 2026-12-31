@@ -2257,8 +2257,10 @@ function card(item) {
   const root = element('article', 'sheet ' + item.status, '');
   root.dataset.id = item.id;
   const info = element('div', 'info', '');
+  const turnTitle = item.category === 'stop' && item.session && item.notice_title;
+  if (turnTitle) info.append(permissionBadge(item));
+  else info.append(element('span', 'source', item.source));
   info.append(
-    element('span', 'source', item.source),
     element('time', '', stamp(item.created_at)),
     element('span', 'pill', labels[item.status]),
   );
@@ -2269,25 +2271,16 @@ function card(item) {
       info.firstChild,
     );
   root.append(info);
-  if (item.project || item.session) {
+  if (!turnTitle && (item.project || item.session)) {
     const project = element('div', 'project-name', '');
     const text = [item.project, item.session && '会话 ' + item.session.slice(-6)];
     project.append(element('span', '', text.filter(Boolean).join(' · ')));
     if (item.session && item.category === 'stop') project.append(permissionBadge(item));
     root.append(project);
   }
-  let heading = item.title, detail = item.body;
-  if (item.category === 'stop' && item.session && inboxActions && item.has_full) {
-    const custom = catalog?.find((r) => sameChat(r, item))?.custom_title;
-    const [first, ...rest] = detail.split(' · ');
-    if (!custom && first && [...first].length <= 36) {
-      heading = first;
-      detail = rest.join(' · ');
-    } else heading = custom || '对话回复';
-  }
-  const summary = element('p', 'body', detail);
-  root.append(element('h2', '', heading));
-  if (detail) root.append(summary);
+  const summary = element('p', 'body', item.body);
+  root.append(element('h2', turnTitle ? 'turn-title' : '', turnTitle || item.title));
+  if (item.body) root.append(summary);
   if (item.status === 'pending') root.append(formFor(item));
   if (item.status === 'answered') {
     const answer = element('div', 'answer', item.answer);
@@ -4271,7 +4264,7 @@ $('openDirectory').onclick = () => {
   changeScope();
 };
 $('openInbox').onclick = () => {
-  openFolder(false, false, true);
+  openFolder(false);
   window.scrollTo(0, 0);
 };
 function layout() {
@@ -4717,8 +4710,8 @@ function render() {
       item.source,
       item.body,
       item.title,
+      item.notice_title,
       inboxActions,
-      item.session && catalog?.find((r) => sameChat(r, item))?.custom_title,
       autoExpand,
       mobileEnabled,
     ]);
@@ -4883,7 +4876,7 @@ async function sync(onConnected) {
       if (location.hash) directory = false;
       if (!catalog) noticesOnly = false;
       const count = result.items.filter(
-        (i) => isNotice(i) && (i.status === 'pending' || i.read === false),
+        (i) => i.status === 'pending' || i.read === false,
       ).length;
       $('openInbox').setAttribute('aria-label', count ? '通知中心，' + count + ' 条待处理或未读' : '通知中心');
       $('inboxCount').textContent = count;
@@ -5589,7 +5582,7 @@ function paintMobile() {
       : '会话设置已保存';
   $('previewHint').hidden = mobileDraft.preview === 'generic';
   $('previewHint').textContent = mobileDraft.preview === 'summary'
-    ? '锁屏会显示项目名和回答要点。请先开启全文同步，并将「回合结束」设为推送。'
+    ? '锁屏会显示设备、项目、对话名称和本轮总结。请先开启全文同步，并将「回合结束」设为推送。'
     : '旁人也可能在锁屏上看到消息标题。';
   setDirty();
 }

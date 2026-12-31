@@ -284,6 +284,58 @@ def send_push(row, kind, mid, ttl, preview=None):
     return code
 
 
+def notice_titles(db, uid, mids, cutoff):
+    """Resolve one page of Stop titles without loading prompts, logs or full answers."""
+    if not mids:
+        return {}
+    marks = ",".join("?" for _ in mids)
+    rows = db.execute(
+        f"""SELECT n.mid,n.project,n.session,coalesce(dev.name,m.source) AS device_name,
+              label.title AS custom_title,
+              CASE WHEN first.connected_turn IS NULL AND NOT EXISTS(
+                SELECT 1 FROM an_creates c WHERE c.uid=n.uid AND c.mid=first.mid)
+                THEN opening.body END AS first_body
+            FROM an_notes n JOIN messages m ON m.id=n.mid
+            LEFT JOIN an_devices dev ON dev.uid=n.uid AND dev.id=n.device
+            LEFT JOIN an_topics label ON label.uid=n.uid AND label.device=n.device
+              AND label.origin=CASE WHEN n.device='owner' THEN m.source ELSE '' END
+              AND label.project=n.project AND label.session=n.session
+            LEFT JOIN an_notes first ON first.seq=(
+              SELECT prior.seq FROM an_notes prior
+              JOIN an_delivery d ON d.mid=prior.mid AND d.category='stop'
+              JOIN messages original ON original.id=prior.mid
+              WHERE prior.uid=n.uid AND prior.device=n.device AND prior.project=n.project
+                AND prior.session=n.session AND (n.device!='owner' OR original.source=m.source)
+                AND original.created_at>?
+              ORDER BY prior.seq LIMIT 1)
+            LEFT JOIN messages opening ON opening.id=first.mid
+            WHERE n.uid=? AND n.mid IN ({marks}) AND n.session IS NOT NULL AND n.project IS NOT NULL""",
+        (cutoff, uid, *mids),
+    )
+    titles = {}
+    for row in rows:
+        # A mobile-created catalog title can be the user's first prompt. Only
+        # derive automatic notification names from an actual answer.
+        name = row["custom_title"]
+        if not name:
+            # The catalog uses up to 48 characters of the opening answer.
+            # Keep just its lead phrase so the title doesn't repeat a whole reply.
+            lead = (row["first_body"] or "").strip("#>* `")
+            name = re.split(r"[。！？\n]| · |(?<=\.)\s", lead, maxsplit=1)[0]
+        if not name or push.unsafe_preview(name) or push.TEMPLATE.fullmatch(name):
+            name = "对话 " + row["session"][-6:]
+        device = row["device_name"]
+        project = row["project"]
+        titles[row["mid"]] = " - ".join(
+            (
+                "设备" if push.unsafe_preview(device) else push.brief(device, 24),
+                "项目" if push.unsafe_preview(project) else push.brief(project, 30),
+                push.brief(name, 48 if row["custom_title"] else 18),
+            )
+        )
+    return titles
+
+
 def fanout(uid, kind, mid, ttl, project):
     # Recheck rules and the exact phone subscription after the commit.
     with connect(uid=uid) as db:
@@ -297,8 +349,12 @@ def fanout(uid, kind, mid, ttl, project):
         ).fetchone()
         if not msg:
             return
+        sync = cfg.allowed(project)["sync"]
+        notice_title = None
+        if kind == "stop" and cfg.preview == "summary" and sync:
+            notice_title = notice_titles(db, uid, [mid], now() - cfg.retention * 86400).get(mid)
         preview = push.preview_for(
-            cfg.preview, kind, project, msg["title"], msg["body"], cfg.allowed(project)["sync"]
+            cfg.preview, kind, project, msg["title"], msg["body"], sync, notice_title
         )
         rows = db.execute(
             """SELECT s.endpoint,s.payload,e.device FROM subs s
@@ -812,7 +868,11 @@ def cards(db, rows, cfg, uid, detail=False):
         card(r, jobs.get(r["id"]), r["id"] in targets and r["device"] in active, detail)
         for r in rows
     ]
+    mids = [r["id"] for r in result if r["session"] and r["category"] == "stop"]
+    titles = notice_titles(db, uid, mids, now() - cfg.retention * 86400)
     for item in result:
+        if item["id"] in titles:
+            item["notice_title"] = titles[item["id"]]
         if item["category"] == "stop" and item["project"] in disabled:
             item["stop_disabled"] = True
     return result

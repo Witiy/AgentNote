@@ -149,6 +149,9 @@ class Creation(AccountFixture):
         self.assertEqual(self.get(catalog=1)["catalog"][0]["task"], "approval")
         result = answer(job_id=job["id"])
         self.post(AGENT, self.agent, result)
+        title = self.get()["items"][0]["notice_title"]
+        self.assertNotIn(self.req["text"], title)
+        self.assertEqual(title, "Lab - Study - 对话 " + SESSION[-6:])
         page = self.get(chat=1, **self.thread)
         self.assertEqual(page["conversation"]["count"], 1)
         self.assertEqual(len(page["items"]), 2)

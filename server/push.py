@@ -23,7 +23,7 @@ PRIVATE = re.compile(
 )
 TEMPLATE = re.compile(
     r"^(?:好的|收到|(?:已|已经)?完成了?|处理完成|任务已完成|已处理|本轮已结束|Codex 回合结束|"
-    r"done|completed|here(?:'s| is) the result|结果如下|以下是结果|总结|结论|结果|摘要)[！!。.:：，,\s]*$",
+    r"ok|done|completed|here(?:'s| is) the result|结果如下|以下是结果|总结|结论|结果|摘要)[！!。.:：，,\s]*$",
     re.I,
 )
 ATTENTION = re.compile(
@@ -38,16 +38,34 @@ RESULT = re.compile(
 )
 
 
+def unsafe_preview(text):
+    return PRIVATE.search(text) or re.search(r"(?:https?://|sandbox:|(?:^|\s)/)\S+|```|~~~", text)
+
+
 def brief(text, limit):
     clean = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
     return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
 
 
-def summary(text, limit=180):
-    """Rank short excerpts, retaining genuine numbers and negations verbatim."""
-    candidates = []
+# Match standalone section titles and inline labels, never a mention in prose.
+SUMMARY_LABEL = re.compile(
+    r"^(?:(?:[一二三四五六七八九十]+|\d+)[、.)]\s*)?"
+    r"(?:核心结论|最终结论|主要结论|结论|最终结果|本轮总结|总结|小结|摘要|一句话总结|"
+    r"一句话结论|简短结论|简要总结|核心结果|简而言之|综上所述|总的来说|TL\s*;?\s*DR|(?:final |executive )?summary|"
+    r"conclusions?|final results?|bottom line|in summary)(?:\s*[:：，,]\s*|$)",
+    re.I,
+)
+FINAL = re.compile(
+    r"^(?:最终(?!目标)|最后[，,]|目前已|现已|重试后|再次尝试后|finally\b|after retry\b|on retry\b)",
+    re.I,
+)
+
+
+def excerpts(text, limit):
+    """Yield (section, sentence) from the synced final reply, in document order."""
     fence = None
-    for raw in text[:12000].splitlines():
+    section = 0
+    for index, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if line.startswith(("```", "~~~")):
             if not fence or line.startswith(fence):
@@ -61,33 +79,86 @@ def summary(text, limit=180):
         line = re.sub(r"^(?:#+|[-+*]|\d+[.)、])\s+", "", line)
         line = re.sub(r"\[([^\]\n]{1,150})\]\([^)]*\)", r"\1", line)
         line = re.sub(r"(?:https?://|sandbox:|(?:^|\s)/)\S+", " ", line)
-        line = line.replace("**", "").replace("`", "").strip(" #")
+        line = line.replace("**", "").replace("__", "").replace("`", "").strip(" #")
+        label = SUMMARY_LABEL.match(line)
+        if label:
+            section = index
+            line = line[label.end() :]
+        elif heading:
+            section = 0
+            continue
+        elif re.match(r"^(?:下一步|后续建议|next steps?)\s*(?:[:：]|$)", line, re.I):
+            section = 0
         line = re.sub(r"^(?:任务已完成|已完成|处理完成|好的|Done)[，,:：]\s*", "", line, flags=re.I)
         for part in re.split(r"(?<=[。！？!?])|(?<=\.)\s+", line):
             part = brief(part, limit)
-            if not part or TEMPLATE.fullmatch(part) or PRIVATE.search(part):
-                continue
-            score = 5 if ATTENTION.search(part) else 2 if RESULT.search(part) else 0
-            score += 2 * bool(re.search(r"\d", part)) - 2 * heading
-            candidates.append((score, part))
-    if not candidates:
+            if part and not TEMPLATE.fullmatch(part) and not PRIVATE.search(part):
+                yield section, part
+
+
+def compact(sentences, limit):
+    return brief(re.sub(r"(?<=[。！？]) ", "", " ".join(sentences)), limit)
+
+
+def summary(text, limit=120):
+    """Prefer the last explicit conclusion over earlier process and retry details."""
+    selected = []
+    section = 0
+    for current, part in excerpts(text, limit):
+        if current > section:
+            selected.clear()
+            section = current
+        if current == section:
+            selected.append(part)
+    if not selected:
         return ""
-    ranked = sorted(candidates, key=lambda entry: -entry[0])
-    best = ranked[0][1]
-    for score, extra in ranked[1:]:
-        if score <= 0:
-            break
-        if extra not in best and best not in extra and len(best) + len(extra) + 3 <= limit:
-            return best.rstrip("。") + " · " + extra
-    return best
+    if not section:
+        for i in range(len(selected) - 1, -1, -1):
+            if FINAL.search(selected[i]):
+                return compact(selected[i:], limit)
+    # Prefer a short opening answer before structured supporting material.
+    # A later explicit conclusion or final state always takes precedence.
+    if not section and len(selected) > 1 and len(text) > limit:
+        lead = re.split(r"\n(?:\s*\n|#{1,6}\s)", text.strip(), maxsplit=1)
+        if (
+            len(lead) == 2
+            and len(lead[0]) <= limit
+            and not lead[0].startswith(("#", "|", ">", "```", "~~~"))
+        ):
+            opening = [part for _, part in excerpts(lead[0], limit)]
+            if opening and not opening[-1].endswith(("：", ":")):
+                selected = opening
+    # Short answers and authored conclusions retain their order. For unstructured
+    # long replies, fall back to actionable lines, results and numbers.
+    if not section and sum(map(len, selected)) + len(selected) - 1 > limit:
+
+        def score(part):
+            weight = 5 if ATTENTION.search(part) else 2 if RESULT.search(part) else 0
+            return weight + 2 * bool(re.search(r"\d", part))
+
+        selected.sort(key=score, reverse=True)
+        best = selected[0]
+        for extra in selected[1:]:
+            if not score(extra):
+                break
+            if extra not in best and best not in extra and len(best) + len(extra) + 3 <= limit:
+                return best.rstrip("。") + " · " + extra
+        return best
+    return compact(selected, limit)
 
 
-def preview_for(mode, kind, project, title, body, sync):
+def preview_for(mode, kind, project, title, body, sync, notice_title=None):
     if mode == "generic" or kind == "permission" or PRIVATE.search(title):
         return None
     title = brief(title, 80)
     if mode != "summary" or not sync:
         return title
+    if kind == "stop" and notice_title:
+        if PRIVATE.search(notice_title):
+            return None
+        # Ingestion already picked the summary. Never re-rank or reorder it for push.
+        detail = "" if unsafe_preview(body) else brief(body, 120)
+        return notice_title, detail or "有新回复，点开查看对话"
     detail = summary(body, 120)
     if kind == "stop" and project and not PRIVATE.search(project):
         return (brief(project, 30), detail or "有新回复，点开查看对话")
