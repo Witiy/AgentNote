@@ -1,6 +1,20 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.9.4"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.9.5"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+
+## 手机通知与清理（v0.9.5）
+
+当 `GET /api/inbox` 返回 `inbox_actions: true` 时，可用手机身份向 `POST /api/preferences` 发送以下操作。账号由登录凭据确定。写操作不自动重发。
+
+| action | 参数与结果 |
+| --- | --- |
+| `read_all` | `archived` 默认 false。标记该文件夹全部保留期内的消息为已读，不受项目筛选或分页影响。返回 `count` 表示本次变更数 |
+| `dismiss` | `id` 为消息 UUID。移出通知和归档列表，单条查询仍返回 `dismissed: true`，对话保留。待回复问题和有效审批拒绝移除 |
+| `erase` | 新增 `mode: "delete"`。提交 `device, source, project, session` 和目录中的 `erase_revision` 作为 `revision`，一并删除云端记录及入口 |
+| `review_project` | 提交 `device, source, project`。返回 `count`（含归档对话）、`notices`（独立通知）及 `revision` |
+| `delete_project` | 上述三个范围字段及确认过的 `revision`。内容变更或冲突返回 409，整次回滚，刷新后重新确认 |
+
+`stop` 消息带全文且 `body` 为自动截取的开头或完成模板时，服务端从回答中提取最多 180 字的摘要，保留原 `full_text`。锁屏摘要最多 120 字，另显示项目名。
 
 ## 消息往返
 

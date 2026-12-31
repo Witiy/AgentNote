@@ -45,6 +45,7 @@ let items = [],
   archived = false,
   thread = null,
   mobileEnabled = false,
+  inboxActions = false,
   autoExpand = false,
   exchangeBusy = false,
   vapid = null,
@@ -2131,6 +2132,86 @@ function staleDraft(item, root) {
     root.append(note);
   }
 }
+$('readAll').onclick = async () => {
+  const auth = token, folder = archived;
+  const control = $('readAll');
+  if (control.disabled || !inboxActions || thread) return;
+  control.disabled = true;
+  try {
+    const result = await api('preferences', { action: 'read_all', archived: folder });
+    if (token !== auth) return;
+    if (!result.ok) throw new Error();
+    const fresh = await sync();
+    if (token === auth) show(fresh
+      ? result.count ? '已将 ' + result.count + ' 条消息标为已读' : '没有未读消息'
+      : '已标为已读，请刷新查看。');
+  } catch (e) {
+    if (auth !== token) return;
+    if (e.status === 401) clearLogin();
+    show(e.status ? e.message : '未确认已读状态，请刷新查看。');
+  } finally {
+    control.disabled = false;
+  }
+};
+
+async function confirmRemoval(row, kind, back = closeHistory) {
+  const auth = token;
+  const project = kind === 'project';
+  const title = project ? '删除项目' : '删除通知';
+  const id = sheet(title + '？', projectPath(row), back);
+  let payload = { action: 'dismiss', id: row.id };
+  const current = () => id === sheetID && token === auth;
+  let description = '仅从通知中心移除这条消息。关联的对话和回复会保留。';
+  if (project) {
+    const { device, source, project } = row;
+    content.append(note('正在核对项目中的对话和归档记录…', 'history'));
+    try {
+      const review = await api('preferences', { action: 'review_project', device, source, project });
+      if (!current()) return;
+      if (!review.revision) throw new Error();
+      payload = { action: 'delete_project', device, source, project, revision: review.revision };
+      const records = [
+        review.count && review.count + ' 个云端对话（含归档）',
+        review.notices && review.notices + ' 条独立通知',
+      ].filter(Boolean);
+      description = '将删除这台设备下的项目入口' +
+        (records.length ? '及其 ' + records.join('和 ') : '') +
+        '。电脑发来新对话时，项目会重新出现。';
+      if (newDrafts.has(draftKey(row))) description += ' 本机新建草稿也会清除。';
+    } catch (e) {
+      if (current()) content.replaceChildren();
+      report(id, e);
+      return;
+    }
+  }
+  const alert = element('div', 'erase-review', '');
+  alert.append(icon('trash'), element('b', '', project ? row.project : row.title),
+    element('p', '', description));
+  content.replaceChildren(alert, note('同一账户的其他手机也会生效。电脑上的文件和原会话不受影响。', 'desktop'));
+  const cancel = button('取消', '', back);
+  bottom.append(cancel);
+  const confirm = primary('确认删除', async () => {
+    if (!current() || confirm.disabled) return;
+    cancel.disabled = confirm.disabled = $('historyClose').disabled = $('historyBack').disabled = true;
+    try {
+      const result = await api('preferences', payload);
+      if (!current()) return;
+      if (!result.ok) throw new Error();
+      if (project) {
+        newDrafts.delete(draftKey(row));
+        saveNewDrafts();
+      } else if (focused === row.id) forgetFocus();
+      closeHistory();
+      const fresh = await sync();
+      if (auth === token) show(fresh ? (project ? '项目已删除，电脑原件保留。' : '已从通知中心删除。') : '已删除，请刷新查看。');
+    } catch (e) {
+      report(id, e);
+    } finally {
+      cancel.disabled = confirm.disabled = $('historyClose').disabled = $('historyBack').disabled = false;
+    }
+  }, true);
+}
+
 function threadCard(root, item, summary) {
   const tools = element('div', 'thread-actions', '');
   const step = item.followup;
@@ -2162,6 +2243,12 @@ function threadCard(root, item, summary) {
       mark(item, { archived: !item.archived }, archive);
     });
     buttons.append(archive);
+    if (inboxActions && !thread) {
+      const remove = button('', 'plain dismiss-notice', () => confirmRemoval(item, 'notice'));
+      remove.setAttribute('aria-label', '删除通知');
+      remove.append(icon('trash'));
+      buttons.append(remove);
+    }
   }
   root.append(buttons);
   updateRead(root, item);
@@ -2189,8 +2276,18 @@ function card(item) {
     if (item.session && item.category === 'stop') project.append(permissionBadge(item));
     root.append(project);
   }
-  const summary = element('p', 'body', item.body);
-  root.append(element('h2', '', item.title), summary);
+  let heading = item.title, detail = item.body;
+  if (item.category === 'stop' && item.session && inboxActions && item.has_full) {
+    const custom = catalog?.find((r) => sameChat(r, item))?.custom_title;
+    const [first, ...rest] = detail.split(' · ');
+    if (!custom && first && [...first].length <= 36) {
+      heading = first;
+      detail = rest.join(' · ');
+    } else heading = custom || '对话回复';
+  }
+  const summary = element('p', 'body', detail);
+  root.append(element('h2', '', heading));
+  if (detail) root.append(summary);
   if (item.status === 'pending') root.append(formFor(item));
   if (item.status === 'answered') {
     const answer = element('div', 'answer', item.answer);
@@ -3490,6 +3587,7 @@ function chooseTurns(row, back) {
 }
 function confirmErase(row, mode, back, ids) {
   const desc = {
+    delete: ['删除对话', '将删除此对话的云端消息、归档、历史缓存、名称和置顶。', ''],
     all: ['清空云端记录', '移除此对话的所有云端消息，保留对话入口。', byteSize(row.bytes)],
     history: ['清理历史缓存', '仅移除主动同步的历史，保留日常消息。', byteSize(row.history_bytes)],
     selected: [
@@ -3535,7 +3633,7 @@ function confirmErase(row, mode, back, ids) {
         const current = thread?.chat && sameChat(row, { ...thread, source: thread.origin });
         const inSettings = !$('panel').hidden;
         closeHistory();
-        if (current && mode === 'forget') await $('exitThread').onclick();
+        if (current && (mode === 'forget' || mode === 'delete')) await $('exitThread').onclick();
         else if (current) await changeScope();
         else await sync();
         if (auth !== token) return;
@@ -3896,6 +3994,17 @@ function manage(row, project) {
         : '已暂停。开启后只同步新回合，不补传之前的输入。';
   }
   historyMenu(row, project);
+  if (inboxActions && row.project && (project || row.erase_revision)) {
+    const back = () => {
+      closeHistory();
+      manage(row, project);
+    };
+    const menu = $('historyActions');
+    menu.hidden = false;
+    menu.append(toolRow(project ? '删除项目' : '删除对话', 'trash',
+      () => project ? confirmRemoval(row, 'project', back) : confirmErase(row, 'delete', back),
+      '清除云端记录，保留电脑原件', 'warn-row'));
+  }
   $('manageActions').disabled = false;
   $('organizeError').hidden = true;
   manager.showModal();
@@ -4176,6 +4285,8 @@ function layout() {
   $('openDirectory').hidden = !list || !catalog;
   $('notices').hidden = !catalog;
   $('inboxHeading').hidden = chat || browsing;
+  $('readAll').hidden = !list || !inboxActions;
+  $('readAll').title = archived ? '标记所有归档消息为已读' : '标记所有未归档消息为已读';
   $('directory').hidden = !browsing;
   $('cards').hidden = browsing;
   $('threadBar').hidden = !thread;
@@ -4605,6 +4716,9 @@ function render() {
       item.project,
       item.source,
       item.body,
+      item.title,
+      inboxActions,
+      item.session && catalog?.find((r) => sameChat(r, item))?.custom_title,
       autoExpand,
       mobileEnabled,
     ]);
@@ -4716,7 +4830,7 @@ function clearLogin() {
   $('intro').hidden = false;
   pendingOnly = noticesOnly = false;
   pushTarget = '';
-  mobileEnabled = autoExpand = archived = false;
+  inboxActions = mobileEnabled = autoExpand = archived = false;
   thread = null;
   focused = '';
   history.replaceState(null, '', '/');
@@ -4737,6 +4851,7 @@ async function sync(onConnected) {
           : '?catalog=1';
     const result = await api('inbox' + query);
     if (key !== revision) return;
+    inboxActions = result.inbox_actions === true;
     mediaActions = result.media_actions === true;
     historyConnect = result.history_connect === true;
     taskClock = Number.isFinite(result.server_now)
@@ -4821,7 +4936,8 @@ async function sync(onConnected) {
         try {
           const detail = await api('inbox?id=' + encodeURIComponent(id));
           if (key !== revision || pushTarget !== id || !$('panel').hidden) return;
-          if (detail.id === id) {
+          if (detail.dismissed) show('这条通知已删除。');
+          else if (detail.id === id) {
             target = detail;
             if (isNotice(detail)) items.unshift(detail);
           }
@@ -5472,6 +5588,9 @@ function paintMobile() {
       ? '保存会话设置'
       : '会话设置已保存';
   $('previewHint').hidden = mobileDraft.preview === 'generic';
+  $('previewHint').textContent = mobileDraft.preview === 'summary'
+    ? '锁屏会显示项目名和回答要点。请先开启全文同步，并将「回合结束」设为推送。'
+    : '旁人也可能在锁屏上看到消息标题。';
   setDirty();
 }
 function checkbox(title, rule, field) {

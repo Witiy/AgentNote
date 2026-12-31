@@ -148,6 +148,11 @@ class LegacyApiTest(unittest.TestCase):
             inbox = client.get("/api/inbox", headers=phone).json()
             self.assertEqual(inbox["vapid_key"], settings["vapid_key"])
             self.assertEqual([x["answer"] for x in inbox["items"]], [None, "PDF"])
+            marked = client.post("/api/preferences", headers=phone, json={"action": "read_all"})
+            self.assertEqual(marked.json()["count"], 2)
+            self.assertTrue(
+                all(i["read"] for i in client.get("/api/inbox", headers=phone).json()["items"])
+            )
             saved = client.get("/api/preferences", headers=phone).json()
             saved.pop("server_time")
             self.assertEqual(saved, prefs)

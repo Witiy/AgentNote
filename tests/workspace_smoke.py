@@ -1082,6 +1082,92 @@ def approvals_loopback(page, origin, tokens, http, output=None):
     page.close()
 
 
+def inbox_loopback(page, origin, tokens, http, output=None):
+    """Exercise real mobile cleanup, including cancellation and chat preservation."""
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.set_default_timeout(6500)
+
+    def snap(name):
+        check_widths(page)
+        if output:
+            output.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=output / (name + ".png"), scale="css")
+
+    for idx, text in enumerate(
+        [
+            "已完成。\n## 分析结果\n**12 个样本通过检查。**\n已生成汇总报告。",
+            "处理完成。\n**2 个文件校验失败。**\n请确认下载目录是否正确。",
+        ]
+    ):
+        post_api(
+            http,
+            origin,
+            "messages",
+            tokens["agent"],
+            id=str(uuid4()),
+            kind="notify",
+            category="stop",
+            source="实验室电脑",
+            project="测序质控",
+            session=str(idx) * 24,
+            title="Codex 回合结束",
+            body=text,
+            full_text=text,
+        )
+    post_api(
+        http,
+        origin,
+        "messages",
+        tokens["agent"],
+        id=str(uuid4()),
+        kind="notify",
+        category="notify",
+        source="实验室电脑",
+        title="数据同步",
+        body="新报告已保存到项目目录。",
+    )
+    page.goto(origin)
+    page.fill("#token", tokens["phone"])
+    page.click("#loginSubmit")
+    page.click("#openInbox")
+    page.click("#all")
+    page.wait_for_selector(".dismiss-notice")
+    assert "12 个样本通过检查" in page.inner_text("#cards")
+    assert "已完成。" not in page.inner_text("#cards")
+    snap("inbox")
+    page.click("#readAll")
+    page.wait_for_selector("article.unread", state="detached")
+    entry = page.locator("#cards article", has_text="校验失败")
+    entry.locator(".dismiss-notice").click()
+    page.get_by_role("button", name="取消", exact=True).click()
+    entry.locator(".dismiss-notice").click()
+    page.click("#historyBottom .erase-confirm")
+    entry.wait_for(state="detached")
+    page.click("#openDirectory")
+    page.wait_for_selector("#recentRows .session-row")
+    assert page.locator("#recentRows .session-row").count() == 2
+    page.locator("#recentRows .session-row", has_text="校验失败").click()
+    page.click("#threadMore")
+    snap("chat-menu")
+    page.click("#historyActions .warn-row")
+    page.click("#historyBottom .erase-confirm")
+    page.wait_for_selector("#deviceRows .device-row")
+    page.locator("#recentRows .session-row", has_text="校验失败").wait_for(state="detached")
+    assert page.locator("#recentRows .session-row").count() == 1
+    page.click("#deviceRows .device-row")
+    page.click("#projectRows .more")
+    page.click("#historyActions .warn-row")
+    page.wait_for_selector("#historyBottom .erase-confirm")
+    assert "1 个云端对话" in page.inner_text("#historyContent")
+    snap("project-review")
+    page.click("#historyBottom .erase-confirm")
+    page.wait_for_selector("#projectRows .project-row", state="detached")
+    page.reload()
+    page.wait_for_selector("#dirEmpty")
+    assert not errors, errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screenshots", type=Path)
@@ -1101,6 +1187,10 @@ def main():
             page = browser.new_page(**phone)
             test(page, args.screenshots)
             page.close()
+        loopback(
+            browser.new_page(**phone),
+            lambda *args_: inbox_loopback(*args_, output=args.screenshots),
+        )
         loopback(browser.new_page(service_workers="block"), creation_loopback)
         loopback(
             browser.new_page(**phone),

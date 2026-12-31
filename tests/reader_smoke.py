@@ -286,7 +286,10 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False, 
         }""")
         assert shared == [name, mime, hashlib.sha256(expected).hexdigest()]
         downloads = []
-        on_download = downloads.append
+
+        def on_download(download):
+            downloads.append(download)
+
         page.on("download", on_download)
         page.evaluate("shareMode = 'cancel'")
         button.click()

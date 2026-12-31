@@ -134,12 +134,16 @@ def signature(message, category, policy, mode):
 
 
 def combine(db, sig, t):
+    from access import identity
+
     if sig is None:
         return False
     item = db.execute(
         """SELECT mid FROM an_delivery WHERE sig=? AND first_at>? AND first_at<=?
+                         AND NOT EXISTS (SELECT 1 FROM an_notes n WHERE n.uid=?
+                           AND n.mid=an_delivery.mid AND n.dismissed=1)
                          ORDER BY first_at DESC LIMIT 1""",
-        (sig, t - 60, t),
+        (sig, t - 60, t, identity().uid),
     ).fetchone()
     if item is None:
         return False

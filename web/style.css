@@ -203,6 +203,42 @@ input[type='checkbox'] {
 #logout {
   color: #a03929;
 }
+#inboxHeading {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+#readAll {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 0 8px;
+  font-size: 14px;
+  color: var(--green);
+}
+#readAll svg,
+.dismiss-notice svg {
+  width: 17px;
+  height: 17px;
+}
+.card-tools .dismiss-notice {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  color: #a03929;
+}
+@media (max-width: 365px) {
+  #inboxHeading h1 {
+    font-size: 25px;
+  }
+  #inboxHeading:has(#readAll:not([hidden])) #clock {
+    display: none;
+  }
+  #refresh {
+    min-width: 44px;
+    justify-content: center;
+  }
+}
 #refresh {
   color: var(--muted);
   font-size: 13px;

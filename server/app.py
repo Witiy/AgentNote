@@ -71,6 +71,8 @@ def setup(db):
     # No changes to the v0.2/v0.3 tables. A rollback cannot make guest data visible.
     db.executescript("""
     CREATE TABLE IF NOT EXISTS an_mobile(uid TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS an_removed_projects(
+      uid TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY(uid,scope));
     CREATE TABLE IF NOT EXISTS an_notes(
       seq INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, mid TEXT NOT NULL,
       device TEXT NOT NULL, project TEXT, session TEXT, parent_id TEXT, full_text TEXT,
@@ -164,6 +166,7 @@ def setup(db):
                     "progress TEXT",
                     "connected_turn TEXT",
                     "approval_handled TEXT",
+                    "dismissed INTEGER NOT NULL DEFAULT 0",
                 ),
             ),
         ):
@@ -287,14 +290,16 @@ def fanout(uid, kind, mid, ttl, project):
         cfg = mobile_settings(db, uid)
         if cfg.override(prefs.read(db), project).delivery(kind, now()) != "push":
             return
-        msg = db.execute("SELECT title,body FROM messages WHERE id=?", (mid,)).fetchone()
+        msg = db.execute(
+            """SELECT title,body FROM messages WHERE id=? AND NOT EXISTS (
+                SELECT 1 FROM an_notes WHERE uid=? AND mid=? AND dismissed=1)""",
+            (mid, uid, mid),
+        ).fetchone()
         if not msg:
             return
-        preview = None
-        if cfg.preview != "generic" and kind != "permission":
-            preview = msg["title"][:80]
-            if cfg.preview == "summary" and cfg.allowed(project)["sync"]:
-                preview += " · " + " ".join(msg["body"].split())[:120]
+        preview = push.preview_for(
+            cfg.preview, kind, project, msg["title"], msg["body"], cfg.allowed(project)["sync"]
+        )
         rows = db.execute(
             """SELECT s.endpoint,s.payload,e.device FROM subs s
             JOIN an_endpoints e ON e.endpoint=s.endpoint AND e.uid=?""",
@@ -403,6 +408,46 @@ def save_mobile(db, new, uid):
     return cfg.model_dump()
 
 
+def read_all(db, uid, data):
+    # Include legacy rows without an_notes as well as messages outside the 200-card window.
+    t = now()
+    cutoff = t - mobile_settings(db, uid).retention * 86400
+    if not data.archived:
+        db.execute(
+            """INSERT INTO an_notes(uid,mid,device,seen)
+            SELECT ?,id,'owner',0 FROM messages m WHERE m.created_at>?
+            AND NOT EXISTS (SELECT 1 FROM an_notes n WHERE n.uid=? AND n.mid=m.id)""",
+            (uid, cutoff, uid),
+        )
+    count = db.execute(
+        """UPDATE an_notes SET seen=1 WHERE uid=? AND archived=? AND seen=0 AND dismissed=0
+           AND mid IN (SELECT id FROM messages WHERE created_at>?)
+           AND NOT EXISTS (SELECT 1 FROM an_creates c WHERE c.uid=? AND c.mid=an_notes.mid)""",
+        (uid, data.archived, cutoff, uid),
+    ).rowcount
+    return {"ok": True, "count": count}
+
+
+def dismiss_notice(db, uid, data):
+    mid = str(data.id)
+    row = lookup(db, mid)
+    if not row or row["mobile_start"]:
+        raise HTTPException(404, "通知已清理。")
+    if view(row)["status"] == "pending":
+        raise HTTPException(409, "请先回复此问题。")
+    with approval_lock:
+        ticket = pending_approvals.get((uid, mid))
+        if ticket and approval_valid(db, (uid, mid), ticket):
+            raise HTTPException(409, "请先处理审批。")
+    # Keep the underlying reply target, receipt and conversation intact.
+    db.execute(
+        """INSERT INTO an_notes(uid,mid,device,seen,dismissed) VALUES(?,?,'owner',1,1)
+           ON CONFLICT(uid,mid) DO UPDATE SET dismissed=1,seen=1""",
+        (uid, mid),
+    )
+    return {"ok": True}
+
+
 def mark(db, data, uid):
     mid = str(data.id)
     if data.read is None and data.archived is None:
@@ -456,6 +501,13 @@ def update_preferences(request: Request, data: dict):
         if action == "storage":
             parse(wire.Storage, data)
             return storage(db, uid)
+        if action == "read_all":
+            return read_all(db, uid, parse(wire.ReadAll, data))
+        if action == "dismiss":
+            return dismiss_notice(db, uid, parse(wire.Dismiss, data))
+        if action in ("review_project", "delete_project"):
+            model = wire.ReviewProject if action == "review_project" else wire.DeleteProject
+            return project_removal(db, uid, parse(model, data))
         if action == "mark":
             return mark(db, parse(wire.Mark, data), uid)
         t = now()
@@ -476,7 +528,7 @@ def update_preferences(request: Request, data: dict):
 # Subscription requests, reply polling, list results and message receipts all use
 # the same projection. Only detail and paginated chat requests include long text.
 MESSAGE_FIELDS = """SELECT m.*,d.category,d.mode,d.times,n.device,n.session,n.project,
- n.parent_id,n.seen,n.archived,n.received_at,n.truncated,n.can_reply,
+ n.parent_id,n.seen,n.archived,n.dismissed,n.received_at,n.truncated,n.can_reply,
  n.started_at,n.last_heartbeat,n.duration_seconds,n.connected_turn IS NOT NULL AS connected,n.approval_handled,
  n.full_text IS NOT NULL AS has_full,n.seq,n.key_id,
  EXISTS(SELECT 1 FROM an_creates c WHERE c.uid=n.uid AND c.mid=n.mid) AS mobile_start,
@@ -699,6 +751,8 @@ def card(row, job, can_reply, detail):
         followup=job,
         can_reply=can_reply,
     )
+    if row["dismissed"]:
+        data["dismissed"] = True
     if row["mobile_start"]:
         data["mobile_start"] = True
     if row["connected"]:
@@ -1169,7 +1223,7 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
             min(CASE WHEN d.category='stop' THEN n.seq END) AS first_stop,
             max(CASE WHEN d.category='stop' THEN n.seq END) AS last_stop,
             count(CASE WHEN d.category='stop' AND e.mid IS NULL AND n.connected_turn IS NULL THEN 1 END) AS turns,
-            sum(n.archived=0 AND n.seen=0) AS unread
+            sum(n.archived=0 AND n.seen=0 AND n.dismissed=0) AS unread
           FROM an_notes n JOIN messages m ON m.id=n.mid LEFT JOIN an_delivery d ON d.mid=m.id
           LEFT JOIN an_creates e ON e.uid=n.uid AND e.mid=n.mid
           WHERE n.uid=:uid AND n.session IS NOT NULL AND m.created_at>:cutoff {restrict}
@@ -1469,10 +1523,88 @@ def erased(db, uid, device, mid):
     )
 
 
+def project_removal(db, uid, data):
+    # Both review and confirmation measure the entire scope, including archived chats.
+    t = now()
+    prune_history(db, uid, t)
+    expire(db, uid, t)
+    expire_creates(db, uid, t)
+    scope = project_scope(uid, data.device, data.source, data.project)
+    cfg = mobile_settings(db, uid)
+    chats = [
+        row
+        for row in conversation_catalog(db, uid, t - cfg.retention * 86400, include_archived=True)
+        if project_scope(uid, row["device"], row["source"], row["project"]) == scope
+    ]
+    if (
+        not chats
+        and history_grant(db, cfg, scope) is None
+        and not create_grant(db, cfg, scope, t)[0]
+    ):
+        raise HTTPException(404, "项目已变化，请刷新。")
+    if (
+        db.execute(
+            f"SELECT 1 FROM an_history_jobs WHERE {PROJECT_KEY} AND status IN ('queued','running')",
+            scope,
+        ).fetchone()
+        or db.execute(
+            f"SELECT 1 FROM an_creates WHERE {PROJECT_KEY} AND {CREATE_PENDING}", scope
+        ).fetchone()
+    ):
+        raise HTTPException(409, "项目正在新建对话或同步，请稍后重试。")
+    notices = db.execute(
+        """SELECT n.mid, m.expires_at, m.answer IS NULL AS unanswered, d.times
+           FROM an_notes n JOIN messages m ON m.id=n.mid LEFT JOIN an_delivery d ON d.mid=n.mid
+           WHERE n.uid=? AND n.device=? AND (?='' OR m.source=?) AND n.project=?
+             AND n.session IS NULL ORDER BY n.seq""",
+        (uid, data.device, scope[2], scope[2], data.project),
+    ).fetchall()
+    if any(r["unanswered"] and (r["expires_at"] or 0) > t for r in notices):
+        raise HTTPException(409, "项目中仍有待回复的问题，请完成后再清理。")
+    revision = digest(
+        json.dumps(
+            [scope, sorted(row["erase_revision"] for row in chats), [tuple(r) for r in notices]]
+        )
+    )
+    if data.action == "review_project":
+        return {"revision": revision, "count": len(chats), "notices": len(notices)}
+    if revision != data.revision:
+        raise HTTPException(409, "项目内容已变化，请重新确认。")
+    # One transaction: a busy chat or pending question rolls back the whole project.
+    for row in chats:
+        erase_records(db, scope, row, "delete", None, t)
+    if notices:
+        remove_messages(db, uid, data.device, {r["mid"] for r in notices})
+    db.execute(f"DELETE FROM an_topics WHERE {PROJECT_KEY}", scope)
+    db.execute(
+        f"""DELETE FROM an_history_entries WHERE uid=? AND job IN
+                   (SELECT id FROM an_history_jobs WHERE {PROJECT_KEY})""",
+        (uid, *scope),
+    )
+    db.execute(f"DELETE FROM an_history_jobs WHERE {PROJECT_KEY}", scope)
+    db.execute("INSERT OR IGNORE INTO an_removed_projects VALUES(?,?)", (uid, pause_key(scope)))
+    return {"ok": True, "count": len(chats)}
+
+
+def filter_removed_projects(db, uid, extra):
+    removed = {
+        r[0] for r in db.execute("SELECT scope FROM an_removed_projects WHERE uid=?", (uid,))
+    }
+    if not removed:
+        return
+
+    def key(row):
+        return pause_key(project_scope(uid, row["device"], row["source"], row["project"]))
+
+    # A new conversation may re-open a project. Routine Bridge announcements may not.
+    removed.difference_update(key(row) for row in extra["catalog"])
+    for field in ("create_projects", "history_projects"):
+        extra[field] = [row for row in extra[field] if key(row) not in removed]
+
+
 def erase_chat(db, uid, data):
     t = now()
     scope = project_scope(uid, data.device, data.source, data.project)
-    key = (*scope, data.session)
     prune_history(db, uid, t)
     expire(db, uid, t)
     conversations = conversation_catalog(
@@ -1486,6 +1618,26 @@ def erase_chat(db, uid, data):
     row = conversations[0]
     if data.revision is not None and data.revision != row["erase_revision"]:
         raise HTTPException(409, "对话已更新，请刷新并重新确认。")
+    return erase_records(db, scope, row, data.mode, data.ids, t)
+
+
+def remove_messages(db, uid, device, native):
+    db.executemany("DELETE FROM an_notes WHERE uid=? AND mid=?", [(uid, mid) for mid in native])
+    db.executemany("DELETE FROM messages WHERE id=?", [(mid,) for mid in native])
+    db.executemany(
+        "DELETE FROM an_chunks WHERE uid=? AND device=? AND mid=?",
+        [(uid, device, mid) for mid in native],
+    )
+    db.executemany(
+        "INSERT OR IGNORE INTO an_history_erased VALUES(?,?)",
+        [(uid, erased_fingerprint(device, mid)) for mid in native],
+    )
+
+
+def erase_records(db, scope, row, mode, ids, t):
+    uid, device, _, project = scope
+    session = row["session"]
+    key = (*scope, session)
     # Delete in the same IMMEDIATE transaction as the scope and activity checks.
     # Do not interrupt a running task or re-enable the previous reply target.
     if (
@@ -1498,7 +1650,7 @@ def erase_chat(db, uid, data):
             """SELECT 1 FROM an_jobs j JOIN messages m ON m.id=j.mid
             WHERE j.uid=? AND j.device=? AND (?='' OR m.source=?) AND j.project=? AND j.session=?
             AND j.status IN ('queued','running','received')""",
-            (uid, data.device, scope[2], scope[2], data.project, data.session),
+            (uid, device, scope[2], scope[2], project, session),
         ).fetchone()
     ):
         raise HTTPException(409, "此对话正在处理任务或同步，请结束后再清理。")
@@ -1509,7 +1661,7 @@ def erase_chat(db, uid, data):
         FROM an_notes n JOIN messages m ON m.id=n.mid LEFT JOIN an_delivery d ON d.mid=n.mid
         WHERE n.uid=? AND n.device=? AND (?='' OR m.source=?) AND n.project=? AND n.session=?
         ORDER BY n.seq DESC""",
-        (uid, data.device, scope[2], scope[2], data.project, data.session),
+        (uid, device, scope[2], scope[2], project, session),
     ).fetchall()
     native = {r["mid"] for r in actual}
     imported = {
@@ -1518,7 +1670,7 @@ def erase_chat(db, uid, data):
             "SELECT mid FROM an_history_turns WHERE uid=? AND chat=?", (uid, chat["id"])
         )
     }
-    if data.mode == "forget":
+    if mode == "forget":
         if native or imported:
             raise HTTPException(409, "请先清空云端记录，再移除空对话入口。")
         if not row.get("stub"):
@@ -1527,13 +1679,13 @@ def erase_chat(db, uid, data):
         db.execute(f"DELETE FROM an_activity WHERE {CHAT_KEY}", key)
         db.execute(f"DELETE FROM an_history_chats WHERE {CHAT_KEY}", key)
         return {"ok": True, "count": 0}
-    if data.mode == "selected":
-        chosen = {str(mid) for mid in data.ids}
+    if mode == "selected":
+        chosen = {str(mid) for mid in ids}
         if not chosen.issubset(native | imported):
             raise HTTPException(404, "所选记录已变化，请刷新后重试。")
         native &= chosen
         imported &= chosen
-    elif data.mode == "history":
+    elif mode == "history":
         native.clear()
     if any(
         r["mid"] in native and r["answer"] is None and (r["expires_at"] or 0) > t for r in actual
@@ -1554,13 +1706,8 @@ def erase_chat(db, uid, data):
         db.executemany(
             "DELETE FROM an_jobs WHERE uid=? AND mid=?", [(uid, mid) for mid in parents | native]
         )
-        db.executemany("DELETE FROM an_notes WHERE uid=? AND mid=?", [(uid, mid) for mid in native])
-        db.executemany("DELETE FROM messages WHERE id=?", [(mid,) for mid in native])
-        db.executemany(
-            "DELETE FROM an_chunks WHERE uid=? AND device=? AND mid=?",
-            [(uid, data.device, mid) for mid in native],
-        )
-    if data.mode == "all" or (data.mode == "selected" and len(native) == len(actual)):
+        remove_messages(db, uid, device, native)
+    if mode in ("all", "delete") or (mode == "selected" and len(native) == len(actual)):
         db.execute(f"DELETE FROM an_activity WHERE {CHAT_KEY}", key)
     db.executemany(
         "DELETE FROM an_history_turns WHERE uid=? AND chat=? AND mid=?",
@@ -1568,11 +1715,19 @@ def erase_chat(db, uid, data):
     )
     db.executemany(
         "INSERT OR IGNORE INTO an_history_erased VALUES(?,?)",
-        [(uid, erased_fingerprint(data.device, mid)) for mid in native | imported],
+        [(uid, erased_fingerprint(device, mid)) for mid in imported],
     )
     db.execute(
         "UPDATE an_history_chats SET revision=revision+1 WHERE uid=? AND id=?", (uid, chat["id"])
     )
+    if mode == "delete":
+        db.execute(
+            f"""DELETE FROM an_history_entries WHERE uid=? AND session=? AND job IN
+                       (SELECT id FROM an_history_jobs WHERE {PROJECT_KEY})""",
+            (uid, session, *scope),
+        )
+        db.execute(f"DELETE FROM an_topics WHERE {CHAT_KEY}", key)
+        db.execute(f"DELETE FROM an_history_chats WHERE {CHAT_KEY}", key)
     return {"ok": True, "count": len(native | imported)}
 
 
@@ -1788,11 +1943,14 @@ def inbox(
                 extra["history_projects"] = history_projects(db, uid, cfg)
                 extra["history_titles"] = True
                 extra["create_projects"] = create_projects(db, uid, cfg, t)
+                filter_removed_projects(db, uid, extra)
             if session:
                 condition = "n.session=? AND n.device=?"
                 args = (session, device)
             else:
-                condition = "coalesce(n.archived,0)=? AND NOT mobile_start"
+                condition = (
+                    "coalesce(n.archived,0)=? AND coalesce(n.dismissed,0)=0 AND NOT mobile_start"
+                )
                 args = (archived,)
             rows = db.execute(
                 WITH_DELIVERY
@@ -1816,6 +1974,7 @@ def inbox(
             "version": VERSION,
             "media_actions": True,
             "history_connect": True,
+            "inbox_actions": True,
             "settings_revision": prefs.read(db).revision,
             "mobile": {"expanded": cfg.expanded, "reply": cfg.reply, "revision": cfg.revision},
         }
@@ -3807,6 +3966,9 @@ def publish(db, actor, msg, tasks, *, recovered=False):
     if not allowed["sync"] and category == "stop" and msg.session:
         text = None
         body = "本轮已结束，全文同步已关闭。"
+    elif text and (body == text[:179] + "…" or body == text or push.TEMPLATE.fullmatch(body)):
+        # The Hook sends a mechanical prefix. Preserve independent, hand-written summaries.
+        body = push.summary(text) or "有新回复，展开查看全文。"
     db.execute(
         """INSERT INTO messages(id,source,kind,title,body,options,created_at,
                 expires_at,answer,request_hash) VALUES(?,?,?,?,?,?,?,?,NULL,?)""",

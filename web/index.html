@@ -8,8 +8,8 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.9.4" />
-    <script src="/api/version?web=app.js&amp;v=0.9.4" defer></script>
+    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.9.5" />
+    <script src="/api/version?web=app.js&amp;v=0.9.5" defer></script>
   </head>
   <body>
     <main>
@@ -63,6 +63,7 @@
         <button id="openDirectory" class="plain" hidden><span data-icon="prev"></span>返回对话</button>
         <div id="inboxHeading" class="row">
           <h1>通知中心</h1>
+          <button id="readAll" class="plain" hidden><span data-icon="check"></span>全部已读</button>
           <button id="refresh" aria-label="刷新通知中心">
             <span data-icon="refresh"></span>
             <span id="clock">刷新</span>
@@ -227,7 +228,7 @@
                 <option value="summary">显示摘要</option>
               </select></label
             >
-            <p id="previewHint" class="note" hidden>锁屏时，旁人也可能看到消息内容。</p>
+            <p id="previewHint" class="note" hidden>开启摘要后，锁屏会显示项目名和回答要点，旁人也可能看到。</p>
             <label class="field"
               >消息保留时间<select id="retention">
                 <option value="1">1 天</option>

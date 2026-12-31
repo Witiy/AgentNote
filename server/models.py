@@ -390,6 +390,16 @@ class MobileUpdate(Mobile):
     action: Literal["mobile"]
 
 
+class ReadAll(Strict):
+    action: Literal["read_all"]
+    archived: Flag = False
+
+
+class Dismiss(Strict):
+    action: Literal["dismiss"]
+    id: UUID4
+
+
 class Mark(Strict):
     action: Literal["mark"]
     id: UUID4
@@ -580,11 +590,13 @@ class Erase(Strict):
     source: Source
     project: Project
     session: Session
-    mode: Literal["selected", "all", "forget", "history"]
+    mode: Literal["selected", "all", "forget", "history", "delete"]
     ids: list[UUID4] | None = Field(default=None, min_length=1, max_length=500)
 
     @model_validator(mode="after")
     def valid_selection(self):
+        if self.mode == "delete" and not self.revision:
+            raise ValueError("请先核对对话")
         if (self.mode == "selected") != bool(self.ids):
             raise ValueError("请选择要清除的消息")
         if self.ids and len(set(self.ids)) != len(self.ids):
@@ -639,6 +651,15 @@ class ProjectTarget(Strict):
     device: Device
     source: Source
     project: Project
+
+
+class ReviewProject(ProjectTarget):
+    action: Literal["review_project"]
+
+
+class DeleteProject(ProjectTarget):
+    action: Literal["delete_project"]
+    revision: Proof
 
 
 class ProjectPin(ProjectTarget):
