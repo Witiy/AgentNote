@@ -1,5 +1,33 @@
 # 升级与回退
 
+## 从 v0.9.7 升至 v0.9.8
+
+原生手机审批需要同时更新电脑、云端和随附网页。等 `stable` 发布目标版本后核对备份，等任务、审批、传输与同步结束，退出交互式 Codex。保留原配对、验证码、项目授权与 Hook。以下命令适用于已启用在线升级的安装，先核对预检结果，再按提示确认更新。
+
+1. **运行 Codex 的原节点**　使用安装时的普通账号。前台 Bridge 在原终端按 Ctrl+C，后台 Bridge 执行第一条命令。确认已停后更新，待云端更新完再启动。
+
+   ```bash
+   ~/.local/bin/agentnote-client bridge --stop
+   ~/.local/bin/agentnote-client bridge --status
+   ~/.local/bin/agentnote-client update --dry-run
+   ~/.local/bin/agentnote-client update
+   ~/.local/bin/agentnote-client status --offline
+   ```
+
+2. **云服务器**　更新服务与网页。
+
+   ```bash
+   sudo /usr/local/bin/agentnote update --dry-run
+   sudo /usr/local/bin/agentnote update
+   sudo /usr/local/bin/agentnote status --offline
+   ```
+
+3. **原电脑和手机**　运行 `~/.local/bin/agentnote-client bridge --start`，用 `bridge --status` 核对。已有 A 授权且安装了审批 Hook 的项目可沿用。首次使用请按[手机审批指南](mobile-client.md#单次手机审批)配置。用 `anc` 重开 Codex，检查 `/hooks`。重开手机主屏幕应用，核对版本、「设置 → 连接诊断」及新申请。原生请求仍在线时没有固定两分钟上限。旧式同步 Hook 最多等待约 120 秒。
+
+**授权变化**　F 永久命令前缀默认关闭。需要时先保存 A，再单独开启 F 并确认 `PREFIX`。关闭「权限申请」提醒不会撤销手机审批。要停用手机审批，请在电脑运行 `anc manage` 关闭 A 并保存。
+
+**回退**　云端自动新增可空的 `an_notes.approval_kind` 和订阅筛选表 `an_push_focus`，本机新增审批监听、信号及前缀授权表。回退前先等任务结束，若已启用 F 请先关闭并保存，再停止 Bridge。按下文先回退云端，再回退各电脑，重开 Codex 和手机应用。回退保留数据库，旧版不使用新增权限。已写入 Codex 的用户级规则须在原电脑另行清理。
+
 ## 从 v0.9.6 升至 v0.9.7
 
 本次只需更新云端，v0.9.6 电脑端可继续使用。等任务结束并核对备份，在云服务器上运行 `sudo /usr/local/bin/agentnote update --dry-run`，核对目标版本后运行 `sudo /usr/local/bin/agentnote update`。重新打开主屏幕应用或刷新网页，在设置里核对版本。已有设备无需重新配对，无数据库迁移。回退按下文执行，恢复上一版的单栏界面。

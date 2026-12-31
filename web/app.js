@@ -1479,8 +1479,9 @@ function markdown(raw, message) {
   }
   return out;
 }
-async function api(path, data) {
+async function api(path, data, view) {
   const headers = { Authorization: 'Bearer ' + token };
+  if (view) headers['X-AgentNote-View'] = 'v1;' + view.tag + ';' + [...view.texts.keys()].join(',');
   if (data) headers['Content-Type'] = 'application/json';
   const inboxRead = !data && (path === 'inbox' || path.startsWith('inbox?'));
   const signal = AbortSignal.timeout(inboxRead ? 45000 : 15000);
@@ -1492,12 +1493,23 @@ async function api(path, data) {
     redirect: 'error',
     signal,
   });
+  if (view?.onReady && response.status === 200) view.onReady();
   const result = await response.json().catch(() => {
     // The request can time out after headers have arrived.
     if (signal.aborted) throw signal.reason;
     return null;
   });
   if (response.ok && result === null) throw new Error('服务响应异常');
+  if (response.ok && view) {
+    if (result.unchanged && (!view.tag || result.view_tag !== view.tag))
+      throw new Error('同步状态已变化，请刷新。');
+    for (const row of result.items || []) {
+      if (!row.text_tag || Object.hasOwn(row, 'full_text')) continue;
+      const known = view.texts.get(row.text_tag);
+      if (!known || known.id !== row.id) throw new Error('请刷新对话。');
+      row.full_text = known.full_text;
+    }
+  }
   if (response.ok) return result;
   const instructions = {
     401:
@@ -1783,6 +1795,7 @@ async function mark(item, changes, btn) {
     } else {
       updateCatalogRead(item, changes.read);
       const current = items.find((x) => x.id === item.id);
+      viewTag = sidebarTag = '';
       if (current) {
         current.read = changes.read;
         updateRead(nodes.get(item.id)?.el, current);
@@ -1881,6 +1894,7 @@ function updateReply(item, key, accepted = null, hint = '') {
   if (accepted) {
     if (drafts.get(key)?.trim() === accepted.text) drafts.delete(key);
     retryIds.delete(key);
+    persistDraft(key);
   }
   $('continue-' + item.id)?.dispatchEvent(
     new CustomEvent('submission', { detail: { key, accepted, hint } }),
@@ -2001,6 +2015,7 @@ function conversationInput(item, tools, root, steering) {
   input.oninput = () => {
     if (input.value) drafts.set(key, input.value);
     else drafts.delete(key);
+    persistDraft(key);
     update();
   };
   update();
@@ -2016,17 +2031,14 @@ function conversationInput(item, tools, root, steering) {
     }
     const auth = token;
     const previous = retryIds.get(key);
-    const request =
-      previous?.text === text && !previous.retry_of
-        ? previous
-        : {
-            action: steering ? 'steer' : 'continue',
-            id: crypto.randomUUID(),
-            text,
-            ...(inherit ? { permission_mode: 'inherit' } : {}),
-            ...(steering ? { running_id: item.followup.id } : {}),
-            ...(after ? { continue_after: after.id } : {}),
-          };
+    const request = {
+      action: steering ? 'steer' : 'continue',
+      id: previous?.text === text && !previous.retry_of ? previous.id : crypto.randomUUID(),
+      text,
+      ...(inherit ? { permission_mode: 'inherit' } : {}),
+      ...(steering ? { running_id: item.followup.id } : {}),
+      ...(after ? { continue_after: after.id } : {}),
+    };
     sending.add(key);
     update();
     let posted = false;
@@ -2034,6 +2046,7 @@ function conversationInput(item, tools, root, steering) {
       if (inherit && !(await verifier.sign(request))) return;
       if (!form.isConnected || auth !== token) return;
       retryIds.set(key, request);
+      persistDraft(key);
       posted = true;
       await api('questions/' + encodeURIComponent(item.id) + '/reply', request);
       if (auth !== token) return;
@@ -2126,6 +2139,7 @@ function staleDraft(item, root) {
       copyControl(drafts.get(staleKey), '复制草稿'),
       button('清除', 'plain', () => {
         drafts.delete(staleKey);
+        persistDraft(staleKey);
         note.remove();
       }),
     );
@@ -2301,7 +2315,8 @@ function card(item) {
   return root;
 }
 function filterProjects() {
-  const data = [...new Set(items.map((i) => i.project).filter(Boolean))];
+  const sources = catalog && !archived ? [...items, ...catalog] : items;
+  const data = [...new Set(sources.map((i) => i.project).filter(Boolean))];
   const select = $('project');
   $('projectBar').hidden = !!thread || !data.length;
   if (thread) return;
@@ -2493,6 +2508,8 @@ function tickTasks() {
   if (document.hidden || $('inbox').hidden) return;
   tickBridges();
   tickApprovals();
+  for (const id of ['taskBoard', 'taskIssues'])
+    if (!$(id).hidden) $(id).querySelectorAll('.task-status[data-task]').forEach(tickTask);
   if (thread?.chat) $('threadTask').querySelectorAll('.task-status[data-task]').forEach(tickTask);
   if (!$('directory').hidden) $('directory').querySelectorAll('.task-status[data-task]').forEach(tickTask);
 }
@@ -2504,6 +2521,12 @@ function taskBadge(row) {
   const badge = element('span', 'task-status', '');
   badge.dataset.state = state;
   badge.title = 'Codex 当前回合状态';
+  if (state === 'approval' && ['handled', 'decided'].includes(row.approval_status)) {
+    const settled = row.approval_status === 'handled';
+    badge.dataset.state = settled ? 'completed' : 'received';
+    badge.textContent = settled ? '审批已结束' : '等待电脑核验';
+    return badge;
+  }
   const label = element(
     'span', '', state === 'failed' && row.not_submitted ? '未提交' : taskLabels[state],
   );
@@ -2530,6 +2553,104 @@ function taskBadge(row) {
   }
   return badge;
 }
+// A permission notification is not proof of an outstanding request. Use the
+// current task for the conversation. Only a fresh chat can offer a decision.
+let tasksOnly = false, taskGate = 'all', boardSignature = '';
+function taskGroup(row) {
+  const state = taskState(row);
+  if (state === 'approval') return row.approval_status === 'handled' ? null : 'approval';
+  if (liveStates.has(state)) return 'live';
+  if (['disconnected', 'failed', 'expired'].includes(state)) return 'issues';
+  if (state === 'unknown' && row.started_at) return 'issues';
+  return state === 'completed' ? 'done' : null;
+}
+function taskEntry(row) {
+  const group = taskGroup(row);
+  const entry = button('', 'task-entry', () => openThread(row));
+  entry.dataset.group = group;
+  const heading = element('span', 'task-line', '');
+  const scope = [deviceTitle(row), row.project || '未分项目'].join(' / ');
+  heading.append(taskBadge(row), element('span', '', scope));
+  entry.append(heading, element('b', '', topic(row)));
+  const footer = element('span', 'task-line', '');
+  let action = group === 'issues' ? '核对任务' : group === 'done' ? '查看结果' : '查看进展';
+  if (group === 'approval') {
+    if (row.approval_status === 'waiting') action = '核对申请';
+    else if (row.approval_status === 'desktop') action = '需电脑处理';
+    else action = '查看审批状态';
+  }
+  const times = [
+    row.started_at && '开始 ' + stamp(row.started_at),
+    group !== 'done' && row.last_heartbeat && '上次联系 ' + stamp(row.last_heartbeat),
+  ].filter(Boolean);
+  const go = element('span', 'task-go', action);
+  go.append(icon('next'));
+  footer.append(element('span', '', times.join(' · ') || stamp(row.created_at)), go);
+  entry.append(footer);
+  return entry;
+}
+function taskOptions(id, label, choices) {
+  const select = $(id);
+  const signature = JSON.stringify([...choices]);
+  if (select.dataset.options === signature) return;
+  const before = select.value;
+  select.replaceChildren(new Option(label, ''));
+  for (const [key, text] of choices) select.add(new Option(text, key));
+  select.value = choices.has(before) ? before : '';
+  select.dataset.options = signature;
+}
+function reviewTasks(project) {
+  const scope = (catalog || []).filter((r) => r.session && (!project || r.project === project));
+  const approvals = [], issues = [];
+  for (const row of scope) {
+    const group = taskGroup(row);
+    if (group === 'approval' && !row.approval_hidden && !['hidden', 'decided'].includes(row.approval_status))
+      approvals.push(row);
+    if (group === 'issues') issues.push(row);
+  }
+  return { approvals, issues };
+}
+function renderBoard(rows, issues = []) {
+  const signature = JSON.stringify([rows, issues, [...deviceAliases]]);
+  if (boardSignature !== signature) {
+    boardSignature = signature;
+    $('taskBoard').replaceChildren(...rows.map(taskEntry));
+    $('taskIssues').replaceChildren(...issues.map(taskEntry));
+  }
+  $('taskBoard').hidden = !rows.length;
+  $('taskIssues').hidden = !issues.length;
+}
+function renderTasks() {
+  const rows = (catalog || []).filter((row) => row.session && taskGroup(row));
+  taskOptions('taskDevice', '全部设备', new Map(rows.map((r) => [deviceId(r), deviceTitle(r)])));
+  const device = $('taskDevice').value;
+  const local = rows.filter((r) => !device || device === deviceId(r));
+  taskOptions('taskProject', '全部项目', new Map(local.filter((r) => r.project).map((r) => [r.project, r.project])));
+  const project = $('taskProject').value;
+  const groups = { approval: [], live: [], issues: [], done: [] };
+  for (const row of local)
+    if (!project || row.project === project) groups[taskGroup(row)].push(row);
+  for (const b of $('taskFilters').querySelectorAll('[data-gate]'))
+    b.setAttribute('aria-pressed', String(taskGate === b.dataset.gate));
+  const visible = taskGate === 'all' ? Object.values(groups).flat() : groups[taskGate];
+  renderBoard(visible);
+  $('empty').hidden = !!visible.length;
+  $('empty').querySelector('p').textContent = rows.length ? '当前筛选条件下没有任务。' : '暂无任务。';
+}
+$('taskDevice').onchange = $('taskProject').onchange = renderTasks;
+for (const b of $('taskFilters').querySelectorAll('[data-gate]'))
+  b.onclick = () => {
+    taskGate = b.dataset.gate;
+    renderTasks();
+  };
+$('openTasks').onclick = () => {
+  taskGate = 'all';
+  $('taskDevice').value = $('taskProject').value = '';
+  forgetFocus();
+  switchFolder(false, false, false, true);
+  window.scrollTo(0, 0);
+};
+
 function withActions(node, row, project = false) {
   if (!Object.hasOwn(row, project ? 'project_pinned' : 'pinned')) return node;
   const pinned = project ? row.project_pinned : row.pinned;
@@ -2646,7 +2767,9 @@ let approvalReview = null;
 const submittedApprovals = new Map();
 function approvalFields(item, decision) {
   const a = item.approval;
-  return ['agentnote.approval.v1', item.id, item.session, item.project,
+  const prefix = a.live ? ['agentnote.approval.v2', a.reject] : ['agentnote.approval.v1'];
+  if (a.live && a.prefix) prefix.push(a.prefix);
+  return [...prefix, item.id, item.session, item.project,
     a.tool, a.command, a.reason, decision];
 }
 function approvalSeconds(item) {
@@ -2659,12 +2782,20 @@ function actionable(item) {
   return item?.category === 'permission' && !item.history && item.device && item.project &&
     item.session && a?.state === 'waiting' && !item.approval_handled &&
     (a.tool === 'Bash' || a.tool === 'apply_patch') &&
+    (!a.live || a.reject === 'cancel' || a.reject === 'decline') &&
     typeof a.command === 'string' && a.command.trim() && typeof a.reason === 'string' &&
     !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(a.command + a.reason) &&
     /^[a-f0-9]{24}$/.test(a.key_id) && approvalSeconds(item) > 0 &&
     !submittedApprovals.has(item.id);
 }
+function approvalTime(item) {
+  const elapsed = Math.max(0, Math.floor(taskClock + performance.now() / 1000 - item.created_at));
+  return '已等待 ' + (elapsed >= 60 ? Math.floor(elapsed / 60) + ' 分 ' : '') + elapsed % 60 + ' 秒';
+}
 function approvalStatus(item) {
+  if (item?.approval_kind === 'closed') return '本次申请已结束或已失效。';
+  if (item?.approval?.live && !approvalSeconds(item)) return '暂时无法确认原申请，请刷新后重试。';
+  if (item?.approval_handled === 'prefix') return '电脑已核验 · 允许并提交前缀规则';
   if (item?.approval_handled === 'allow') return '电脑已核验 · 仅允许本次';
   if (item?.approval_handled === 'deny') return '电脑已核验 · 已拒绝';
   if (item?.approval && !approvalSeconds(item)) return '申请已过期，请在电脑核对。';
@@ -2681,7 +2812,7 @@ function tickApprovals() {
     for (const control of $('cards').querySelectorAll('[data-approval]')) {
       const item = items.find((i) => i.id === control.dataset.approval);
       const active = actionable(item);
-      const text = active ? '核对申请 · 剩余 ' + approvalSeconds(item) + ' 秒' : approvalStatus(item);
+      const text = active ? '核对申请 · ' + approvalTime(item) : approvalStatus(item);
       control.disabled = !active;
       if (control.textContent !== text) control.textContent = text;
     }
@@ -2693,7 +2824,7 @@ function approvalCard(item) {
   box.append(icon('lock'), element('b', '', '权限申请'));
   if (actionable(item)) {
     const a = item.approval;
-    const open = button('核对申请', '', () => reviewApproval(item));
+    const open = button('核对申请', '', () => reviewApproval(items.find((i) => i.id === item.id)));
     open.dataset.approval = item.id;
     box.append(element('b', '', a.tool), element('p', '', a.reason), open);
   } else box.append(element('span', '', approvalStatus(item)));
@@ -2718,7 +2849,25 @@ function reviewApproval(item) {
   let busy = false, decision = null;
   const fail = (message) => report(view, { status: 409, message });
   const verifier = projectVerifier({ ...item, key_id: a.key_id }, form, update, fail);
-  const choose = button('拒绝', '', () => confirm('deny'));
+  const canSave = a.live && !patch && Array.isArray(a.prefix) && a.prefix.length &&
+    a.prefix.every((arg) => typeof arg === 'string' && arg.trim());
+  const save = button('始终允许此命令前缀…', 'prefix-choice', () => confirm('prefix'));
+  const rule = element('section', 'prefix-rule', '');
+  const ack = element('label', 'prefix-ack', '');
+  const understood = document.createElement('input');
+  understood.type = 'checkbox';
+  understood.onchange = update;
+  if (canSave) {
+    rule.append(element('b', '', '将保存到电脑的 Codex 用户规则'),
+      element('pre', 'history-command', JSON.stringify(a.prefix)),
+      element('p', '', '以这些参数开头的命令，后续参数可以不同。其他项目也可能生效。关闭手机审批不会删除已保存的规则。'));
+    ack.append(understood, document.createTextNode('我已核对前缀，允许其在其他项目生效'));
+    rule.append(ack);
+    form.append(save, rule);
+  }
+  const cancelTurn = a.live && a.reject === 'cancel';
+  if (cancelTurn) form.append(note('此操作没有单独跳过选项，拒绝会取消本轮执行。'));
+  const choose = button(cancelTurn ? '拒绝并取消本轮' : '拒绝', '', () => confirm('deny'));
   const allow = button('仅允许这一次', 'solid', () => confirm('allow'));
   const cancel = button('返回核对', 'plain', () => confirm(null));
   const send = button('', 'solid', submit);
@@ -2727,7 +2876,9 @@ function reviewApproval(item) {
   function unchanged() {
     const now = items.find((i) => i.id === item.id);
     return current() && actionable(now) && sameChat(now, item) && now.approval.key_id === a.key_id &&
-      now.approval.expires_at === a.expires_at && now.approval.tool === a.tool &&
+      now.approval.live === a.live && now.approval.reject === a.reject &&
+      JSON.stringify(now.approval.prefix) === JSON.stringify(a.prefix) &&
+      (a.live || now.approval.expires_at === a.expires_at) && now.approval.tool === a.tool &&
       now.approval.command === a.command && now.approval.reason === a.reason;
   }
   function end(text, status) {
@@ -2745,19 +2896,26 @@ function reviewApproval(item) {
       end(!now || actionable(now) ? '申请已变化，请返回对话重新核对。' : approvalStatus(now), 'desktop');
       return;
     }
-    deadline.textContent = '剩余 ' + approvalSeconds(item) + ' 秒';
-    choose.disabled = allow.disabled = cancel.disabled = busy;
-    send.disabled = busy || !verifier.ready();
+    deadline.textContent = approvalTime(items.find((i) => i.id === item.id) || item);
+    choose.disabled = allow.disabled = cancel.disabled = save.disabled = understood.disabled = busy;
+    send.disabled = busy || !verifier.ready() || (decision === 'prefix' && (!canSave || !understood.checked));
   }
   function confirm(value) {
     if (busy || !current()) return;
     decision = value;
+    save.hidden = !!value;
+    rule.hidden = value !== 'prefix';
+    understood.checked = false;
     question.hidden = !decision;
     $('historyError').hidden = true;
     if (value) {
       const yes = value === 'allow';
-      send.textContent = yes ? '确认允许一次' : '确认拒绝';
-      question.textContent = yes ? '仅允许上面这一次操作？' : '拒绝上面这一次操作？';
+      send.textContent = yes ? '确认允许一次' : cancelTurn ? '确认拒绝并取消' : '确认拒绝';
+      question.textContent = yes ? '仅允许上面这一次操作？' : cancelTurn ? '拒绝本次操作并取消当前回合？' : '拒绝上面这一次操作？';
+      if (value === 'prefix') {
+        send.textContent = '确认永久允许';
+        question.textContent = '允许本次执行，并保存以上命令前缀？';
+      }
       // Switch sides so a second tap on the same spot never confirms.
       bottom.replaceChildren(...(yes ? [send, cancel] : [cancel, send]));
       question.scrollIntoView({ block: 'center' });
@@ -2777,7 +2935,7 @@ function reviewApproval(item) {
         return;
       }
       // A lost response is not permission to replay this decision.
-      const record = { until: performance.now() + approvalSeconds(item) * 1000, text: '正在提交…' };
+      const record = { until: performance.now() + approvalSeconds(items.find((i) => i.id === item.id)) * 1000, text: '正在提交…' };
       submittedApprovals.set(item.id, record);
       const result = await api('preferences', request);
       if (result.ok !== true || result.state !== 'decided') throw new Error('ack');
@@ -3395,6 +3553,13 @@ async function storage(row = null, project = false) {
         row ? sumBytes(rows, 'history_bytes') : data.history_bytes,
       ),
     );
+    if (!row && workStore) {
+      content.append(toolRow('清理本机浏览缓存', 'trash', () => {
+        positions.clear();
+        localWork((work) => { work.index = null; work.positions = []; });
+        show('已清理本机项目预览和阅读位置，保留草稿。');
+      }, '仅清理项目预览与阅读位置，保留未发送的草稿'));
+    }
     content.append(element('p', 'section-label', project ? '对话' : row ? '项目' : '设备'));
     const groups = groupBy(rows, project ? (r) => r.session : row ? (r) => r.project : deviceId);
     const list = element('div', 'space-list', '');
@@ -3656,6 +3821,98 @@ const newDrafts = new Map();
 const draftTTL = 24 * 60 * 60 * 1000;
 const draftKey = (row) => JSON.stringify([deviceId(row), row.project]);
 const containsSecret = (text) => /anp_|an_(phone|invite|pair|agent|owner)_/.test(text);
+// Restore only after authenticating the same account. Local storage follows the
+// private-device login choice. No answers, approvals or signing data go here.
+let workStore = '', cacheStore = '', preview = null;
+const positions = new Map();
+const safeDraft = (text) => typeof text === 'string' && text.length <= 4000 &&
+  !containsSecret(text) && !/(?:\bBearer\s+|\bsk-[\w-]{16}|-----BEGIN .*PRIVATE KEY|(?:password|api[_-]?key|secret|token)\s*[:=])/i.test(text);
+function localWork(run) {
+  if (!workStore || storedToken() !== token) return;
+  try {
+    const store = window[cacheStore];
+    const key = 'agentnote.work.' + workStore;
+    const data = JSON.parse(store.getItem(key) || '{}');
+    const fresh = (item) => item && Date.now() >= item.at && Date.now() - item.at < draftTTL;
+    const recent = (rows) => Array.isArray(rows) ? rows.filter(fresh).slice(-32) : [];
+    const current = {
+      drafts: recent(data?.drafts),
+      positions: recent(data?.positions),
+      index: fresh(data?.index) ? data.index : null,
+    };
+    run(current);
+    store.setItem(key, JSON.stringify(current));
+  } catch {
+    // A denied or full store leaves this tab's in-memory drafts usable.
+  }
+}
+function restoreWork() {
+  if (!newDraftStore || workStore || !token || storedToken() !== token) return;
+  workStore = newDraftStore.slice('agentnote.new.'.length);
+  cacheStore = savedLogin('sessionStorage') === token ? 'sessionStorage' : 'localStorage';
+  localWork((work) => {
+    for (const { key, text, id } of work.drafts) {
+      if (typeof key !== 'string' || !/^(continue|steer):\[/.test(key) || !safeDraft(text)) continue;
+      drafts.set(key, text);
+      if (typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id))
+        retryIds.set(key, { id, text: text.trim() });
+    }
+    for (const row of work.positions)
+      if (typeof row.id === 'string' && Number.isFinite(row.y)) positions.set(row.id, row);
+  });
+}
+function persistDraft(key) {
+  const text = drafts.get(key);
+  const pending = retryIds.get(key);
+  localWork((work) => {
+    work.drafts = work.drafts.filter((d) => d.key !== key).slice(-31);
+    if (text && safeDraft(text) && safeDraft(key)) {
+      const id = pending?.text === text.trim() && !pending.retry_of ? pending.id : undefined;
+      work.drafts.push({ key, text, id, at: Date.now() });
+    }
+  });
+}
+function forgetWork() {
+  hidePreview();
+  positions.clear();
+  if (workStore) for (const name of ['sessionStorage', 'localStorage']) {
+    try {
+      window[name].removeItem('agentnote.work.' + workStore);
+    } catch {}
+  }
+  workStore = cacheStore = '';
+}
+function cacheDirectory() {
+  if (!workStore || !catalog) return;
+  const labels = [];
+  for (const row of catalog) {
+    const label = [row.device_name || row.source, row.project].filter(Boolean).join(' / ');
+    if (label && label.length <= 120 && safeDraft(label) && !labels.includes(label)) labels.push(label);
+    if (labels.length === 5) break;
+  }
+  localWork((work) => { work.index = labels.length ? { at: Date.now(), labels } : null; });
+}
+function hidePreview() {
+  preview?.remove();
+  preview = null;
+}
+async function showPreview(auth, key) {
+  if (!crypto.subtle || storedToken() !== auth) return;
+  try {
+    const name = 'agentnote.work.' + await fingerprint(utf8.encode(auth));
+    if (key !== revision || auth !== token || $('intro').hidden || storedToken() !== auth) return;
+    const store = savedLogin('sessionStorage') === auth ? sessionStorage : localStorage;
+    const index = JSON.parse(store.getItem(name) || '{}')?.index;
+    if (!index || !(Date.now() >= index.at && Date.now() - index.at < draftTTL) ||
+        !Array.isArray(index.labels) || !index.labels.length) return;
+    hidePreview();
+    preview = element('section', 'sheet', '');
+    preview.append(element('b', '', '正在同步 · 上次浏览的项目'));
+    for (const label of index.labels.slice(0, 5))
+      if (safeDraft(label)) preview.append(element('p', 'note', label));
+    $('login').before(preview);
+  } catch {}
+}
 function saveNewDrafts() {
   directorySignature = '';
   if (!newDraftStore) return false;
@@ -4175,6 +4432,11 @@ function drawDirectory() {
   for (const id of ['deviceRows', 'projectRows', 'sessionRows', 'pinnedRows', 'runningRows', 'recentRows'])
     $(id).replaceChildren();
   $('dirPath').hidden = home;
+  $('openTasks').hidden = !home || !!query;
+  const live = catalog.filter((r) => taskGroup(r) === 'live').length;
+  const waiting = catalog.filter((r) => taskGroup(r) === 'approval' && r.approval_status !== 'decided').length;
+  $('taskSummary').textContent = [waiting && waiting + ' 待审批', live && live + ' 进行中']
+    .filter(Boolean).join(' · ') || '查看全部';
   $('dirParent').textContent = projects ? '全部设备' : device;
   $('dirTitle').textContent = query
     ? '搜索结果'
@@ -4230,8 +4492,8 @@ function drawDirectory() {
     for (const group of groups.values())
       if (group[0].project_pinned) $('pinnedRows').append(projectEntry(group, true));
     for (const row of catalog) {
-      const task = taskState(row);
-      if (liveStates.has(task) || task === 'approval')
+      const group = taskGroup(row);
+      if (group === 'live' || group === 'approval')
         $('runningRows').append(sessionEntry(row, true));
       else if (row.pinned) $('pinnedRows').append(sessionEntry(row, true));
       else if ($('recentRows').childElementCount < 5)
@@ -4274,7 +4536,7 @@ $('openDirectory').onclick = () => {
   if (directory) return navigate(null, null);
   forgetFocus();
   directory = true;
-  archived = pendingOnly = noticesOnly = false;
+  tasksOnly = archived = pendingOnly = noticesOnly = false;
   window.scrollTo(0, 0);
   changeScope();
 };
@@ -4311,19 +4573,25 @@ function layout() {
   $('inbox').classList.toggle('chatting', chat);
   $('appTop').hidden = chat && !split;
   $('openInbox').hidden = !split && !browsing;
-  $('openInbox').classList.toggle('selected', split && list);
+  $('openInbox').classList.toggle('selected', split && list && !tasksOnly);
+  $('openTasks').setAttribute('aria-pressed', String(tasksOnly));
+  $('inbox').classList.toggle('tasks', tasksOnly);
+  $('pageTitle').textContent = tasksOnly ? '任务' : '通知中心';
+  $('refresh').setAttribute('aria-label', tasksOnly ? '刷新任务' : '刷新通知中心');
+  $('taskFilters').hidden = !list || !tasksOnly;
+  if (!list || (!tasksOnly && !pendingOnly)) $('taskBoard').hidden = $('taskIssues').hidden = true;
   $('openDirectory').hidden = split || !list || !catalog;
   $('notices').hidden = !catalog;
   $('inboxHeading').hidden = chat || browsing;
-  $('readAll').hidden = !list || !inboxActions;
+  $('readAll').hidden = !list || tasksOnly || !inboxActions;
   $('readAll').title = archived ? '标记所有归档消息为已读' : '标记所有未归档消息为已读';
   $('directory').hidden = split ? collapsed : !browsing;
   if (!split || collapsed) $('dirOffline').hidden = true;
   if (split && !collapsed) drawDirectory();
-  $('cards').hidden = browsing;
+  $('cards').hidden = browsing || tasksOnly;
   $('threadBar').hidden = !thread;
-  $('tabs').hidden = !list;
-  if (!list) $('projectBar').hidden = true;
+  $('tabs').hidden = !list || tasksOnly;
+  if (!list || tasksOnly) $('projectBar').hidden = true;
   $('composer').hidden = !chat;
   $('older').hidden = !chat || !thread.hasMore;
   $('importOlder').hidden =
@@ -4333,7 +4601,7 @@ function layout() {
   $('threadMore').hidden = !chat || !thread.info?.id || !Object.hasOwn(thread.info, 'pinned');
   $('chatRefresh').hidden = !chat;
 
-  document.title = 'AgentNote · ' + (thread ? '对话' : browsing ? '对话目录' : '通知中心');
+  document.title = 'AgentNote · ' + (thread ? '对话' : browsing ? '对话目录' : tasksOnly ? '任务' : '通知中心');
 }
 
 // The history contains synced final answers and follow-ups from AgentNote.
@@ -4342,7 +4610,7 @@ function chatTurn(item, previousText) {
   const block = element('article', 'turn', '');
   block.dataset.id = item.id;
   const time = stamp(item.created_at);
-  if (item.category === 'permission' && !item.history && (item.approval || item.approval_handled)) {
+  if (item.category === 'permission' && !item.history && (item.approval || item.approval_handled || item.approval_kind)) {
     block.append(approvalCard(item));
   } else if (item.connected === true) {
     const notice = element('div', 'history-connected', '');
@@ -4430,8 +4698,9 @@ function chatComposer(latest) {
   const recover = !busy && canRecover(latest);
   const retry = !busy && canRetry(latest);
   const row = thread.info;
-  const approval = task === 'approval' && items.find((i) => i.category === 'permission' && !i.history);
-  const approvalHint = approval && (approval.approval || approval.approval_handled)
+  const approval = items.find(actionable) ||
+    (task === 'approval' && items.find((i) => i.category === 'permission' && !i.history));
+  const approvalHint = approval && (approval.approval || approval.approval_handled || approval.approval_kind)
     ? actionable(approval) ? '请核对本轮的权限申请。' : approvalStatus(approval)
     : '等待电脑端审批，请在原会话中确认。';
   const linkTarget = historyConnect && !latest && !busy && row?.stub && row.history_count > 0 &&
@@ -4440,6 +4709,7 @@ function chatComposer(latest) {
     task,
     linkTarget,
     approvalHint,
+    approval?.id,
     (retry || resume) && [step.id, step.text],
     latest?.stop_disabled,
     step?.result_id,
@@ -4455,7 +4725,12 @@ function chatComposer(latest) {
   root.replaceChildren();
   $('threadPermission').replaceChildren();
   if (latest) $('threadPermission').append(permissionBadge(latest));
-  if (allowed) {
+  if (actionable(approval)) {
+    const open = button('核对权限申请', 'approval-open', () =>
+      reviewApproval(items.find((i) => i.id === approval.id)));
+    open.prepend(icon('lock'));
+    root.append(open);
+  } else if (allowed) {
     conversationInput(latest, null, root, steering);
   } else if (linkTarget) {
     const action = button('连接原会话', 'connect-turn', () =>
@@ -4495,6 +4770,31 @@ function chatComposer(latest) {
     root.append(element('p', 'chat-state', message));
   }
 }
+// Use a turn anchor instead of the total page height, which changes on iPad
+// rotation and when new answers arrive. Do not redirect a notification tap.
+function rememberReading() {
+  if (!thread?.chat || !thread.opened || $('inbox').hidden || !workStore || reading || fullscreen)
+    return;
+  const id = thread.source;
+  if (!id) return;
+  const anchor = !$('jumpLatest').hidden && [...$('cards').children].find((el) =>
+    el.dataset.id && el.getBoundingClientRect().bottom > $('threadBar').offsetHeight);
+  if (!anchor && !positions.has(id)) return;
+  positions.delete(id);
+  if (anchor) positions.set(id, {
+    id, at: Date.now(), turn: anchor.dataset.id, y: anchor.getBoundingClientRect().top,
+  });
+  localWork((work) => {
+    work.positions = work.positions.filter((entry) => entry.id !== id).slice(-31);
+    if (anchor) work.positions.push(positions.get(id));
+  });
+}
+let readingTimer;
+window.addEventListener('scroll', () => {
+  clearTimeout(readingTimer);
+  if (thread?.chat) readingTimer = setTimeout(rememberReading, 350);
+}, { passive: true });
+window.addEventListener('pagehide', rememberReading);
 function jumpToEnd() {
   window.scrollTo(0, document.documentElement.scrollHeight);
 }
@@ -4524,6 +4824,7 @@ function drawChat(prepend = false) {
     current.info?.not_submitted,
     current.info?.started_at,
     current.info?.approval_at,
+    current.info?.approval_status,
     current.info?.duration_seconds,
     task === 'disconnected' && current.info.last_heartbeat,
   ]);
@@ -4567,8 +4868,9 @@ function drawChat(prepend = false) {
       item.category,
       item.mobile_start,
       item.connected,
-      item.approval,
+      item.approval?.live ? { ...item.approval, expires_at: null } : item.approval,
       item.approval_handled,
+      item.approval_kind,
       item.duration_seconds,
       item.progress,
       item.history,
@@ -4633,7 +4935,11 @@ function drawChat(prepend = false) {
   current.opened = true;
   requestAnimationFrame(() => {
     if (thread !== current || !$('panel').hidden) return;
-    if (first || (nearEnd && (moved || advanced))) {
+    const saved = first && current.restorePosition && task !== 'approval' && positions.get(current.source);
+    const anchor = saved && nodes.get(saved.turn)?.el;
+    if (anchor && Date.now() - saved.at < draftTTL)
+      window.scrollBy(0, anchor.getBoundingClientRect().top - saved.y);
+    else if (first || (nearEnd && (moved || advanced))) {
       const last = container.lastElementChild;
       const height = window.innerHeight - $('threadBar').offsetHeight - $('composer').offsetHeight;
       if (last && last.offsetHeight > height && !items[0]?.followup)
@@ -4693,12 +4999,14 @@ function isNotice(item) {
   return !item.session || item.category !== 'stop' || item.status === 'pending';
 }
 function render() {
+  if (tasksOnly && location.hash) tasksOnly = false;
   layout();
   if (thread?.chat) return drawChat();
   if (!thread && catalog && directory && !splitView()) {
     $('empty').hidden = true;
     return drawDirectory();
   }
+  if (tasksOnly) return renderTasks();
   filterProjects();
   $('tabs').hidden = !!thread;
   $('threadBar').hidden = !thread;
@@ -4707,7 +5015,9 @@ function render() {
   const matches = (item) =>
     (!project || project === item.project) && (!noticesOnly || isNotice(item));
   const filtered = items.filter(matches);
-  const count = filtered.filter((i) => i.status === 'pending').length;
+  const { approvals, issues } = archived || thread ? { approvals: [], issues: [] } : reviewTasks(project);
+  const count = filtered.filter((i) => i.status === 'pending').length + approvals.length + issues.length;
+  if (pendingOnly) renderBoard(approvals, issues);
   $('count').textContent = count;
   $('notices').setAttribute('aria-pressed', String(noticesOnly));
   $('all').setAttribute('aria-pressed', String(!pendingOnly && !archived && !noticesOnly));
@@ -4715,7 +5025,7 @@ function render() {
   $('archived').setAttribute('aria-pressed', String(archived));
   $('empty').hidden = !!(pendingOnly ? count : filtered.length);
   $('empty').querySelector('p').textContent = pendingOnly
-    ? '所有问题都已处理'
+    ? '暂无待处理事项。'
     : archived
       ? '还没有归档消息。'
       : thread
@@ -4797,6 +5107,9 @@ function clearLogin() {
   pendingHistory.clear();
   submittedApprovals.clear();
   clearNewDrafts();
+  forgetWork();
+  viewTag = sidebarTag = '';
+  idleTicks = failedReads = 0;
   bridges.clear();
   createProjects = [];
   historyProjects = [];
@@ -4807,6 +5120,8 @@ function clearLogin() {
   projectKeys.clear();
   keyTransaction((store) => store.clear());
   token = '';
+  supportsDevicePush = false;
+  resetPushFocus();
   taskClock = null;
   revision++;
   syncInFlight = 0;
@@ -4828,8 +5143,14 @@ function clearLogin() {
   $('directory').scrollTop = 0;
   deviceAliases.clear();
   directory = true;
-  composerSignature = directorySignature = '';
+  composerSignature = directorySignature = boardSignature = '';
+  for (const id of ['taskDevice', 'taskProject']) delete $(id).dataset.options;
+  $('taskSummary').textContent = '';
   for (const id of [
+    'taskBoard',
+    'taskIssues',
+    'taskDevice',
+    'taskProject',
     'composer',
     'deviceRows',
     'projectRows',
@@ -4865,7 +5186,7 @@ function clearLogin() {
   loadingPrefs = false;
   $('quickState').hidden = true;
   $('intro').hidden = false;
-  pendingOnly = noticesOnly = false;
+  tasksOnly = pendingOnly = noticesOnly = false;
   pushTarget = '';
   inboxActions = mobileEnabled = autoExpand = archived = false;
   thread = null;
@@ -4874,6 +5195,7 @@ function clearLogin() {
 }
 let sidebarRequest = null, lastCatalog = 0;
 function applyCatalog(result) {
+  sidebarTag = result.view_tag || '';
   lastCatalog = Date.now();
   $('dirOffline').hidden = true;
   bridges = groupBy(Array.isArray(result.bridges) ? result.bridges : [], deviceId);
@@ -4916,10 +5238,15 @@ async function refreshSidebar(force = false) {
   sidebarRequest = request;
   lastCatalog = Date.now();
   try {
-    const result = await api('inbox?catalog=1');
+    const result = await api('inbox?catalog=1', null, { tag: force ? '' : sidebarTag, texts: new Map() });
     if (sidebarRequest !== request || !splitView() || collapsed) return;
+    if (result.unchanged) {
+      $('dirOffline').hidden = true;
+      return;
+    }
     if (!Array.isArray(result.catalog)) throw new Error();
     applyCatalog(result);
+    cacheDirectory();
     drawDirectory();
   } catch (err) {
     if (sidebarRequest !== request) return;
@@ -4930,7 +5257,18 @@ async function refreshSidebar(force = false) {
   }
 }
 
-let syncInFlight = 0;
+let syncInFlight = 0, viewTag = '', sidebarTag = '', failedReads = 0, idleTicks = 0;
+function inboxView(automatic, onConnected, key) {
+  // Validators are scoped to this view and the latest 20 in-memory turns.
+  // Never skip a fresh server response for a push, recovery or an action.
+  const tag = automatic && !pushTarget && !onConnected && !failedReads ? viewTag : '';
+  const texts = new Map();
+  if (thread?.chat)
+    for (const row of items.slice(0, 20))
+      if (row.text_tag && typeof row.full_text === 'string') texts.set(row.text_tag, row);
+  const auth = token;
+  return { tag, texts, onReady: onConnected ? () => showPreview(auth, key) : null };
+}
 async function sync(onConnected, automatic = false) {
   if (!token || exchangeBusy || !$('issued').hidden) return;
   if (syncInFlight && !$('intro').hidden) return;
@@ -4945,14 +5283,32 @@ async function sync(onConnected, automatic = false) {
         : archived
           ? '?archived=1'
           : '?catalog=1';
-    const result = await api('inbox' + query);
+    const result = await api('inbox' + query, null, inboxView(automatic, onConnected, key));
     if (key !== revision) return;
-    inboxActions = result.inbox_actions === true;
-    mediaActions = result.media_actions === true;
-    historyConnect = result.history_connect === true;
+    failedReads = 0;
     taskClock = Number.isFinite(result.server_now)
       ? result.server_now - performance.now() / 1000
       : null;
+    $('offline').hidden = true;
+    $('clock').textContent =
+      new Date().toLocaleTimeString('zh-CN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }) + ' 更新';
+    if (result.unchanged) {
+      // Older pagination is not part of the current page's validator.
+      if (thread?.chat && items.some((i) => !i.history && i.created_at <= result.cutoff)) {
+        items = items.filter((i) => i.history || i.created_at > result.cutoff);
+        render();
+      }
+      tickTasks();
+      refreshSidebar();
+      return true;
+    }
+    inboxActions = result.inbox_actions === true;
+    mediaActions = result.media_actions === true;
+    historyConnect = result.history_connect === true;
     if (thread?.chat) {
       thread.bridges = groupBy(Array.isArray(result.bridges) ? result.bridges : [], deviceId);
       const resetHistory = thread.historyRevision !== result.history_revision;
@@ -4977,7 +5333,6 @@ async function sync(onConnected, automatic = false) {
       if (!catalog) noticesOnly = false;
     }
     items = result.items;
-    if (retryIds.size) for (const item of items) reconcileDrafts(item);
     mobileEnabled = !!result.mobile || /^0\.([4-9]|\d{2,})\./.test(result.version || '');
     historyEnabled =
       /^0\.(?:[7-9]|\d{2,})\./.test(result.version || '') ||
@@ -4988,12 +5343,16 @@ async function sync(onConnected, automatic = false) {
     for (const id of ['account', 'mobile', 'archived', 'notifyTitle'])
       $(id).hidden = !mobileEnabled;
     vapid = result.vapid_key;
+    supportsDevicePush = result.supports_device_push === true;
     document.querySelector('footer').textContent =
       'AgentNote' + (result.version ? ' · v' + result.version : '');
     $('intro').hidden = true;
     $('inbox').hidden = !$('panel').hidden;
     // A slow notification lookup must not hold up the successful login.
     onConnected?.();
+    if (onConnected) restoreWork();
+    if (retryIds.size) for (const item of items) reconcileDrafts(item);
+    if (result.catalog) cacheDirectory();
     if (
       Number.isInteger(result.settings_revision) &&
       base &&
@@ -5007,13 +5366,6 @@ async function sync(onConnected, automatic = false) {
         $('quickState').hidden = true;
       }
     }
-    $('offline').hidden = true;
-    $('clock').textContent =
-      new Date().toLocaleTimeString('zh-CN', {
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      }) + ' 更新';
     if (!thread && !archived && pushTarget && $('panel').hidden) {
       const id = pushTarget;
       let target = items.find((i) => i.id === id);
@@ -5038,11 +5390,15 @@ async function sync(onConnected, automatic = false) {
       const permissionChat = target?.category === 'permission' && target.session &&
         catalog?.some((row) => sameChat(row, target));
       if (catalog && target && (!isNotice(target) || permissionChat)) {
-        return openThread(target, true);
+        return openThread(target, true, false);
       }
       noticesOnly = !!catalog;
     }
     render();
+    // A desktop often starts another turn right after Stop. Check twice
+    // before applying idle backoff so live inputs aren't missed in between.
+    if (thread?.chat && needsUpdates(taskState(thread.info))) thread.settleTicks = 2;
+    viewTag = result.view_tag || '';
     tickTasks();
     refreshSidebar(!automatic);
     if (!base && $('panel').hidden && !loadingPrefs) loadPreferences(true);
@@ -5060,6 +5416,7 @@ async function sync(onConnected, automatic = false) {
           : '连接失败，请检查网络和服务地址后重试。';
       loginError(err.status ? err.message : networkError);
     } else {
+      failedReads++;
       $('offline').textContent =
         err.name === 'TimeoutError'
           ? '同步超时。请检查网络后刷新。'
@@ -5068,6 +5425,7 @@ async function sync(onConnected, automatic = false) {
       tickTasks();
     }
   } finally {
+    if (onConnected) hidePreview();
     if (syncInFlight === key) syncInFlight = 0;
   }
 }
@@ -5148,6 +5506,8 @@ $('continueLogin').onclick = () => {
   login();
 };
 function changeScope() {
+  viewTag = '';
+  idleTicks = failedReads = 0;
   releaseMedia();
   composerSignature = '';
   $('composer').replaceChildren();
@@ -5171,9 +5531,11 @@ function forgetFocus() {
   pushTarget = focused = '';
   history.replaceState(null, '', '/');
 }
-function switchFolder(next, waiting = false, notices = false) {
+function switchFolder(next, waiting = false, notices = false, tasks = false) {
+  tasksOnly = tasks;
   directory = false;
   noticesOnly = notices;
+  rememberReading();
   const reload = !!thread || archived !== next;
   thread = null;
   pendingOnly = waiting;
@@ -5182,7 +5544,8 @@ function switchFolder(next, waiting = false, notices = false) {
   if (!items.length) sync();
   render();
 }
-function openThread(item, fromDirectory = false) {
+function openThread(item, fromDirectory = false, restorePosition = fromDirectory) {
+  rememberReading();
   const info = catalog?.find(
     (r) =>
       deviceId(r) === deviceId(item) && r.session === item.session && r.project === item.project,
@@ -5193,12 +5556,14 @@ function openThread(item, fromDirectory = false) {
     device: item.device,
     project: item.project || '',
     archived,
-    waiting: pendingOnly,
+    waiting: pendingOnly && !fromDirectory,
+    tasks: tasksOnly && !fromDirectory,
     notices: noticesOnly,
     source: item.id,
     origin: item.source,
     info,
     fromDirectory,
+    restorePosition,
     scrollY: splitView() && fromDirectory ? 0 : window.scrollY,
     filter: $('project').value,
     chat: catalog !== null,
@@ -5209,7 +5574,7 @@ function openThread(item, fromDirectory = false) {
   $('threadInfo').textContent = [deviceTitle(info || item), item.project]
     .filter(Boolean)
     .join(' / ');
-  archived = pendingOnly = noticesOnly = false;
+  tasksOnly = archived = pendingOnly = noticesOnly = false;
   window.scrollTo(0, 0);
   return changeScope();
 }
@@ -5219,16 +5584,19 @@ $('threadTitle').onclick = () => {
 };
 $('exitThread').onclick = async () => {
   if (!thread) return;
+  rememberReading();
   const old = thread;
   thread = null;
   archived = old.archived;
+  tasksOnly = old.tasks;
   pendingOnly = old.waiting;
   noticesOnly = old.notices;
   directory = old.fromDirectory;
-  if (!directory) history.replaceState(null, '', '/#' + encodeURIComponent(old.source));
+  if (!directory && !tasksOnly && !pendingOnly) history.replaceState(null, '', '/#' + encodeURIComponent(old.source));
   const fresh = await changeScope();
   if (thread || !token) return;
   if (directory) window.scrollTo(0, splitView() ? 0 : old.scrollY);
+  else if (tasksOnly) window.scrollTo(0, old.scrollY);
   else if (old.filter) {
     $('project').value = old.filter;
     render();
@@ -5266,20 +5634,36 @@ window.addEventListener('hashchange', () => {
   if (thread || archived) switchFolder(false);
   else sync();
 });
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) sync();
-});
-// A desktop turn can start while the phone still shows an idle conversation.
-// Refresh visible conversations and the directory even without a known live job.
+// Reconnect only by reading. No pending write or approval is replayed.
 let ticks = 0;
+function reconnect() {
+  if (document.hidden || !token || !$('issued').hidden) return;
+  ticks = idleTicks = 0;
+  sync();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) rememberReading();
+  else reconnect();
+});
+window.addEventListener('online', reconnect);
+window.addEventListener('pageshow', (event) => { if (event.persisted) reconnect(); });
+// Keep a 3 s cadence while the selected view contains a live turn or approval.
+// Quiet views back off to 15, 30 and 60 s. Server push remains immediate.
+const needsUpdates = (status) => status === 'approval' || liveStates.has(status);
 setInterval(() => {
   if (document.hidden || $('inbox').hidden || syncInFlight) return;
-  const active =
-    thread?.chat ||
-    (directory && catalog !== null) ||
-    items.some((item) => liveStates.has(item.followup?.status));
-  if (active || ++ticks >= 6) {
+  const active = (thread?.chat ? needsUpdates(taskState(thread.info)) :
+      !archived && catalog?.some((row) => needsUpdates(taskState(row)))) ||
+    items.some((item) => needsUpdates(item.followup?.task || item.followup?.status) ||
+      item.approval?.state === 'waiting');
+  const settling = !active && thread?.settleTicks > 0;
+  if (settling) thread.settleTicks--;
+  if (active || settling) idleTicks = 0;
+  const interval = failedReads ? Math.min(20, 2 ** Math.min(5, failedReads - 1)) :
+    active || settling ? 1 : idleTicks === 0 ? 5 : idleTicks === 1 ? 10 : 20;
+  if (++ticks >= interval) {
     ticks = 0;
+    if (!active && !settling && !failedReads) idleTicks++;
     sync(undefined, true);
   }
 }, 3000);
@@ -5320,13 +5704,22 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
 async function subscription() {
   return sw?.pushManager?.getSubscription();
 }
+let supportsDevicePush = false, pushSeq = 0, focusEndpoint = '';
+function resetPushFocus() {
+  pushSeq++;
+  focusEndpoint = '';
+  $('deviceFocusRow').hidden = true;
+  $('deviceFocus').setAttribute('aria-checked', 'false');
+}
 async function pushState() {
   let info = '此服务未启用 Web Push。打开通知中心可自动刷新。';
-  const auth = token;
+  resetPushFocus();
+  const auth = token, seq = pushSeq;
+  const current = () => token && token === auth && seq === pushSeq;
   $('enable').hidden = $('disable').hidden = $('testPush').hidden = true;
   if (vapid && sw?.pushManager && 'Notification' in window) {
     const active = await subscription();
-    if (!token || token !== auth) return;
+    if (!current()) return;
     $('enable').hidden = !!active;
     $('disable').hidden = $('testPush').hidden = !active;
     info = active
@@ -5335,6 +5728,16 @@ async function pushState() {
     if (Notification.permission === 'denied') {
       $('enable').hidden = $('testPush').hidden = true;
       info = '请在系统或浏览器设置中允许通知，再打开此页面。';
+    } else if (active && supportsDevicePush) {
+      // Local subscription controls and test delivery work without this optional preference.
+      api('preferences', { action: 'device_push', endpoint: active.endpoint })
+        .then(({ focus }) => {
+          if (!current() || !supportsDevicePush || typeof focus !== 'boolean') return;
+          focusEndpoint = active.endpoint;
+          $('deviceFocus').setAttribute('aria-checked', String(focus));
+          $('deviceFocusRow').hidden = false;
+        })
+        .catch(() => {});
     }
   } else if (vapid && workerStatus === 'loading') info = '正在准备系统推送…';
   else if (vapid && workerStatus === 'failed')
@@ -5416,6 +5819,20 @@ action('testPush', async () => {
   await api('test-push', { endpoint: sub.endpoint });
   show('测试请求已提交，请确认是否收到通知。');
 });
+action('deviceFocus', async () => {
+  const seq = pushSeq, auth = token;
+  const focus = $('deviceFocus').getAttribute('aria-checked') !== 'true';
+  const sub = await subscription();
+  if (!token || token !== auth || seq !== pushSeq) return;
+  if (!supportsDevicePush || !sub || sub.endpoint !== focusEndpoint) {
+    show('本机订阅已变化，请重新确认。');
+    return;
+  }
+  const result = await api('preferences', { action: 'device_push', endpoint: sub.endpoint, focus });
+  if (token !== auth || seq !== pushSeq) return;
+  if (result.focus !== focus) throw new Error('无法确认本机推送设置。');
+  show(focus ? '本机只提醒待处理事项。' : '本机已恢复按消息分类推送。');
+});
 
 // Phone-only preferences. Server time anchors pauses even if this phone travels.
 const icons = {
@@ -5476,7 +5893,7 @@ function icon(name) {
 for (const node of document.querySelectorAll('[data-icon]')) node.append(icon(node.dataset.icon));
 const types = {
   stop: ['回合结束', 'Codex 完成一轮回复'],
-  permission: ['权限申请', '已授权的申请可在对话中审批'],
+  permission: ['权限申请', '关闭提醒后仍可在已授权的对话中审批'],
   ask: ['主动提问', '可在通知中心直接回复'],
   notify: ['普通通知', 'Agent 主动发送的消息'],
   progress: ['中间进度', '任务执行中的阶段更新'],
@@ -5507,6 +5924,10 @@ function clearCode() {
   $('codeResult').replaceChildren();
 }
 function closeExtras() {
+  checkSeq++;
+  $('diagnostics').open = false;
+  $('checks').replaceChildren();
+  $('checkPush').textContent = '';
   accountSeq++;
   mobileSeq++;
   mobileBase = mobileDraft = null;
@@ -5523,6 +5944,63 @@ function deviceRow(title, description) {
   row.append(text);
   return row;
 }
+// Read a snapshot on demand. Do not change the open chat, preferences or any
+// approval, and never infer the local project's grants from its notification mode.
+let checkSeq = 0;
+async function diagnose() {
+  const seq = ++checkSeq, auth = token;
+  const checks = $('checks');
+  const current = () => token === auth && seq === checkSeq && $('diagnostics').open;
+  $('recheck').disabled = true;
+  $('checkPush').textContent = '';
+  checks.textContent = '正在检查…';
+  try {
+    await pushState().catch(() => {});
+    const data = await api('inbox?catalog=1');
+    if (!current()) return;
+    checks.replaceChildren(deviceRow('云端服务', '已连接 · ' + stamp(data.server_now || now())));
+    const devices = groupBy(data.bridges || [], deviceId);
+    if (!devices.size)
+      checks.append(deviceRow('电脑桥接', '尚无节点上报。请在原电脑检查 Bridge 是否运行。'));
+    for (const nodes of devices.values()) {
+      const reports = nodes.map((n) => '节点 ' + n.node + ' · ' + (n.online
+        ? n.daemon ? '桥接在线，Codex 运行中' : '桥接在线，Codex 按需启动'
+        : '桥接离线，上次联系 ' + stamp(n.stamp)));
+      checks.append(deviceRow(deviceTitle(nodes[0]), reports.join('\n')));
+    }
+    const tasks = (data.catalog || []).filter((r) => taskGroup(r) === 'approval' && r.approval_status !== 'decided');
+    const active = tasks.filter((r) => r.approval_status === 'waiting').length;
+    let summary = tasks.length
+      ? tasks.length + ' 个对话等待审批。' + (active ? active + ' 个可在对话中核对。' : '')
+      : '暂无待审批任务。';
+    if (!active) summary += '在项目目录运行 anc manage 查看手机审批授权，用 /hooks 核对信任状态。';
+    checks.append(deviceRow('手机审批', summary));
+    if (base) {
+      const setting = '默认' + modes[base.levels.permission];
+      checks.append(deviceRow('权限申请提醒', [setting, muted(base), '另受项目规则影响'].filter(Boolean).join(' · ')));
+    }
+    const last = data.approval_delivery;
+    if (last) {
+      const status = { accepted: '推送服务已接收，请在本机确认送达', failed: '提交失败，请测试本机推送', unavailable: '推送不可用' };
+      checks.append(deviceRow('本机最近一次审批推送', stamp(last.at) + ' · ' + (status[last.status] || '状态未知')));
+    }
+    $('checkPush').textContent = $('pushInfo').textContent;
+  } catch (e) {
+    if (!current()) return;
+    if (e.status === 401) return clearLogin();
+    checks.textContent = navigator.onLine === false
+      ? '本机网络不可用。请恢复连接后重试。'
+      : '云端请求失败，电脑与审批状态暂时无法确认。请检查网络及云端服务。';
+  } finally {
+    if (current()) $('recheck').disabled = false;
+  }
+}
+$('diagnostics').ontoggle = () => {
+  if ($('diagnostics').open && token) diagnose();
+};
+$('recheck').onclick = diagnose;
+$('checkSubscription').onclick = () => $('device').scrollIntoView({ block: 'center' });
+
 function accountForm(invite) {
   const form = element('form', 'account-form', '');
   form.append(element('h3', '', invite ? '邀请新用户' : '配对我的设备'));

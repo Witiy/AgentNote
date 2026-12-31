@@ -8,8 +8,8 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.9.7" />
-    <script src="/api/version?web=app.js&amp;v=0.9.7" defer></script>
+    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.9.8" />
+    <script src="/api/version?web=app.js&amp;v=0.9.8" defer></script>
   </head>
   <body>
     <main>
@@ -79,6 +79,9 @@
               <input type="search" id="search" autocomplete="off" placeholder="搜索设备、项目或对话" aria-label="搜索设备、项目或对话" />
               <button id="searchClose" class="plain">取消</button>
             </div>
+            <button id="openTasks" type="button" hidden>
+              <span data-icon="list"></span>任务<span id="taskSummary"></span><span data-icon="next"></span>
+            </button>
             <section id="running" class="home-section" hidden>
               <h2>运行中</h2>
               <div id="runningRows" class="dir-list"></div>
@@ -109,7 +112,7 @@
         </div>
         <button id="openDirectory" class="plain" hidden><span data-icon="prev"></span>返回对话</button>
         <div id="inboxHeading" class="row">
-          <h1>通知中心</h1>
+          <h1 id="pageTitle">通知中心</h1>
           <button id="readAll" class="plain" hidden><span data-icon="check"></span>全部已读</button>
           <button id="refresh" aria-label="刷新通知中心">
             <span data-icon="refresh"></span>
@@ -121,10 +124,24 @@
         </button>
         <nav id="tabs" aria-label="消息筛选">
           <button id="notices" hidden aria-pressed="false">通知</button>
-          <button id="pending" aria-pressed="false">待回复 <span id="count">0</span></button>
+          <button id="pending" aria-pressed="false">待处理 <span id="count">0</span></button>
           <button id="all" aria-pressed="true">全部</button>
           <button id="archived" hidden aria-pressed="false">已归档</button>
         </nav>
+        <section id="taskFilters" hidden aria-label="筛选任务">
+          <p class="note">每个对话显示最近一轮任务，点开查看详情。</p>
+          <div class="row">
+            <select id="taskDevice" aria-label="按任务设备筛选"></select>
+            <select id="taskProject" aria-label="按任务项目筛选"></select>
+          </div>
+          <nav aria-label="任务状态">
+            <button data-gate="all" aria-pressed="true">全部</button>
+            <button data-gate="approval" aria-pressed="false">审批</button>
+            <button data-gate="live" aria-pressed="false">进行中</button>
+            <button data-gate="issues" aria-pressed="false">异常</button>
+            <button data-gate="done" aria-pressed="false">已完成</button>
+          </nav>
+        </section>
         <div id="projectBar" hidden>
           <label for="project"><span data-icon="project"></span>项目</label>
           <select id="project" aria-label="按项目筛选"></select>
@@ -143,7 +160,9 @@
         <button id="older" class="plain" hidden>查看更早的消息</button>
         <button id="importOlder" class="plain" hidden><span data-icon="history"></span>从电脑同步历史记录</button>
         <p id="offline" role="status" hidden>同步失败。请检查连接后刷新。</p>
+        <div id="taskBoard" aria-label="任务列表" hidden></div>
         <div id="cards"></div>
+        <div id="taskIssues" aria-label="需核对的任务" hidden></div>
         <button id="jumpLatest" aria-label="回到最新" title="回到最新" hidden><span data-icon="down"></span>回到最新</button>
         <div id="composer" hidden></div>
         <section id="empty" class="sheet" hidden>
@@ -211,6 +230,15 @@
           <summary><span data-icon="devices"></span>账户与设备</summary>
           <div id="accountData"></div>
           <div id="codeResult" hidden></div>
+        </details>
+        <details class="sheet fold" id="diagnostics">
+          <summary><span data-icon="desktop"></span>连接诊断</summary>
+          <div id="checks" role="status"></div>
+          <p id="checkPush" class="note"></p>
+          <div class="buttons">
+            <button type="button" id="recheck"><span data-icon="refresh"></span>重新检查</button>
+            <button type="button" id="checkSubscription">查看本机推送</button>
+          </div>
         </details>
         <button id="storageSettings" class="sheet" hidden><span data-icon="storage"></span>存储空间<span data-icon="next"></span></button>
         <details class="sheet fold" id="mobile" hidden>
@@ -284,7 +312,7 @@
           <div class="subhead"><h2>消息分类</h2></div>
           <div class="sheet list" id="categories"></div>
           <p class="note">
-            推送会保留消息并提醒你。静默只存入通知中心。关闭后不再接收该类新消息，历史消息不受影响。
+            推送会保留消息并提醒你。静默只存入通知中心。关闭后，该类新消息不再进入通知中心。已授权的审批仍可在对话中处理。
           </p>
           <p id="askWarning" class="notice" role="status" hidden>
             关闭主动提问后，新问题不会进入通知中心，你也无法在手机上回复。
@@ -346,6 +374,14 @@
             <button id="enable" class="solid" hidden>订阅本机推送</button>
             <button id="testPush" class="solid" hidden>测试推送</button>
             <button id="disable" hidden>取消本机订阅</button>
+          </div>
+          <div id="deviceFocusRow" class="divided" hidden>
+            <div class="pair">
+              <div><h3 id="deviceFocusLabel">本机只提醒待处理事项</h3></div>
+              <button id="deviceFocus" type="button" role="switch" aria-checked="false"
+                aria-labelledby="deviceFocusLabel" aria-describedby="deviceFocusInfo"></button>
+            </div>
+            <p class="note" id="deviceFocusInfo">仅推送权限申请、主动提问、异常与错误。已关闭或静默的分类仍不推送，其他设备不受影响。</p>
           </div>
         </section>
         <button id="logout">退出登录</button>

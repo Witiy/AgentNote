@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from test_accounts import AGENT, PHONE, AccountFixture
 from test_conversations import INBOX, KEY_ID, PROOF, SESSION, answer, uid
+from test_server import subscription
 
 
 class ApprovalRelay(AccountFixture):
@@ -125,4 +126,76 @@ class ApprovalRelay(AccountFixture):
 
         with ThreadPoolExecutor(2) as pool:
             self.assertEqual(sorted(pool.map(send, ("allow", "deny"))), [200, 409])
+        self.post(AGENT, self.agent, self.close)
+
+    def set_level(self, level):
+        cfg = self.c.get(PHONE, headers=self.phone).json()
+        cfg.pop("server_time")
+        cfg["levels"]["permission"] = level
+        self.post(PHONE, self.phone, cfg)
+
+    def test_hidden_native_request_survives_long_wait_and_setting_change(self):
+        self.set_level("off")
+        req = dict(self.req, live=True, reject="cancel", prefix=["printf"])
+        start = self.package.now()
+        first = self.post(AGENT, self.agent, req)
+        self.assertEqual(self.inbox(self.phone), [])
+        self.push.assert_not_called()
+        directory = self.c.get(INBOX, headers=self.phone, params={"catalog": 1}).json()
+        self.assertNotIn(req["command"], str(directory))
+        row = directory["catalog"][0]
+        params = dict(chat=1, device=row["device"], project="Study", session=SESSION)
+        self.set_level("push")
+        for delta in range(20, 901, 20):
+            with patch.object(self.package, "now", return_value=start + delta):
+                state = self.post(AGENT, self.agent, self.poll)
+                self.assertEqual(state["state"], "waiting")
+        self.assertEqual(state["expires_at"] - first["expires_at"], 900)
+        with patch.object(self.package, "now", return_value=start + 901):
+            directory = self.c.get(INBOX, headers=self.phone, params={"catalog": 1}).json()
+            self.assertEqual(directory["catalog"][0]["approval_status"], "waiting")
+            self.assertTrue(directory["catalog"][0]["approval_hidden"])
+            (card,) = self.c.get(INBOX, headers=self.phone, params=params).json()["items"]
+            self.assertEqual(card["approval"]["prefix"], ["printf"])
+            self.assertTrue(card["approval"]["live"])
+            self.assertEqual(card["approval"]["reject"], "cancel")
+            self.post(PHONE, self.phone, dict(self.vote, decision="prefix", prefix=["other"]), 422)
+            self.post(PHONE, self.phone, dict(self.vote, decision="prefix"))
+            self.post(PHONE, self.phone, self.vote, 409)
+            self.assertEqual(self.post(AGENT, self.agent, self.poll)["decision"], "prefix")
+            self.post(AGENT, self.agent, self.close)
+            self.assertEqual(self.post(AGENT, self.agent, self.poll)["state"], "expired")
+        self.assertEqual(self.inbox(self.phone), [])
+        with self.package.connect(uid="owner") as db:
+            self.assertNotIn("printf", "".join(db.iterdump()))
+
+    def test_native_lease_loss_does_not_authorize_or_restore(self):
+        self.post(AGENT, self.agent, dict(self.req, prefix=["printf"]), 422)
+        self.post(AGENT, self.agent, dict(self.req, live=True, prefix=["x\n"]), 422)
+        reply = self.post(AGENT, self.agent, dict(self.req, live=True))
+        self.post(PHONE, self.phone, dict(self.vote, decision="prefix"), 409)
+        with patch.object(self.package, "now", return_value=reply["expires_at"]):
+            self.assertEqual(self.post(AGENT, self.agent, self.poll), {"state": "expired"})
+        self.post(PHONE, self.phone, self.vote, 409)
+        self.assertNotIn("approval", self.chat()[0])
+
+    def test_native_revocation_and_reenable_do_not_restore_request(self):
+        self.post(AGENT, self.agent, dict(self.req, live=True))
+        self.post(PHONE, self.phone, dict(action="mobile", reply=False))
+        self.post(PHONE, self.phone, dict(action="mobile", revision=1, reply=True))
+        self.post(PHONE, self.phone, self.vote, 409)
+        self.assertEqual(self.post(AGENT, self.agent, self.poll), {"state": "expired"})
+
+    def test_fanout_rechecks_pending_request_and_keeps_details_private(self):
+        self.post("/api/subscribe", self.phone, subscription())
+        self.post(AGENT, self.agent, dict(self.req, live=True, prefix=["printf"]))
+        self.assertEqual(self.push.call_count, 1)
+        self.assertNotIn("printf", str(self.push.call_args))
+        self.assertNotIn(self.req["reason"], str(self.push.call_args))
+        self.assertLessEqual(self.push.call_args.args[4], 30)
+        self.post(PHONE, self.phone, self.vote)
+        self.package.fanout(
+            self.info(self.phone)["uid"], "permission", self.req["id"], 300, "Study"
+        )
+        self.assertEqual(self.push.call_count, 1)
         self.post(AGENT, self.agent, self.close)

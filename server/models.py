@@ -132,6 +132,9 @@ class MediaTicketID(Strict):
 
 
 class ApprovalRequest(Strict):
+    live: Flag = False
+    reject: Literal["decline", "cancel"] = "decline"
+    prefix: list[str] | None = Field(default=None, min_length=1, max_length=64)
     action: Literal["approval_request"]
     id: UUID4
     source: Source
@@ -144,6 +147,13 @@ class ApprovalRequest(Strict):
 
     @model_validator(mode="after")
     def visible(self):
+        if self.prefix is not None and (
+            not self.live
+            or self.tool != "Bash"
+            or sum(map(len, self.prefix)) > 2000
+            or any(not arg.strip() or not arg.isprintable() for arg in self.prefix)
+        ):
+            raise ValueError("无效的命令前缀")
         if not self.command.strip() or any(
             not ch.isprintable() and ch not in "\n\t" for ch in self.command + self.reason
         ):
@@ -167,7 +177,7 @@ class ApprovalClose(Strict):
 class ApprovalDecision(Strict):
     action: Literal["approval_decide"]
     id: UUID4
-    decision: Literal["allow", "deny"]
+    decision: Literal["allow", "deny", "prefix"]
     proof: Proof
 
 
@@ -409,6 +419,11 @@ class Mark(Strict):
 
 class Endpoint(Strict):
     endpoint: str = Field(min_length=12, max_length=2048)
+
+
+class DevicePush(Endpoint):
+    action: Literal["device_push"]
+    focus: Flag | None = None
 
 
 class Sub(Endpoint):

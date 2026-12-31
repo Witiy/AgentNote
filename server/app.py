@@ -166,6 +166,7 @@ def setup(db):
                     "progress TEXT",
                     "connected_turn TEXT",
                     "approval_handled TEXT",
+                    "approval_kind TEXT",
                     "dismissed INTEGER NOT NULL DEFAULT 0",
                 ),
             ),
@@ -336,6 +337,10 @@ def notice_titles(db, uid, mids, cutoff):
     return titles
 
 
+# Last submission to each phone's push service, never delivery/read receipts.
+approval_delivery = OrderedDict()
+
+
 def fanout(uid, kind, mid, ttl, project):
     # Recheck rules and the exact phone subscription after the commit.
     with connect(uid=uid) as db:
@@ -349,6 +354,18 @@ def fanout(uid, kind, mid, ttl, project):
         ).fetchone()
         if not msg:
             return
+        if kind == "permission":
+            # Suppress queued pushes after a decision or an expired live request.
+            note = db.execute(WITH_DELIVERY + "WHERE m.id=?", (uid, mid)).fetchone()
+            if not note or not latest(db, uid, note):
+                return
+            if note["approval_kind"]:
+                with approval_lock:
+                    ticket = pending_approvals.get((uid, mid))
+                    if not ticket or ticket.answer or not approval_valid(db, (uid, mid), ticket):
+                        return
+                    ttl = min(ttl, max(1, ticket.expires_at - now()))
+            ttl = min(ttl, 30)
         sync = cfg.allowed(project)["sync"]
         notice_title = None
         if kind == "stop" and cfg.preview == "summary" and sync:
@@ -358,12 +375,22 @@ def fanout(uid, kind, mid, ttl, project):
         )
         rows = db.execute(
             """SELECT s.endpoint,s.payload,e.device FROM subs s
-            JOIN an_endpoints e ON e.endpoint=s.endpoint AND e.uid=?""",
-            (uid,),
+            JOIN an_endpoints e ON e.endpoint=s.endpoint AND e.uid=?
+            WHERE ? OR NOT EXISTS (SELECT 1 FROM an_push_focus f WHERE f.endpoint=s.endpoint)""",
+            (uid, kind in ("permission", "ask", "error")),
         ).fetchall()
     for row in rows:
         if device_enabled(uid, row["device"]):
             code = send_push(row, kind, mid, ttl, preview)
+            if kind == "permission":
+                with approval_lock:
+                    k = uid, row["device"]
+                    approval_delivery[k] = dict(
+                        at=now(), status="accepted" if code in (200, 201, 202) else "failed"
+                    )
+                    approval_delivery.move_to_end(k)
+                    if len(approval_delivery) > 256:
+                        approval_delivery.popitem(last=False)
             if code not in (200, 201, 202):
                 print("Web Push failed, status:", code, flush=True)
 
@@ -415,7 +442,7 @@ def version(
     return {
         "version": VERSION,
         **({"media_actions": True} if media else {}),
-        **({"bridge_presence": True} if bridge else {}),
+        **({"bridge_presence": True, "supports_native_approvals": True} if bridge else {}),
     }
 
 
@@ -434,6 +461,12 @@ def accepts_reply(cfg, policy, project):
 
 
 def cancel_blocked_replies(db, uid, cfg, policy):
+    # Changing delivery alone must not strand the open terminal. Revoking
+    # access, even briefly, irreversibly cancels all affected challenges.
+    with approval_lock:
+        for key, ticket in list(pending_approvals.items()):
+            if key[0] == uid and not accepts_reply(cfg, policy, ticket.request.project):
+                pending_approvals.pop(key)
     # Only unclaimed follow-ups are known not to have been submitted.
     # A subsequent change to the settings must not release a queued turn.
     for (project,) in db.execute(
@@ -536,6 +569,18 @@ def update_preferences(request: Request, data: dict):
         return fetch_media(ticket) if action == "media_fetch" else cancel_media(ticket)
     with connect(True) as db:
         uid = identity().uid
+        if action == "device_push":
+            choice = parse(wire.DevicePush, data)
+            verify_endpoint(db, choice.endpoint)
+            args = (choice.endpoint,)
+            if not db.execute("SELECT 1 FROM subs WHERE endpoint=?", args).fetchone():
+                raise HTTPException(404, "请先订阅本机推送。")
+            if choice.focus is True:
+                db.execute("INSERT OR IGNORE INTO an_push_focus VALUES(?)", args)
+            elif choice.focus is False:
+                db.execute("DELETE FROM an_push_focus WHERE endpoint=?", args)
+            row = db.execute("SELECT 1 FROM an_push_focus WHERE endpoint=?", args).fetchone()
+            return {"focus": row is not None}
         if action == "approval_decide":
             return approval_action(db, identity(), parse(wire.ApprovalDecision, data))
         if action == "mobile":
@@ -585,7 +630,7 @@ def update_preferences(request: Request, data: dict):
 # the same projection. Only detail and paginated chat requests include long text.
 MESSAGE_FIELDS = """SELECT m.*,d.category,d.mode,d.times,n.device,n.session,n.project,
  n.parent_id,n.seen,n.archived,n.dismissed,n.received_at,n.truncated,n.can_reply,
- n.started_at,n.last_heartbeat,n.duration_seconds,n.connected_turn IS NOT NULL AS connected,n.approval_handled,
+ n.started_at,n.last_heartbeat,n.duration_seconds,n.connected_turn IS NOT NULL AS connected,n.approval_handled,n.approval_kind,
  n.full_text IS NOT NULL AS has_full,n.seq,n.key_id,
  EXISTS(SELECT 1 FROM an_creates c WHERE c.uid=n.uid AND c.mid=n.mid) AS mobile_start,
  coalesce(n.permission_mode,'readonly') AS permission_mode"""
@@ -813,6 +858,8 @@ def card(row, job, can_reply, detail):
         data["mobile_start"] = True
     if row["connected"]:
         data["connected"] = True
+    if row["approval_kind"]:
+        data["approval_kind"] = row["approval_kind"]
     if row["approval_handled"]:
         data["approval_handled"] = row["approval_handled"]
     if detail:
@@ -1412,7 +1459,18 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
                 ]
             )
         )
+        permission = item["latest_category"] == "permission"
         item["task"] = task_status(item, t)
+        if item["task"] == "approval" or (
+            permission and item["task"] in ("unknown", "disconnected")
+        ):
+            # A polled native ticket is stronger than the ten-minute fallback
+            # for a legacy alert with no job or desktop activity heartbeat.
+            status = approval_summary(db, uid, item)
+            if status in ("waiting", "decided"):
+                item["task"] = "approval"
+            if item["task"] == "approval":
+                item["approval_status"] = status
         if (
             item.pop("saved_reply")
             and item["task"] in ("failed", "expired")
@@ -1931,8 +1989,42 @@ class InboxResponse(JSONResponse):
         await super().__call__(scope, receive, send)
 
 
+# Opt-in wire optimization, never an authorization shortcut. Compute validators
+# only from the current authenticated view, after redaction and after releasing
+# SQLite. A restart or a gateway stripping the header returns a full snapshot.
+VIEW_SALT = uuid4().hex
+
+
+def inbox_delta(data, header, uid):
+    if len(header) > 1600 or not header.startswith("v1;"):
+        return data
+    _, previous, known = header.split(";", 2) if header.count(";") == 2 else ("", "", "")
+    known_text = set(known.split(","))
+    prefix = VIEW_SALT + uid + ":"
+    texts = {}
+    for item in data["items"]:
+        text = item.get("full_text")
+        if not text or len(text) < 128 or item.get("category") == "permission":
+            continue
+        tag = digest(prefix + item["id"] + ":" + text)
+        item["text_tag"] = tag
+        texts[tag] = item.pop("full_text")
+    # Time advances on every read. Expiry, revocation, approval changes, new
+    # pages and edits all change the authenticated payload even with identical IDs.
+    clock = {key: data.pop(key) for key in ("server_now", "cutoff") if key in data}
+    tag = digest(prefix + json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    if previous == tag:
+        return {**clock, "view_tag": tag, "unchanged": True}
+    for item in data["items"]:
+        key = item.get("text_tag")
+        if key and key not in known_text:
+            item["full_text"] = texts[key]
+    return {**data, **clock, "view_tag": tag}
+
+
 @app.get("/api/inbox", dependencies=PHONE, response_class=InboxResponse)
 def inbox(
+    request: Request,
     id: UUID4 | None = None,
     session: wire.Session | None = None,
     device: str | None = None,
@@ -1999,6 +2091,8 @@ def inbox(
                 rows = cards(db, page, cfg, uid, detail=True)
         else:
             if catalog:
+                with approval_lock:
+                    extra["approval_delivery"] = approval_delivery.get((uid, identity().device))
                 extra["catalog"] = conversation_catalog(db, uid, cutoff)
                 extra["history_projects"] = history_projects(db, uid, cfg)
                 extra["history_titles"] = True
@@ -2026,10 +2120,11 @@ def inbox(
             extra["bridges"] = bridge_status(
                 db, uid, t, cfg, scopes if chat else extra["catalog"], chat=chat
             )
-        return {
+        data = {
             "items": rows if chat else cards(db, rows, cfg, uid),
             **extra,
             "vapid_key": config["vapid_key"],
+            "supports_device_push": True,
             "server_now": t,
             "version": VERSION,
             "media_actions": True,
@@ -2038,6 +2133,7 @@ def inbox(
             "settings_revision": prefs.read(db).revision,
             "mobile": {"expanded": cfg.expanded, "reply": cfg.reply, "revision": cfg.revision},
         }
+    return inbox_delta(data, request.headers.get("x-agentnote-view", ""), uid)
 
 
 def finish(db, uid, job, status, error=None, result_id=None, t=None):
@@ -3859,7 +3955,7 @@ def supersede_replies(db, scope, session, t):
         finish(db, uid, jid, "failed", SUPERSEDED_REPLY, t=t)
 
 
-def publish(db, actor, msg, tasks, *, recovered=False):
+def publish(db, actor, msg, tasks, *, recovered=False, approval_kind=None):
     uid = actor.uid
     mid = str(msg.id)
     t = now()
@@ -3962,6 +4058,10 @@ def publish(db, actor, msg, tasks, *, recovered=False):
     cfg = mobile_settings(db, uid)
     policy = cfg.override(prefs.read(db), msg.project)
     mode = policy.delivery(category, t)
+    # Notification preferences must not grant or revoke project permissions.
+    chat_only = approval_kind and mode == "off"
+    if chat_only:
+        mode = "silent"
     revoked = False
     if category == "stop" and msg.session and msg.project:
         current = clear_activity(db, scope, msg.session, mid, msg.job_id)
@@ -4082,6 +4182,11 @@ def publish(db, actor, msg, tasks, *, recovered=False):
         finish(db, uid, str(msg.job_id), "completed", result_id=mid, t=t)
     elif category == "stop" and msg.session and msg.project:
         supersede_replies(db, scope, msg.session, t)
+    if approval_kind:
+        db.execute(
+            "UPDATE an_notes SET approval_kind=?,dismissed=?,seen=? WHERE uid=? AND mid=?",
+            (approval_kind, int(chat_only), int(chat_only), uid, mid),
+        )
     if category == "permission" and msg.session and msg.project:
         # A verified running heartbeat can clear this later, including in the
         # same second. A simple liveness update preserves the pending decision.
@@ -4101,7 +4206,9 @@ def publish(db, actor, msg, tasks, *, recovered=False):
     return view(lookup(db, mid))
 
 
-# One synchronous PermissionRequest hook owns each short-lived request.
+# A legacy hook has a fixed lifetime. Native decisions live only while the
+# verified original request is still pending on the same Codex connection.
+NATIVE_LEASE = 35
 # Commands, patches and signed decisions stay out of SQLite and push payloads.
 APPROVAL_TTL = 120
 approval_lock = threading.Lock()
@@ -4114,7 +4221,6 @@ class PendingApproval:
     device: str
     deadline: float
     expires_at: int
-    revisions: tuple
     phone: str | None = None
     answer: wire.ApprovalDecision | None = None
 
@@ -4122,25 +4228,54 @@ class PendingApproval:
 def forget_approval(key, deadline):
     with approval_lock:
         current = pending_approvals.get(key)
-        if current and current.deadline == deadline:
+        if not current:
+            return
+        if current.deadline <= time.monotonic():
             pending_approvals.pop(key)
+        elif current.deadline >= deadline:
+            schedule_cleanup(key, current.deadline)
+
+
+def schedule_cleanup(key, deadline):
+    timer = threading.Timer(max(0.1, deadline - time.monotonic()), forget_approval, (key, deadline))
+    timer.daemon = True
+    timer.start()
+
+
+def approval_summary(db, uid, item):
+    policy = mobile_settings(db, uid).override(prefs.read(db), item["project"])
+    if policy.levels.permission == "off":
+        item["approval_hidden"] = True
+    key = uid, item["id"]
+    note = lookup(db, key[1])
+    if not note:
+        return "unknown"
+    if note["dismissed"]:
+        item["approval_hidden"] = True
+    if note["approval_handled"]:
+        return "handled"
+    with approval_lock:
+        ticket = pending_approvals.get(key)
+        if ticket and approval_valid(db, key, ticket):
+            return "decided" if ticket.answer else "waiting"
+    if note["approval_kind"] == "closed":
+        return "handled"
+    return "desktop" if note["category"] == "permission" else "unknown"
 
 
 def approval_policy(db, uid, project):
     cfg = mobile_settings(db, uid)
     policy = prefs.read(db)
-    if (
-        accepts_reply(cfg, policy, project)
-        and cfg.override(policy, project).levels.permission != "off"
-    ):
-        return cfg.revision, policy.revision
-    return None
+    return accepts_reply(cfg, policy, project)
 
 
 def request_approval(db, actor, data, tasks):
     uid, mid = actor.uid, str(data.id)
-    revisions = approval_policy(db, uid, data.project)
-    if not revisions or lookup(db, mid) or erased(db, uid, actor.device, mid):
+    if (
+        not approval_policy(db, uid, data.project)
+        or lookup(db, mid)
+        or erased(db, uid, actor.device, mid)
+    ):
         raise HTTPException(409, "审批请求不可用，请在原电脑核对。")
     key = (uid, mid)
     with approval_lock:
@@ -4160,22 +4295,21 @@ def request_approval(db, actor, data, tasks):
             title="Codex 请求权限",
             body="请打开原会话核对本次操作。手机审批已过期时，请在电脑处理。",
         )
-        result = publish(db, actor, notice, tasks)
+        result = publish(db, actor, notice, tasks, approval_kind="native" if data.live else "hook")
         if result["status"] != "notice" or result["delivery"] not in ("push", "silent"):
             raise HTTPException(409, "手机审批已关闭。")
-        deadline = time.monotonic() + APPROVAL_TTL
-        expires = now() + APPROVAL_TTL
-        pending_approvals[key] = PendingApproval(data, actor.device, deadline, expires, revisions)
-        timer = threading.Timer(APPROVAL_TTL, forget_approval, (key, deadline))
-        timer.daemon = True
-        timer.start()
+        ttl = NATIVE_LEASE if data.live else APPROVAL_TTL
+        deadline = time.monotonic() + ttl
+        expires = now() + ttl
+        pending_approvals[key] = PendingApproval(data, actor.device, deadline, expires)
+        schedule_cleanup(key, deadline)
     return {"ok": True, "state": "waiting", "expires_at": expires}
 
 
 def approval_valid(db, key, ticket):
     uid, mid = key
     req = ticket.request
-    note = lookup(db, mid)
+    note = db.execute(WITH_DELIVERY + "WHERE m.id=?", (uid, mid)).fetchone()
     return (
         time.monotonic() < ticket.deadline
         and now() < ticket.expires_at
@@ -4188,7 +4322,7 @@ def approval_valid(db, key, ticket):
         and latest(db, uid, note)
         and device_enabled(uid, ticket.device, db)
         and (not ticket.phone or device_enabled(uid, ticket.phone, db))
-        and approval_policy(db, uid, req.project) == ticket.revisions
+        and approval_policy(db, uid, req.project)
     )
 
 
@@ -4203,6 +4337,9 @@ def attach_approvals(db, uid, rows):
             if ticket and approval_valid(db, key, ticket):
                 req = ticket.request
                 item["approval"] = dict(
+                    live=req.live,
+                    reject=req.reject,
+                    prefix=req.prefix,
                     tool=req.tool,
                     command=req.command,
                     reason=req.reason,
@@ -4229,21 +4366,33 @@ def approval_action(db, actor, data):
                 return {"state": "expired"}
             raise HTTPException(409, "审批已失效，请回到原电脑核对。")
         if deciding:
+            if data.decision == "prefix" and not ticket.request.prefix:
+                raise HTTPException(409, "此操作不允许保存命令前缀。")
             if ticket.answer:
                 raise HTTPException(409, "已提交一次审批，请等待电脑核验。")
             ticket.answer, ticket.phone = data, actor.device
             return {"ok": True, "state": "decided"}
         if isinstance(data, wire.ApprovalPoll):
             if not ticket.answer:
+                if ticket.request.live:
+                    # Only the authenticated owner polling this live operation
+                    # after a fresh local check renews its short presence lease.
+                    ticket.deadline = time.monotonic() + NATIVE_LEASE
+                    ticket.expires_at = now() + NATIVE_LEASE
+                    return {"state": "waiting", "expires_at": ticket.expires_at}
                 return {"state": "waiting"}
             return {
                 "state": "decided",
                 "decision": ticket.answer.decision,
                 "proof": ticket.answer.proof,
             }
-        # Only a verified synchronous Hook can claim this response, once. A
+        # Only the originating agent can claim this response, once. A
         # dropped acknowledgement falls back to Codex, never to a second grant.
         pending_approvals.pop(key)
+        if ticket.request.live and not data.handled:
+            db.execute(
+                "UPDATE an_notes SET approval_kind='closed',seen=1 WHERE uid=? AND mid=?", key
+            )
         if data.handled:
             if not ticket.answer:
                 raise HTTPException(409, "尚无手机决定。")
@@ -4279,8 +4428,8 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
                 scope = project_scope(actor.uid, actor.device, query.source, query.project)
                 sharing = live_enabled(db, cfg, scope)
                 result.update(
-                    supports_approvals=result["reply"]
-                    and cfg.override(policy, query.project).levels.permission != "off",
+                    supports_approvals=result["reply"],
+                    supports_native_approvals=True,
                     supports_heartbeat=True,
                     supports_progress=True,
                     progress_sync=sharing,

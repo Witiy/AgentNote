@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 import signal
 import sqlite3
@@ -169,9 +170,13 @@ def approval_grant(cfg, cwd):
             return row
 
 
-def approval_enabled(cfg, project):
+def approval_enabled(cfg, project, *, native=False):
     policy = desktop_policy(cfg, project)
-    return policy.get("supports_approvals") is True and allowed(project, policy)[1]
+    return (
+        policy.get("supports_approvals") is True
+        and (not native or policy.get("supports_native_approvals") is True)
+        and allowed(project, policy)[1]
+    )
 
 
 def approval_decision(request, reply, key):
@@ -179,17 +184,53 @@ def approval_decision(request, reply, key):
     proof = reply.get("proof")
     if (
         reply.get("state") != "decided"
-        or decision not in ("allow", "deny")
+        or (
+            decision not in ("allow", "deny")
+            and not (decision == "prefix" and request.get("live") and request.get("prefix"))
+        )
         or not isinstance(proof, str)
         or not re.fullmatch("[0-9a-f]{64}", proof)
     ):
         return
     values = [request[k] for k in ("id", "session", "project", "tool", "command", "reason")]
+    prefix = ["agentnote.approval.v1"]
+    if request.get("live"):
+        prefix = ["agentnote.approval.v2", request["reject"]]
+        if request.get("prefix"):
+            prefix.append(request["prefix"])
     data = json.dumps(
-        ["agentnote.approval.v1", *values, decision], ensure_ascii=False, separators=(",", ":")
+        [*prefix, *values, decision], ensure_ascii=False, separators=(",", ":")
     ).encode()
     if hmac.compare_digest(hmac.digest(key, data, "sha256").hex(), proof):
         return decision
+
+
+def listener_node():
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
+    return hashlib.sha256(os.fsencode(os.uname().nodename) + b"\0" + os.fsencode(home)).hexdigest()
+
+
+def signal_native(cfg, event):
+    # Do not block the terminal with a parallel synchronous decision when
+    # a live local bridge can observe the actual native request.
+    thread, turn = event.get("session_id"), event.get("turn_id")
+    if not canonical_id(thread) or not canonical_id(turn):
+        return False
+    project = grant(cfg, event.get("cwd"))
+    if not project:
+        return False
+    now, node = int(time.time()), listener_node()
+    with mobile_db() as db:
+        if not db.execute(
+            "SELECT 1 FROM approval_listeners WHERE profile=? AND node=? AND stamp BETWEEN ? AND ?",
+            (profile_id(cfg), node, now - 18, now + 1),
+        ).fetchone():
+            return False
+        db.execute(
+            "INSERT OR REPLACE INTO approval_signals VALUES(?,?,?,?,?)",
+            (project["scope"], node, thread, turn, now),
+        )
+    return True
 
 
 def mobile_approval(event):
@@ -205,6 +246,8 @@ def mobile_approval(event):
     limit = time.monotonic() + 120
     cfg = configuration()
     cwd = event.get("cwd")
+    if signal_native(cfg, event):
+        return {}
     details = approval_details(event)
     project = approval_grant(cfg, cwd) if details else None
     if not project or not approval_enabled(cfg, project):
@@ -608,6 +651,8 @@ def deliver(event, expected, testing=False):
             return
     cfg = configuration()
     _, token, source = cfg
+    if not testing and expected == "PermissionRequest" and signal_native(cfg, event):
+        return
     project = None if testing else grant(cfg, event.get("cwd"))
     if expected in PROMPT_EVENTS:
         return activity(cfg, project, event)

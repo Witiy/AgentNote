@@ -219,6 +219,11 @@ def mobile_db(create=False):
             db.execute("""CREATE TABLE IF NOT EXISTS approval_grants (
                 scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
                 approval_epoch TEXT UNIQUE NOT NULL)""")
+            # Permanent command rules require a separate grant tied to the
+            # particular approval generation the operator reviewed.
+            db.execute("""CREATE TABLE IF NOT EXISTS prefix_grants (
+                scope TEXT PRIMARY KEY REFERENCES approval_grants(scope) ON DELETE CASCADE,
+                approval_epoch TEXT NOT NULL, prefix_epoch TEXT UNIQUE NOT NULL)""")
             # Prompt sharing is independent of write / reply permissions. An
             # off-on cycle mints a new grant, so an in-flight hook cannot reuse it.
             db.execute("""CREATE TABLE IF NOT EXISTS prompt_grants (
@@ -277,6 +282,14 @@ def mobile_db(create=False):
                 id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
                 scope TEXT NOT NULL REFERENCES projects(scope) ON DELETE CASCADE,
                 parent TEXT NOT NULL)""")
+            # Private, node-scoped wakeups only. Never persist a command,
+            # RPC request id, proof, or any decision.
+            db.execute("""CREATE TABLE IF NOT EXISTS approval_listeners (
+                profile TEXT, node TEXT, stamp INTEGER NOT NULL, PRIMARY KEY(profile,node))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS approval_signals (
+                scope TEXT REFERENCES projects(scope) ON DELETE CASCADE,
+                node TEXT, thread TEXT, turn TEXT, stamp INTEGER NOT NULL,
+                PRIMARY KEY(scope,node,thread,turn))""")
             # Pending fingerprints are never usable by media requests. Only the
             # matching delivery receipt can promote them, under the original grant.
             db.execute("""CREATE TABLE IF NOT EXISTS pending_media (
@@ -329,13 +342,15 @@ def management_rows(db, profile, cwd=None):
     """Take a consistent snapshot for review and compare it again before saving."""
     return db.execute(
         f"""SELECT p.*, r.scope AS progress, m.media_epoch, c.create_epoch, c.access,
-            a.resume_epoch, a.resume_node, a.resume_access, v.approval_epoch
+            a.resume_epoch, a.resume_node, a.resume_access, v.approval_epoch, f.prefix_epoch
             FROM ({PROJECTS} AND (? IS NULL OR cwd=?)) AS p
             LEFT JOIN progress_grants r USING(scope)
             LEFT JOIN media_grants m USING(scope)
             LEFT JOIN create_grants c USING(scope)
             LEFT JOIN resume_grants a USING(scope)
-            LEFT JOIN approval_grants v USING(scope) ORDER BY p.project""",
+            LEFT JOIN approval_grants v USING(scope)
+            LEFT JOIN prefix_grants f ON f.scope=v.scope AND f.approval_epoch=v.approval_epoch
+            ORDER BY p.project""",
         (profile, cwd, cwd),
     )
 

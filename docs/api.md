@@ -1,6 +1,13 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.9.7"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.9.8"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+
+v0.9.8 可选用 `GET /api/inbox` 条件读取。首次发送请求头 `X-AgentNote-View: v1;;`，下次在同一登录及查询下发送 `v1;<view_tag>;<逗号分隔的 text_tag>`，整个值不超过 1600 字符。无此头仍返回完整响应。
+
+- 返回 `unchanged=true` 时保留上次视图，用 `server_now` 和可选的 `cutoff` 校准时间与保留范围。其余情况以新响应为准，仅对带有已知 `text_tag` 且省略 `full_text` 的条目复用内存中的同一正文。缺少本地副本时去掉请求头重新读取。
+- 每次读取仍须通过认证及权限检查。标签在服务重启后失效，不能用于授权。审批原文只在有效对话中出现，不应持久缓存。
+
+收件箱返回 `supports_device_push=true` 时，可向 `POST /api/preferences` 提交 `action=device_push` 和本机已订阅的 `endpoint` 查询 `focus`。加布尔字段 `focus` 可修改此订阅。开启后，仅投递原本符合推送规则的 `permission`、`ask` 和 `error`。其他设备及入箱不受影响。取消订阅会清除此选择。
 
 v0.9.7 的双栏界面复用 `GET /api/inbox?catalog=1` 和原有的会话读取接口。目录与对话可以并行读取，授权范围及写入接口不变。未提供 `catalog` 的旧服务端继续使用单栏。
 
@@ -285,9 +292,13 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 2. 发送端从 `POST /api/messages` 的 `history_claim` 取得请求。校验项目、原会话、最新完成回合与授权后，提交 `history_connect`，包含任务 `id`、`source`、本机最新回合的消息 `latest_id`、`permission_mode`，仅继承模式携带 `key_id`。服务器核对当前最新历史及别名，只能为仅有历史的对话创建独立续聊入口。
 3. `connected_id` 等于任务编号时才确认绑定。回执不明可提交 `history_connect_status` 和 `id`、`source` 查询，未提交的连接关闭并返回空编号，不重放。连接不会提交模型输入。后续消息使用原追问流程。
 
-## v0.9.4 单次权限申请
+## 手机审批与权限提醒
 
-- 发送端通过带来源的 `policy` 查看 `supports_approvals`，同时核对本机授权。同步 Hook 向 `POST /api/messages` 发 `approval_request`，包含新的 UUID v4 `id`、`source`、`project`、`session`、`key_id`、`tool`（`Bash` 或 `apply_patch`）、`command`（1–6000 字符）、`reason`（至多 500 字符）。返回 `waiting` 和 Unix 秒数 `expires_at`。最长 120 秒，单账户最多 6 条，全局最多 32 条。
-- 只有有效对话详情包含 `approval` 的操作、验证标识、到期时间和状态。手机明确确认后向 `POST /api/preferences` 提交 `approval_decide`、`id`、`decision`（`allow` 或 `deny`）、`proof`。签名内容为紧凑 UTF-8 JSON 数组 `["agentnote.approval.v1",id,session,project,tool,command,reason,decision]`，不转义中文。使用项目验证码作为 HMAC-SHA256 密钥，输出小写十六进制。手机不传密钥。
-- 原发送端向消息接口发 `approval_poll`、`id`、`source`，返回 `waiting`、`expired` 或带决定与签名的 `decided`。原 Hook 复核签名与授权后，以 `approval_close`、`id`、`source`、`handled` 确认消费。仅收到明确成功回执且本机仍有效时才输出决定。`approval_handled` 记录电脑确认的决定，不代表命令已成功运行。
-- 操作与签名仅短时留在服务进程内存。过期、撤权、重复、服务重启或回执不明不产生新的许可。普通权限提醒不带操作详情。附件沿用原有一次性接口，手机端将等待上传和下载停滞分开计时。
+- 发送端通过带来源的 `policy` 查看 `supports_approvals`，同时核对本机授权。同步 Hook 或 Bridge 向 `POST /api/messages` 发 `approval_request`，包含新的 UUID v4 `id`、`source`、`project`、`session`、`key_id`、`tool`（`Bash` 或 `apply_patch`）、`command`（1–6000 字符）、`reason`（至多 500 字符）。返回 `waiting` 和 Unix 秒数 `expires_at`。单账户最多 6 条，全局最多 32 条。
+- 未携带 `live` 时沿用 v0.9.4 同步 Hook，最长 120 秒。v0.9.8 的 `supports_native_approvals=true` 表示支持原生请求。Bridge 仅在本机核对已加载会话的待处理请求后加 `live=true` 和 `reject`（`decline` 或取消整轮的 `cancel`）。原发送端约每 2.5 秒复核并轮询，等待中每次成功轮询将 `expires_at` 续至约 35 秒后。持续在线没有固定总时限，手机读取不能续期。
+- 只有获得 F 授权且 Codex 提供匹配的持久规则选项时，原生 `Bash` 请求才可携带 `prefix`。它是 1–64 个非空、可打印的参数组成的数组，总计最多 2000 字符。手机只能选择这一原始前缀。
+- 只有有效对话详情包含 `approval` 的操作、验证标识、到期时间和状态。手机明确确认后向 `POST /api/preferences` 提交 `approval_decide`、`id`、`decision`（`allow`、`deny` 或有前缀时的 `prefix`）、`proof`。旧式签名内容为紧凑 UTF-8 JSON 数组 `["agentnote.approval.v1",id,session,project,tool,command,reason,decision]`，不转义中文。原生请求使用 `["agentnote.approval.v2",reject,id,session,project,tool,command,reason,decision]`。若提供前缀，在 `reject` 和 `id` 之间再放入整个 `prefix` 数组，单次允许或拒绝也须签入该数组。使用项目验证码作为 HMAC-SHA256 密钥，输出小写十六进制。手机不传密钥。
+- 原发送端向消息接口发 `approval_poll`、`id`、`source`，返回 `waiting`、`expired` 或带决定与签名的 `decided`。原 Hook 或 Bridge 复核签名与授权后，以 `approval_close`、`id`、`source`、`handled` 确认消费。仅收到明确成功回执且本机仍有效时才输出决定。`approval_handled` 记录电脑确认的决定，无法证明命令成功运行或规则已保存。
+- `catalog=1` 时，等待审批的会话可带 `approval_status`（`waiting`、`decided`、`handled`、`desktop` 或 `unknown`）。任务状态不能代替有效的 `approval`。顶层 `approval_delivery` 可返回本手机最近一次权限推送的时间与状态，`accepted` 只表示推送服务已接收。
+- 「权限申请」关闭时，有效的审批仍保留在原对话，通知默认已读并移出通知中心，目录可带 `approval_hidden=true`。通知设置不能代替项目授权。
+- 操作与签名仅在申请有效期间留在服务进程内存。过期、撤权、重复、服务重启或回执不明不产生新的许可。普通权限提醒不带操作详情。附件沿用原有一次性接口，手机端将等待上传和下载停滞分开计时。

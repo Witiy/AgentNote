@@ -233,6 +233,53 @@ class ManageTests(unittest.TestCase):
         self.cli("p", "2", "s", "SAVE", "q")
         self.assertIsNone(self.row()["approval_epoch"])
 
+    def test_permanent_prefix_needs_saved_approval_and_separate_confirmation(self):
+        text = self.cli("146", "A", "F", "s", "INHERIT", "APPROVE", "q")
+        self.assertIn("请先开启并保存 A", text)
+        with common.mobile_db() as db:
+            db.execute("DROP TABLE prefix_grants")  # Upgrade a single-use grant.
+        before = self.row()
+        self.assertTrue(before["approval_epoch"])
+        self.assertIsNone(before["prefix_epoch"])
+        text = self.cli("8", "f", "s", "SAVE", "APPROVE", "q")
+        self.assertIn("可能影响其他项目", text)
+        self.assertIn("不会删除 Codex 已保存的用户级规则", text)
+        self.assertEqual(before, self.row())
+        self.cli("F", "s", "SAVE", "PREFIX", "q")
+        first = self.row()
+        self.assertRegex(first["prefix_epoch"], "^[0-9a-f]{32}$")
+        self.assertIn("手机可批准永久命令前缀", self.cli(command=("list",)))
+        self.cli("8", "s", "SAVE", "q")
+        self.assertEqual(first["prefix_epoch"], self.row()["prefix_epoch"])
+        text = self.cli("f", "s", "SAVE", "q")
+        self.assertIn("不会删除 Codex 已保存的用户级规则", text)
+        self.assertIsNone(self.row()["prefix_epoch"])
+        self.cli("f", "s", "SAVE", "PREFIX", "q")
+        self.assertNotEqual(first["prefix_epoch"], self.row()["prefix_epoch"])
+        self.assertEqual(before["approval_epoch"], self.row()["approval_epoch"])
+        self.assertEqual(before["scope"], self.row()["scope"])
+        self.assertEqual(before["project_key"], self.row()["project_key"])
+
+    def test_permanent_prefix_bound_to_live_approval_generation(self):
+        self.cli("146", "A", "s", "INHERIT", "APPROVE", "F", "s", "SAVE", "PREFIX", "q")
+        first = self.row()
+        with common.mobile_db() as db:
+            db.execute("UPDATE approval_grants SET approval_epoch=?", (uuid4().hex,))
+        self.assertIsNone(self.row()["prefix_epoch"])
+        self.cli("F", "s", "SAVE", "PREFIX", "q")
+        self.assertNotEqual(self.row()["prefix_epoch"], first["prefix_epoch"])
+        self.cli("A", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["prefix_epoch"])
+        with common.mobile_db() as db:
+            self.assertIsNone(db.execute("SELECT * FROM prefix_grants").fetchone())
+        self.cli("A", "s", "SAVE", "APPROVE", "q")
+        self.assertIsNone(self.row()["prefix_epoch"])
+        self.cli("F", "s", "SAVE", "PREFIX", "6", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["prefix_epoch"])
+        self.cli("6", "A", "s", "INHERIT", "APPROVE", "F", "s", "SAVE", "PREFIX", "q")
+        self.cli("4", "s", "SAVE", "q")
+        self.assertIsNone(self.row()["prefix_epoch"])
+
     def test_project_picker_presets_and_account_isolation(self):
         with common.mobile_db(create=True) as db:
             db.execute(

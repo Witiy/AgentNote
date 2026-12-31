@@ -56,12 +56,17 @@ from agentnote_hook import (
     PROMPT_EVENTS,
     PROMPT_LIMIT,
     allowed,
+    approval_decision,
+    approval_details,
+    approval_enabled,
+    approval_grant,
     clear_observation,
     content_policy,
     deliver,
     desktop_policy,
     event_id,
     finish_prompt,
+    listener_node,
     media_epoch,
     post,
     send_turn,
@@ -117,7 +122,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.9.7"
+CLIENT_VERSION = "0.9.8"
 
 
 def compatible_service(number, minimum=2):
@@ -443,6 +448,8 @@ def project_list(db, profile):
         if row["resume_node"]:
             mode += f"（节点 {row['resume_node']}）"
         mode += "，手机审批已授权" if row["approval_epoch"] else "，手机审批关闭"
+        if row["prefix_epoch"]:
+            mode += "，手机可批准永久命令前缀"
         print(row["project"], mode, row["cwd"])
 
 
@@ -627,6 +634,7 @@ PERMISSIONS = {
     "create": "新建对话",
     "resume": "恢复原会话",
     "approval": "手机审批（单次）",
+    "prefix": "手机批准永久命令前缀",
 }
 CREATE_LABELS = {None: "关闭", "readonly": "只读", "workspace": "项目写入"}
 
@@ -644,11 +652,11 @@ def permission_settings(row):
         create=row and row["access"],
         resume=row and row["resume_access"],
         approval=bool(row and row["approval_epoch"]),
+        prefix=bool(row and row["prefix_epoch"]),
     )
 
 
-def toggle_permission(settings, number):
-    field = "approval" if number == "a" else tuple(PERMISSIONS)[(int(number) or 10) - 1]
+def toggle_permission(settings, field):
     if field == "sync" and settings["sync"]:
         settings.update(permission_settings(None))
     elif field != "sync" and not settings["sync"]:
@@ -659,11 +667,19 @@ def toggle_permission(settings, number):
         print("手机审批需要先用 6 明确开启继承电脑权限。")
     elif field == "reply" and settings["reply"]:
         settings.update(
-            reply=False, steer=False, inherit=False, create=None, resume=None, approval=False
+            reply=False,
+            steer=False,
+            inherit=False,
+            create=None,
+            resume=None,
+            approval=False,
+            prefix=False,
         )
     elif field == "inherit" and settings["inherit"]:
         # Never turn a signed create grant into an unsigned one implicitly.
-        settings.update(inherit=False, create=None, resume=None, approval=False)
+        settings.update(inherit=False, create=None, resume=None, approval=False, prefix=False)
+    elif field == "approval" and settings["approval"]:
+        settings.update(approval=False, prefix=False)
     elif field in ("create", "resume"):
         modes = [None, "readonly"]
         if settings["inherit"]:
@@ -688,6 +704,8 @@ def review_permissions(cfg, name, cwd, old, new, rotate):
             )
     if rotate or not new["sync"]:
         print("旧绑定、验证码和附件引用将失效。请等待进行中的任务结束后再操作。")
+    if old["prefix"] and not new["prefix"]:
+        print("撤销前缀授权不会删除 Codex 已保存的用户级规则。")
     if not new["sync"]:
         print("撤销本机授权不会删除已上传内容或停止已开始的 Codex 任务。")
     else:
@@ -735,6 +753,11 @@ def review_permissions(cfg, name, cwd, old, new, rotate):
         return (
             input("接受以上风险并授权手机审批请输入 APPROVE，其他输入取消全部变更  ") == "APPROVE"
         )
+    if new["prefix"] and not old["prefix"]:
+        print(f"再次确认手机批准永久命令前缀 · {name} · {cwd!r}")
+        print("持有项目验证码的手机可批准将命令前缀写入 Codex 用户级规则，可能影响其他项目。")
+        print("以后匹配该前缀的命令可能无需审批。撤销前缀授权不会删除 Codex 已保存的用户级规则。")
+        return input("接受以上风险请输入 PREFIX，其他输入取消全部变更  ") == "PREFIX"
     return True
 
 
@@ -772,7 +795,16 @@ def write_permissions(db, profile, cwd, name, row, old, new, rotate):
             (new["reply"], new["steer"], scope),
         )
     # Keep untouched epochs, pending prompts and file references intact.
-    for field in ("prompt", "progress", "history", "media", "create", "resume", "approval"):
+    for field in (
+        "prompt",
+        "progress",
+        "history",
+        "media",
+        "create",
+        "resume",
+        "approval",
+        "prefix",
+    ):
         if old[field] == new[field]:
             continue
         if old[field]:
@@ -790,6 +822,11 @@ def write_permissions(db, profile, cwd, name, row, old, new, rotate):
             )
         elif field == "progress":
             db.execute("INSERT INTO progress_grants VALUES(?)", (scope,))
+        elif field == "prefix":
+            db.execute(
+                "INSERT OR REPLACE INTO prefix_grants VALUES(?,?,?)",
+                (scope, row["approval_epoch"], uuid4().hex),
+            )
         else:
             db.execute(f"INSERT INTO {field}_grants VALUES(?,?)", (scope, uuid4().hex))
 
@@ -810,6 +847,10 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
     require(
         not new["approval"] or (new["sync"] and new["reply"] and new["inherit"]),
         "手机审批需要同步全文、手机追问和继承电脑权限。",
+    )
+    require(
+        not new["prefix"] or (old["approval"] and new["approval"]),
+        "永久命令前缀需要先开启并保存 A 手机审批。",
     )
     rotate = old["sync"] and (
         new["inherit"] != old["inherit"] or (old["reply"] and not new["reply"])
@@ -849,7 +890,7 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
         print("请在管理菜单按 K 查看项目验证码。仅在自己的手机输入，勿发给 Codex 或他人。")
     if new["approval"] and not old["approval"]:
         print(
-            "手机审批需要另行安装同步 Hook。运行 agentnote-client hooks approvals 后重启 Codex，在 /hooks 核对并信任。"
+            "原生审批需在同节点启动新版 Bridge。可运行 agentnote-client hooks approvals 安装兼容回退，重启 Codex 后在 /hooks 核对并信任。"
         )
     return True
 
@@ -891,12 +932,13 @@ def manage_permissions(mode=None):
             print(f"\n手机授权 · {cfg[2]} / {name} · {cfg[0]}\n仅限 {cwd!r}")
             for i, (field, title) in enumerate(PERMISSIONS.items(), 1):
                 marker = "*" if old[field] != new[field] else " "
-                key = "A" if field == "approval" else i % 10
+                key = {"approval": "A", "prefix": "F"}.get(field, i % 10)
                 print(f"{marker}{key}  {permission_label(field, new[field])}  {title}")
             if old["resume"]:
                 print(f"已授权恢复节点 {row['resume_node']}，本机 {node_label()}。")
             print("9 和 0 需开启追问，可切换关闭 / 只读。开启 6 后可选项目写入。")
             print("A 需开启 4 和 6，并单独安装和信任同步审批 Hook。")
+            print("F 需先开启并保存 A。永久命令前缀可能影响其他项目。")
             print("T 切换项目   P 预设   D 本机诊断   K 显示验证码")
             action = input("数字多选  * 未保存   S 保存   R 重置   Q 退出不保存  ").strip().lower()
             if action == "q":
@@ -919,7 +961,12 @@ def manage_permissions(mode=None):
                 bridge_control()
                 start_hooks(new["prompt"] or new["progress"], approvals=new["approval"])
             elif action == "a":
-                toggle_permission(new, action)
+                toggle_permission(new, "approval")
+            elif action == "f":
+                if old["approval"] and new["approval"]:
+                    toggle_permission(new, "prefix")
+                else:
+                    print("请先开启并保存 A 手机审批。")
             elif action in ("t", "k") and old != new:
                 print("请先保存或按 R 重置更改。")
             elif action == "t":
@@ -934,7 +981,7 @@ def manage_permissions(mode=None):
                     show_project_key(cfg, row)
             elif re.fullmatch(r"[0-9 ,，]+", action):
                 for number in re.findall("[0-9]", action):
-                    toggle_permission(new, number)
+                    toggle_permission(new, tuple(PERMISSIONS)[(int(number) or 10) - 1])
             else:
                 print("请输入 0–9 或菜单中的字母。")
 
@@ -1425,6 +1472,7 @@ class LocalCodex:
         self.progress = None
         self.resumed_access = None
         self.failed_turn = None
+        self.request_turn = None
 
     def write(self, message):
         self.conn.send(json.dumps(message, ensure_ascii=False))
@@ -1439,6 +1487,18 @@ class LocalCodex:
         # The first response from *any* subscribed client can settle a request.
         # Even a JSON-RPC error could preempt the original terminal's approval.
         if "method" in obj and "id" in obj:
+            params = obj.get("params") or {}
+            if (
+                isinstance(params, dict)
+                and params.get("threadId") == self.thread
+                and obj["method"]
+                in (
+                    "item/commandExecution/requestApproval",
+                    "item/fileChange/requestApproval",
+                    "item/permissions/requestApproval",
+                )
+            ):
+                self.request_turn = params.get("turnId")
             return obj
         elif self.progress is not None and obj.get("method") == "item/started":
             # Show a long-running tool before it returns. Only accept complete
@@ -1772,6 +1832,9 @@ class LocalCodex:
             now = time.monotonic()
             if self.progress is not None:
                 self.progress.flush(turn)
+            if self.request_turn == turn:
+                self.request_turn = None
+                schedule_review(cfg, row, turn, fresh=True)
             if now >= beat or (recovering and now >= check):
                 verify_tracking(cfg, row)
                 latest, state = self.snapshot(row)
@@ -1782,6 +1845,10 @@ class LocalCodex:
                 if latest["status"] in ("failed", "interrupted"):
                     raise self.ending(cfg, row, job, turn)
                 require(state, "暂未确认回合运行状态。")
+                if state == "approval":
+                    schedule_review(cfg, row, turn)
+                else:
+                    forget_review(row, turn)
                 if now >= beat:
                     result = heartbeat(cfg, [task_ref(row, job["id"], "reply", state)])
                     if result is not None and job["id"] not in result["active"]:
@@ -1810,6 +1877,445 @@ class LocalCodex:
                 receipt(cfg, job, "completed")
         except (AgentNoteError, OSError, http.client.HTTPException, ValueError, KeyError):
             print("未能确认追加状态。请在原终端核对。", file=sys.stderr)
+
+
+_review_lock = threading.Lock()
+_reviewing = set()
+_rescan = set()
+_reviewed = {}
+
+
+def forget_review(row, turn):
+    with _review_lock:
+        _reviewed.pop((row["scope"], row["session"], turn), None)
+
+
+def schedule_review(cfg, row, turn, *, fresh=False):
+    # Never block the tracking connection or compete with other sessions.
+    key = row["scope"], row["session"], turn
+    with _review_lock:
+        now = time.monotonic()
+        for old, stamp in list(_reviewed.items()):
+            if now - stamp > 86400:
+                _reviewed.pop(old)
+        if key in _reviewing:
+            # A second request may arrive during the previous response, even
+            # in the same turn. Coalesce wakeups, not the requests themselves.
+            if fresh:
+                _rescan.add(key)
+            return
+        if len(_reviewing) >= 6 or (key in _reviewed and not fresh):
+            return
+        _reviewing.add(key)
+
+    def run():
+        while True:
+            quiet = False
+            try:
+                project = approval_grant(cfg, row["cwd"])
+                check = dict(row)
+                check.update(turn=turn, epoch=project["approval_epoch"] if project else None)
+                quiet = review_native(cfg, check)
+            except Exception:
+                # A disconnect never grants permission. A later observation
+                # can reattach with a fresh phone challenge.
+                print("暂时无法核对原生审批，请在原会话检查。", file=sys.stderr)
+            with _review_lock:
+                if quiet:
+                    _reviewed[key] = time.monotonic()
+                else:
+                    _reviewed.pop(key, None)
+                if key not in _rescan:
+                    _reviewing.remove(key)
+                    return
+                _rescan.remove(key)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def approval_worker(cfg, watch):
+    profile, node = profile_id(cfg), listener_node()
+    # A v0.9.7 cloud cannot issue live challenges. Leave the synchronous
+    # hook in control until a compatible bridge is running.
+    while bridge_continue(watch):
+        try:
+            status, capabilities = api(cfg[0], "/api/version?bridge=1")
+            if status == 200:
+                if capabilities.get("supports_native_approvals") is not True:
+                    return
+                break
+        except BRIDGE_ERRORS:
+            pass
+        time.sleep(8)
+    refresh = 0
+    while bridge_continue(watch):
+        try:
+            if configuration() != cfg:
+                return
+            with mobile_db() as db:
+                if db is None:
+                    return
+                now = int(time.time())
+                if now >= refresh:
+                    db.execute("DELETE FROM approval_listeners WHERE stamp<?", (now - 30,))
+                    db.execute("DELETE FROM approval_signals WHERE stamp<?", (now - 60,))
+                    db.execute(
+                        "INSERT OR REPLACE INTO approval_listeners VALUES(?,?,?)",
+                        (profile, node, now),
+                    )
+                    refresh = now + 8
+                rows = db.execute(
+                    """SELECT s.*,p.cwd,p.project FROM approval_signals s
+                    JOIN projects p USING(scope) WHERE p.profile=? AND node=? AND stamp>=? LIMIT 12""",
+                    (profile, node, now - 60),
+                ).fetchall()
+                for entry in rows:
+                    db.execute(
+                        "DELETE FROM approval_signals WHERE scope=? AND node=? AND thread=? AND turn=? AND stamp=?",
+                        tuple(entry[k] for k in ("scope", "node", "thread", "turn", "stamp")),
+                    )
+            for entry in rows:
+                row = dict(entry, session=session_key(entry["scope"], entry["thread"]))
+                schedule_review(cfg, row, entry["turn"], fresh=True)
+        except BRIDGE_ERRORS:
+            print("暂时无法检查本机审批状态。", file=sys.stderr)
+        time.sleep(1)
+
+
+class NativeReview(LocalCodex):
+    """A separate subscription to an already loaded, waiting thread. Never starts a turn."""
+
+    def __init__(self, conn, row):
+        super().__init__(conn, row["thread"])
+        self.row = row
+        self.pending = {}
+        self.resolved = set()
+        self.ended = False
+
+    def read(self, deadline):
+        obj = super().read(deadline)
+        if not obj:
+            return obj
+        params = obj.get("params") or {}
+        if params.get("threadId") != self.thread:
+            return obj
+        method = obj.get("method")
+        if method == "serverRequest/resolved":
+            rid = params.get("requestId")
+            self.resolved.add(rid)
+            self.pending.pop(rid, None)
+        elif method == "turn/completed":
+            self.ended = True
+        elif method == "item/completed":
+            for rid, request in list(self.pending.items()):
+                if request["params"]["itemId"] == params["item"]["id"]:
+                    self.resolved.add(rid)
+                    self.pending.pop(rid, None)
+        elif method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            rid = obj.get("id")
+            if (
+                type(rid) in (int, str)
+                and rid != ""
+                and rid not in self.resolved
+                and params.get("turnId") == self.row["turn"]
+                and isinstance(params.get("itemId"), str)
+                and params["itemId"]
+            ):
+                if rid in self.pending and self.pending[rid] != obj:
+                    self.ended = True
+                else:
+                    self.pending[rid] = obj
+        return obj
+
+    def waiting(self):
+        latest, state = self.snapshot(self.row)
+        return not self.ended and state == "approval" and latest["id"] == self.row["turn"]
+
+    def review_details(self, obj):
+        p = obj["params"]
+        reason = p.get("reason") or ""
+        reject = "decline"
+        if obj["method"] == "item/commandExecution/requestApproval":
+            if (
+                p.get("kind", "command") not in ("command", "humanCommand")
+                or p.get("environmentId") not in ("local", None)
+                or p.get("networkApprovalContext") is not None
+                or p.get("additionalPermissions") is not None
+                or p.get("proposedNetworkPolicyAmendments")
+                or p.get("cwd") != self.row["cwd"]
+            ):
+                return
+            choices = p.get("availableDecisions")
+            if choices is not None:
+                if not isinstance(choices, list) or "accept" not in choices:
+                    return
+                if "decline" not in choices:
+                    if "cancel" not in choices:
+                        return
+                    reject = "cancel"
+            tool, command = "Bash", p.get("command")
+        else:
+            if p.get("grantRoot") is not None:
+                return
+            page = self.call(
+                "thread/items/list",
+                threadId=self.thread,
+                turnId=self.row["turn"],
+                sortDirection="desc",
+                limit=12,
+                deferOutput={},
+            )
+            matches = [
+                e["item"]
+                for e in page["data"]
+                if e.get("turnId") == self.row["turn"]
+                and e["item"].get("id") == p["itemId"]
+                and e["item"].get("type") == "fileChange"
+                and e["item"].get("status") == "inProgress"
+            ]
+            if len(matches) != 1 or not matches[0].get("changes"):
+                return
+            lines = []
+            for change in matches[0]["changes"]:
+                kind = change["kind"]
+                if (
+                    not change["path"]
+                    or kind["type"] not in ("update", "delete", "add")
+                    or not isinstance(change["diff"], str)
+                    or not change["diff"].strip()
+                ):
+                    return
+                path = json.dumps(change["path"], ensure_ascii=False)
+                if kind.get("move_path"):
+                    path += " → " + json.dumps(kind["move_path"], ensure_ascii=False)
+                lines.append(kind["type"] + "  " + path + "\n" + change["diff"])
+            tool, command = "apply_patch", "\n".join(lines)
+        # Apply the same length, sensitive-content and control character checks as the hook.
+        details = approval_details(
+            dict(
+                tool_name=tool,
+                session_id=self.thread,
+                turn_id=p["turnId"],
+                tool_input=dict(command=command, description=reason),
+            )
+        )
+        if details:
+            return (*details, reject)
+
+
+def native_grant(cfg, row):
+    project = approval_grant(cfg, row["cwd"])
+    if (
+        project
+        and project["scope"] == row["scope"]
+        and project["project"] == row["project"]
+        and row["epoch"] == project["approval_epoch"]
+        and session_key(row["scope"], row["thread"]) == row["session"]
+    ):
+        return project
+
+
+def native_notice(cfg, row, item="status"):
+    # The hook signal and heartbeat may race the same terminal prompt. Reuse
+    # one opaque notice ID. Actionable requests always get their own nonce.
+    notice = event_id(
+        dict(
+            hook_event_name="PermissionRequest",
+            session_id=row["thread"],
+            turn_id=row["turn"],
+            tool_use_id="desktop:" + item,
+        ),
+        cfg[1],
+        cfg[2],
+    )
+    post(
+        cfg,
+        dict(
+            id=notice,
+            source=cfg[2],
+            kind="notify",
+            category="permission",
+            project=row["project"],
+            session=row["session"],
+            title="等待电脑审批",
+            body="原会话正在等待审批，未取得可在手机核对的完整操作。请在电脑处理。",
+        ),
+    )
+
+
+def review_native(cfg, row):
+    """Only a verified live request, never a status flag, can receive a decision."""
+    if not canonical_id(row["thread"]) or not canonical_id(row["turn"]):
+        return
+    with daemon() as conn:
+        agent = NativeReview(conn, row)
+        agent.call(
+            "initialize",
+            clientInfo=dict(name="agentnote", title="AgentNote", version=CLIENT_VERSION),
+            capabilities=dict(experimentalApi=True, requiredHumanApproval=True),
+        )
+        agent.write({"method": "initialized"})
+        # A hook can run just before the terminal prompt. Do not send an alert
+        # if a different hook or the desktop has already answered.
+        for delay in (0.25, 0.5, 1, 2, 3):
+            time.sleep(delay)
+            if agent.waiting():
+                break
+        else:
+            return
+        grant_row = grant(cfg, row["cwd"])
+        if not grant_row or grant_row["scope"] != row["scope"] or configuration() != cfg:
+            return
+        project = native_grant(cfg, row)
+        if not project or not approval_enabled(cfg, project, native=True):
+            # Avoid a notification for transient, automatically settled flags.
+            time.sleep(1)
+            if agent.waiting():
+                native_notice(cfg, row)
+                return True
+            return
+        if not agent.waiting():
+            return
+        info = agent.call("thread/resume", threadId=agent.thread, excludeTurns=True)
+        if (
+            info["thread"]["id"] != agent.thread
+            or info["thread"]["cwd"] != row["cwd"]
+            or info["thread"]["status"]["type"] != "active"
+        ):
+            return
+        if info.get("approvalsReviewer") != "user":
+            # An automated reviewer must never trigger a phone-side grant.
+            return True
+        until = time.monotonic() + 2
+        while not agent.pending and not agent.ended and time.monotonic() < until:
+            if agent.read(until) is None:
+                break
+        if not agent.waiting():
+            return
+        if not agent.pending:
+            native_notice(cfg, row)
+            return True
+        notified = False
+        while agent.pending and not agent.ended:
+            rid, obj = next(iter(agent.pending.items()))
+            details = agent.review_details(obj)
+            if not details:
+                if not notified and agent.waiting() and rid in agent.pending:
+                    native_notice(cfg, row, obj["params"]["itemId"])
+                    notified = True
+                agent.pending.pop(rid, None)
+                continue
+            if (
+                not agent.waiting()
+                or agent.pending.get(rid) != obj
+                or native_grant(cfg, row) != project
+            ):
+                return
+            relay_native(cfg, row, agent, project, rid, obj, details)
+            agent.pending.pop(rid, None)
+            agent.resolved.add(rid)
+        return notified
+
+
+def native_prefix(project, obj):
+    # The phone can select a rule, never supply a rule. It must be the exact
+    # token array offered by Codex, with an independent local grant.
+    if (
+        not dict(project).get("prefix_epoch")
+        or obj["method"] != "item/commandExecution/requestApproval"
+    ):
+        return
+    p = obj["params"]
+    prefix = p.get("proposedExecpolicyAmendment")
+    if (
+        p.get("kind", "command") != "command"
+        or not isinstance(prefix, list)
+        or not 1 <= len(prefix) <= 64
+        or not all(isinstance(arg, str) and arg.strip() and arg.isprintable() for arg in prefix)
+        or sum(map(len, prefix)) > 2000
+        or not isinstance(p.get("availableDecisions"), list)
+    ):
+        return
+    choice = {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": prefix}}
+    if choice not in p["availableDecisions"]:
+        return
+    if not approval_details(
+        dict(
+            tool_name="Bash",
+            session_id=p["threadId"],
+            turn_id=p["turnId"],
+            tool_input=dict(command=" ".join(prefix)),
+        )
+    ):
+        return
+    return prefix
+
+
+def relay_native(cfg, row, agent, project, rid, obj, details):
+    tool, command, reason, reject = details
+    key = project["project_key"].encode()
+    ticket = dict(id=str(uuid4()), source=cfg[2])
+    request = dict(
+        action="approval_request",
+        **ticket,
+        project=row["project"],
+        session=row["session"],
+        live=True,
+        reject=reject,
+        key_id=hashlib.sha256(key).hexdigest()[:24],
+        tool=tool,
+        command=command,
+        reason=reason,
+    )
+
+    prefix = native_prefix(project, obj)
+    if prefix:
+        request["prefix"] = prefix
+
+    def active():
+        return (
+            agent.waiting() and agent.pending.get(rid) == obj and native_grant(cfg, row) == project
+        )
+
+    consumed = False
+    try:
+        result = post(cfg, request)
+        if result.get("state") != "waiting":
+            return
+        while True:
+            until = time.monotonic() + 2.5
+            while rid in agent.pending and not agent.ended and time.monotonic() < until:
+                if agent.read(until) is None:
+                    break
+            if not active():
+                return
+            answer = post(cfg, dict(action="approval_poll", **ticket))
+            if answer.get("state") == "waiting":
+                continue
+            decision = approval_decision(request, answer, key)
+            if (
+                not decision
+                or not active()
+                or not approval_enabled(cfg, project, native=True)
+                or not active()
+            ):
+                return
+            ack = post(cfg, dict(action="approval_close", **ticket, handled=True))
+            consumed = ack.get("ok") is True
+            # Drain cancellation/resolution events across the final network
+            # round trip. This socket can reply only to this exact RPC id.
+            if consumed and active():
+                if decision == "prefix":
+                    if not prefix or native_prefix(project, obj) != prefix:
+                        return
+                    choice = {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": prefix}}
+                else:
+                    choice = "accept" if decision == "allow" else reject
+                agent.write(dict(id=rid, result=dict(decision=choice)))
+            return
+    finally:
+        if not consumed:
+            post(cfg, dict(action="approval_close", **ticket, handled=False))
 
 
 HEARTBEAT = 60
@@ -2295,6 +2801,10 @@ def observe_desktop(cfg, *, refresh=True, sent=None):
                 if time.time() - row["started"] > HEARTBEAT:
                     clear_observation(row["session"], row["turn"])
             elif state:
+                if state == "approval":
+                    schedule_review(cfg, row, row["turn"])
+                else:
+                    forget_review(row, row["turn"])
                 current = grant(cfg, row["cwd"])
                 if current and current["scope"] == row["scope"]:
                     task = task_ref(row, row["mid"], "desktop", state if refresh else None)
@@ -3671,7 +4181,7 @@ def bridge(once=False, check=False, *, background=False):
         print("手机会话桥接已启动。等待已授权目录的手机请求，按 Ctrl+C 停止。", flush=True)
         workers = BridgeWorkers(cfg, advertise=not once)
         if not once:
-            for worker in (history_worker, observe_worker, media_worker):
+            for worker in (history_worker, observe_worker, media_worker, approval_worker):
                 threading.Thread(target=worker, args=(cfg, watch), daemon=True).start()
         while bridge_continue(watch):
             require(cfg == configuration(), "配置已变化，请核对后重启桥接。")
@@ -4133,7 +4643,7 @@ def start_hooks(prompts, *, approvals=False):
     if prompts and not all(installed(e) for e in PROMPT_EVENTS):
         print(f"同步电脑输入需要附加 Hook，请在安装 Stop 后运行 {cmd} prompts")
     if approvals and not approval_installed(entries):
-        print(f"手机审批需要同步 Hook，请在安装普通权限提醒后运行 {cmd} approvals")
+        print(f"原生审批需同节点新版 Bridge。旧版回退可在安装普通权限提醒后运行 {cmd} approvals")
     print("请在 Codex /hooks 核对并信任所需命令。")
 
 
@@ -4295,7 +4805,7 @@ def main():
         entries = parse(read(HOOKS))["hooks"]
         for event in (*EVENTS.values(), *PROMPT_EVENTS):
             print(event, "配置数 =", entries.get(event, []).count(group(event)))
-        print("PermissionRequest 手机审批已安装 =", approval_installed(entries))
+        print("PermissionRequest 兼容审批 Hook 已安装 =", approval_installed(entries))
         print("仅核对本机文件，信任和启用状态请在 /hooks 查看。")
     else:
         event = EVENTS[args.kind]

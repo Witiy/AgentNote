@@ -27,6 +27,8 @@ from browser_smoke import (  # noqa: E402
     loopback,
     post_api,
 )
+from performance_smoke import performance  # noqa: E402
+from tasks_smoke import test_tasks  # noqa: E402
 
 
 class Workspace(Fixture):
@@ -951,7 +953,7 @@ def approvals_loopback(page, origin, tokens, http, output=None):
     def send(**body):
         return post_api(http, origin, "messages", tokens["agent"], source=source, **body)
 
-    def request(tool, command, reason, push=False):
+    def request(tool, command, reason, push=False, **extra):
         mid = str(uuid4())
         assert (
             send(
@@ -963,6 +965,7 @@ def approvals_loopback(page, origin, tokens, http, output=None):
                 command=command,
                 reason=reason,
                 key_id=INHERIT["key_id"],
+                **extra,
             )["state"]
             == "waiting"
         )
@@ -971,7 +974,7 @@ def approvals_loopback(page, origin, tokens, http, output=None):
         else:
             page.evaluate("sync()")
         page.locator(f'.turn[data-id="{mid}"] .approval-card button').click()
-        assert page.text_content(".approval-review pre") == command
+        assert page.locator(".approval-review pre").first.text_content() == command
         assert page.locator(".approval-review pre *").count() == 0
         assert reason in page.inner_text(".approval-review")
         assert "沙箱" in page.inner_text(".approval-review")
@@ -984,9 +987,9 @@ def approvals_loopback(page, origin, tokens, http, output=None):
             page.evaluate("document.fonts.ready")
             page.screenshot(path=output / f"v094-{name}.png")
 
-    def verify(mid, tool, command, reason, decision, count):
+    def verify(mid, tool, command, reason, decision, count, version=("agentnote.approval.v1",)):
         payload = json.dumps(
-            ["agentnote.approval.v1", mid, session, project, tool, command, reason, decision],
+            [*version, mid, session, project, tool, command, reason, decision],
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode()
@@ -1080,6 +1083,21 @@ def approvals_loopback(page, origin, tokens, http, output=None):
     page.wait_for_selector("#historyContent:has-text('已过期')")
     assert confirm.count() == 0 and len(decisions) == 2
     send(action="approval_close", id=mid, handled=False)
+    page.click("#historyClose")
+    command = "printf 'report ready'"
+    reason = "核对本地输出。"
+    mid = request("Bash", command, reason, live=True, reject="cancel", prefix=["printf"])
+    page.locator(".prefix-choice").click()
+    save = page.get_by_role("button", name="确认永久允许", exact=True)
+    assert save.is_disabled() and len(decisions) == 2
+    assert '["printf"]' in page.inner_text(".prefix-rule")
+    page.locator(".prefix-ack input").check()
+    snap("prefix")
+    save.click()
+    page.wait_for_selector("#historyContent:has-text('已提交，等待电脑核验')")
+    verify(
+        mid, "Bash", command, reason, "prefix", 3, ["agentnote.approval.v2", "cancel", ["printf"]]
+    )
     assert not errors, errors
     page.close()
 
@@ -1312,10 +1330,14 @@ def main():
         )
         tablet = dict(phone, viewport=dict(width=1194, height=834), device_scale_factor=1)
         loopback(browser.new_page(**tablet), wide_loopback)
+        loopback(browser.new_page(**phone), performance)
+        dashboard = browser.new_page(**phone)
+        test_tasks(dashboard, args.screenshots)
+        dashboard.close()
         browser.close()
     print(
         "PASS workspace, tablet layout, push routing, model choices, drafts, creation, Bridge status, "
-        "safe retry, imported conversation connection and single-use approval"
+        "safe retry, imported conversation connection and approvals, incremental sync, tasks and diagnostics"
     )
 
 
