@@ -107,9 +107,20 @@ def stop_loopback(page, origin, tokens, http):
     assert send(action="interrupt_result", **claim, status="interrupted")["ok"]
     page.evaluate("sync()")
     assert "已停止" in page.inner_text("#threadTask")
-    page.click("#exitThread")
-    if page.is_visible("#openTasks"):
-        page.click("#openTasks")
+    # Hold the catalog request. A confirmed receipt must already be available
+    # when switching filters, even if the server takes a long time to reply.
+    pending = []
+    url = origin + "/api/inbox?catalog=1"
+    page.route(url, lambda route: pending.append(route))
+    with page.expect_request(url):
+        page.click("#exitThread")
     page.click('#taskFilters [data-gate="done"]')
+    assert len(pending) == 1
+    assert "已停止" in page.inner_text("#taskBoard")
+    assert not page.is_visible("#taskBoard .interrupt-stop")
+    with page.expect_response(url):
+        pending[0].continue_()
+    page.unroute(url)
+    page.wait_for_function("document.querySelector('#clock').textContent.includes('更新')")
     assert "已停止" in page.inner_text("#taskBoard")
     print("PASS remote stop, cancellation, verification, stale turn, signed request and receipt")

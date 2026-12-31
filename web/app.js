@@ -5743,6 +5743,7 @@ async function sync(onConnected, automatic = false) {
   if (syncInFlight && !$('intro').hidden) return;
   const key = ++revision;
   syncInFlight = key;
+  const catalogAtStart = catalog;
   try {
     if (!thread && !archived) sidebarRequest = null;
     const query = thread?.chat
@@ -5784,7 +5785,19 @@ async function sync(onConnected, automatic = false) {
       thread.bridges = groupBy(Array.isArray(result.bridges) ? result.bridges : [], deviceId);
       const resetHistory = thread.historyRevision !== result.history_revision;
       thread.historyRevision = result.history_revision;
-      if (Object.hasOwn(result, 'conversation')) thread.info = result.conversation;
+      if (Object.hasOwn(result, 'conversation')) {
+        thread.info = result.conversation;
+        // The chat and catalog use the same task snapshot. Keep a confirmed
+        // receipt available during the next catalog fetch, without replacing
+        // another conversation or a sidebar refreshed since this read began.
+        if (thread.info?.interrupt?.state === 'interrupted' && catalog && catalogAtStart === catalog) {
+          const index = catalog.findIndex((row) => sameChat(row, thread.info));
+          if (index >= 0 && catalog[index].interrupt?.state !== 'interrupted') {
+            catalog[index] = { ...thread.info };
+            sidebarTag = '';
+          }
+        }
+      }
       thread.pending = result.pending_input || null;
       thread.progress = result.pending_progress || null;
       const previous = items.findIndex((i) => i.id === result.items.at(-1)?.id);
@@ -6002,6 +6015,7 @@ function changeScope() {
   $('projectBar').hidden = true;
   $('clock').textContent = '同步中…';
   $('project').value = '';
+  if (tasksOnly && !thread) renderTasks();
   return sync(undefined, true);
 }
 function forgetFocus() {
