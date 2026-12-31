@@ -1519,7 +1519,7 @@ def recovery_smoke(page, origin, tokens, http):
     page.close()
 
 
-def loopback(page, check=None):
+def loopback(page, check=None, *, web_push=False):
     http = build_opener(ProxyHandler({}))
     with TemporaryDirectory() as tmp, socket.socket() as sock:
         env = dict(
@@ -1529,7 +1529,11 @@ def loopback(page, check=None):
             AGENTNOTE_SENDERS="127.0.0.1",
         )
         out = subprocess.check_output(
-            [sys.executable, "-IB", "server/admin.py", "init"], text=True, cwd=ROOT, env=env
+            [sys.executable, "-IB", "server/admin.py", "init"]
+            + (["--email", "demo@example.org"] if web_push else []),
+            text=True,
+            cwd=ROOT,
+            env=env,
         )
         tokens = dict(re.findall(r"(agent|phone) = (\S+)", out))
         sock.bind(("127.0.0.1", 0))

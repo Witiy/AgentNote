@@ -3,13 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-    <meta name="theme-color" content="#f4f6f3" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f6f3" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#101b19" />
     <title>AgentNote · 对话</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.9.8" />
-    <script src="/api/version?web=app.js&amp;v=0.9.8" defer></script>
+    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.9.9" />
+    <script src="/api/version?web=app.js&amp;v=0.9.9" defer></script>
   </head>
   <body>
     <main>
@@ -71,12 +72,14 @@
             </div>
             <div class="row" id="dirHeading">
               <h1 id="dirTitle">对话</h1>
+              <button id="openFavorites" hidden class="plain" aria-label="我的收藏" title="我的收藏"><span data-icon="bookmark"></span></button>
               <button id="dirRefresh" class="plain" aria-label="刷新目录"><span data-icon="refresh"></span></button>
               <button id="searchToggle" class="plain" aria-label="搜索对话" aria-expanded="false"><span data-icon="search"></span></button>
             </div>
             <p id="bridgeNodes" hidden></p>
             <div id="searchBar" hidden>
               <input type="search" id="search" autocomplete="off" placeholder="搜索设备、项目或对话" aria-label="搜索设备、项目或对话" />
+              <button id="searchText" hidden class="plain">全文搜索</button>
               <button id="searchClose" class="plain">取消</button>
             </div>
             <button id="openTasks" type="button" hidden>
@@ -240,6 +243,18 @@
             <button type="button" id="checkSubscription">查看本机推送</button>
           </div>
         </details>
+        <details class="sheet fold" id="versions" hidden>
+          <summary><span data-icon="refresh"></span>版本与更新</summary>
+          <div id="versionRows" aria-live="polite"></div>
+          <div class="buttons">
+            <button type="button" id="stableCheck">检查稳定版</button>
+            <a href="https://github.com/Witiy/AgentNote/blob/stable/CHANGELOG.md" target="_blank" rel="noreferrer">版本记录</a>
+            <a href="https://github.com/Witiy/AgentNote/blob/stable/docs/upgrade.md" target="_blank" rel="noreferrer">升级指南</a>
+          </div>
+          <p id="versionResult" role="status" class="note"></p>
+          <p class="note">点检查时由云端向 GitHub 查询。请等待任务结束，先更新电脑端，再更新云端。命令须在对应机器上确认执行。</p>
+          <div id="updateCommands"></div>
+        </details>
         <button id="storageSettings" class="sheet" hidden><span data-icon="storage"></span>存储空间<span data-icon="next"></span></button>
         <details class="sheet fold" id="mobile" hidden>
           <summary><span data-icon="chat"></span>会话与隐私</summary>
@@ -372,6 +387,7 @@
           <p id="pushInfo" class="lead">正在检查订阅状态…</p>
           <div class="buttons">
             <button id="enable" class="solid" hidden>订阅本机推送</button>
+            <button id="repairPush" class="solid" hidden>修复本机订阅</button>
             <button id="testPush" class="solid" hidden>测试推送</button>
             <button id="disable" hidden>取消本机订阅</button>
           </div>
@@ -384,6 +400,11 @@
             <p class="note" id="deviceFocusInfo">仅推送权限申请、主动提问、异常与错误。已关闭或静默的分类仍不推送，其他设备不受影响。</p>
           </div>
         </section>
+        <details class="sheet fold" id="pushInventory" hidden>
+          <summary><span data-icon="devices"></span>已订阅的设备</summary>
+          <div id="pushList"></div>
+          <p class="note">显示本账户各浏览器最近一次提交推送的结果。系统是否显示横幅，请在对应设备确认。</p>
+        </details>
         <button id="logout">退出登录</button>
         <footer>AgentNote</footer>
       </section>

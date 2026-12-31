@@ -18,14 +18,16 @@ from websockets.sync.client import connect
 if (
     __name__ != "__main__"
     or len(sys.argv) != 2
-    or sys.argv[1] not in ("quick", "long", "double", "prefix")
+    or sys.argv[1] not in ("quick", "long", "double", "prefix", "model", "stop")
 ):
-    raise SystemExit("python -IB tests/native_smoke.py quick|long|double|prefix")
+    raise SystemExit("python -IB tests/native_smoke.py quick|long|double|prefix|model|stop")
 case = sys.argv[1]
 commands = ["PYTHONPATH=src OMP_NUM_THREADS=1 TMPDIR=$PWD printf AGENTNOTE_DEMO"]
 if case == "prefix":
     commands = ["printf AGENTNOTE_DEMO"]
-if case == "double":
+if case == "model":
+    commands = []
+if case in ("double", "stop"):
     commands.append("printf DEMO_SECOND")
 reason = "需要在沙箱外执行一条命令，打印本次测试标记。"
 
@@ -36,6 +38,8 @@ class Fixture(BaseHTTPRequestHandler):
         for item in data.get("input", []):
             if item.get("type") == "function_call_output":
                 print("工具返回", item["output"])
+        if case == "model":
+            self.server.requests.append(data)
         self.server.count += 1
         n = self.server.count
         msg = dict(
@@ -92,6 +96,8 @@ def check(page, origin, tokens, http):
         db.execute("INSERT INTO inherited_grants VALUES(?,?)", (scope, CODE))
         epoch = uuid4().hex
         db.execute("INSERT INTO approval_grants VALUES(?,?)", (scope, epoch))
+        if case == "stop":
+            db.execute("INSERT INTO interrupt_grants VALUES(?,?)", (scope, uuid4().hex))
         if case == "prefix":
             db.execute("INSERT INTO prefix_grants VALUES(?,?,?)", (scope, epoch, uuid4().hex))
 
@@ -132,6 +138,14 @@ def check(page, origin, tokens, http):
         ),
         "Stop",
     )
+    workers = manage.BridgeWorkers(cfg, advertise=case == "model")
+    if case == "model":
+        # No new-conversation grant. Use the actual running daemon's model/list.
+        assert not workers.poll() and workers.followup_models
+        offered = [
+            m["model"] for m in workers.models if m["model"] != "gpt-5.2" and "high" in m["efforts"]
+        ]
+        selected = "gpt-5.5" if "gpt-5.5" in offered else offered[0]
     page.goto(origin)
     page.fill("#token", tokens["phone"])
     page.click("#loginSubmit")
@@ -143,12 +157,35 @@ def check(page, origin, tokens, http):
         page.wait_for_selector('#message:has-text("通知设置已保存")')
         page.click("#back")
     page.click("#directory .session-row")
+    if case == "model":
+        assert page.input_value("#replyModel") == "" and page.is_disabled("#replyEffort")
+        page.select_option("#replyModel", selected)
+        page.select_option("#replyEffort", "high")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.fill("#composer textarea", "继续")
     page.fill("#composer .project-verify input", CODE)
     with page.expect_response(lambda r: "/reply" in r.url and r.request.method == "POST"):
         page.click("#composer .solid")
-    workers = manage.BridgeWorkers(cfg, advertise=False)
     assert workers.poll()
+    if case == "model":
+        session = common.session_key(scope, tid)
+        event = receive("turn/completed")["params"]
+        assert event["threadId"] == tid and event["turn"]["status"] == "completed"
+        workers.workers[session].join(8)
+        page.evaluate("sync()")
+        assert fixture.count == 2 and fixture.requests[0]["model"] == "gpt-5.2"
+        request = fixture.requests[1]
+        assert request["model"] == selected and request["reasoning"]["effort"] == "high"
+        assert "准备文件" in json.dumps(request["input"], ensure_ascii=False)
+        assert selected in page.inner_text("#cards .model-hint")
+        assert page.input_value("#replyModel") == ""
+        # A subsequent desktop turn on the same thread, with no override.
+        call("turn/start", threadId=tid, input=[dict(type="text", text="第三轮")])
+        assert receive("turn/completed")["params"]["turn"]["status"] == "completed"
+        last = fixture.requests[2]
+        assert last["model"] == selected and last["reasoning"]["effort"] == "high"
+        print("通过", case, "gpt-5.2 →", selected, "high, desktop retained selection")
+        return
     ids = set()
     for index, cmd in enumerate(commands):
         req = receive("item/commandExecution/requestApproval")
@@ -166,6 +203,49 @@ def check(page, origin, tokens, http):
                 break
             page.wait_for_timeout(500)
         assert card.is_visible()
+        if case == "stop":
+            offers = {}
+            manage.interrupt_once(cfg, offers)
+            assert len(offers) == 1
+            page.evaluate("sync()")
+            page.locator("#threadTask .interrupt-stop").click(timeout=3500)
+            page.get_by_role("button", name="确认停止").click(timeout=3000)
+            page.wait_for_selector("#historyClose", state="hidden", timeout=2500)
+            manage.interrupt_once(cfg, offers)
+            end = receive("turn/completed")["params"]["turn"]
+            assert end["id"] == current and end["status"] == "interrupted"
+            workers.workers[common.session_key(scope, tid)].join(8)
+            page.evaluate("sync()")
+            assert not card.is_visible() and fixture.count == 2
+            assert "已停止" in page.inner_text("#threadTask")
+            # A turn started in the original terminal with no phone job.
+            call("turn/start", threadId=tid, input=[dict(type="text", text="第三轮")])
+            desktop = receive("item/commandExecution/requestApproval")["params"]["turnId"]
+            hook.deliver(
+                dict(
+                    hook_event_name="UserPromptSubmit",
+                    session_id=tid,
+                    turn_id=desktop,
+                    cwd=str(work),
+                    prompt="第三轮",
+                ),
+                "UserPromptSubmit",
+            )
+            manage.interrupt_once(cfg, offers)
+            assert len(offers) == 1
+            page.click("#exitThread")
+            page.evaluate("sync()")
+            page.click("#openTasks")
+            page.locator("#taskBoard .interrupt-stop").click(timeout=3500)
+            page.get_by_role("button", name="确认停止").click(timeout=3000)
+            page.wait_for_selector("#historyClose", state="hidden", timeout=2500)
+            manage.interrupt_once(cfg, offers)
+            end = receive("turn/completed")["params"]["turn"]
+            assert end["id"] == desktop and end["status"] == "interrupted"
+            page.evaluate("sync()")
+            assert fixture.count == 3 and "已停止" in page.inner_text("#taskBoard")
+            print("通过", case, "phone + desktop", end["status"])
+            return
         if case == "long":
             page.wait_for_timeout(126000)
             page.reload()
@@ -227,6 +307,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     fixture = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     fixture.count = 0
+    fixture.requests = []
     threading.Thread(target=fixture.serve_forever, daemon=True).start()
     (codex / "config.toml").write_text(f"""
 model = "gpt-5.2"

@@ -27,7 +27,11 @@ from browser_smoke import (  # noqa: E402
     loopback,
     post_api,
 )
+from edge_smoke import run as edge_push  # noqa: E402
+from model_smoke import model_loopback  # noqa: E402
 from performance_smoke import performance  # noqa: E402
+from search_smoke import search_favorites  # noqa: E402
+from stop_smoke import stop_loopback  # noqa: E402
 from tasks_smoke import test_tasks  # noqa: E402
 
 
@@ -1331,6 +1335,10 @@ def main():
         tablet = dict(phone, viewport=dict(width=1194, height=834), device_scale_factor=1)
         loopback(browser.new_page(**tablet), wide_loopback)
         loopback(browser.new_page(**phone), performance)
+        loopback(browser.new_page(**phone), model_loopback)
+        loopback(browser.new_page(**phone), stop_loopback)
+        loopback(browser.new_page(**phone), search_favorites)
+        edge_push(pw, browser)
         dashboard = browser.new_page(**phone)
         test_tasks(dashboard, args.screenshots)
         dashboard.close()

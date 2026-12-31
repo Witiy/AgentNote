@@ -215,6 +215,10 @@ def mobile_db(create=False):
             db.execute("""CREATE TABLE IF NOT EXISTS inherited_grants (
                 scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
                 project_key TEXT NOT NULL)""")
+            # Interrupts require independent consent and a project key.
+            db.execute("""CREATE TABLE IF NOT EXISTS interrupt_grants (
+                scope TEXT PRIMARY KEY REFERENCES inherited_grants(scope) ON DELETE CASCADE,
+                interrupt_epoch TEXT UNIQUE NOT NULL)""")
             # A separate opt-in. An off/on cycle cannot approve an older request.
             db.execute("""CREATE TABLE IF NOT EXISTS approval_grants (
                 scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
@@ -342,13 +346,14 @@ def management_rows(db, profile, cwd=None):
     """Take a consistent snapshot for review and compare it again before saving."""
     return db.execute(
         f"""SELECT p.*, r.scope AS progress, m.media_epoch, c.create_epoch, c.access,
-            a.resume_epoch, a.resume_node, a.resume_access, v.approval_epoch, f.prefix_epoch
+            a.resume_epoch, a.resume_node, a.resume_access, v.approval_epoch, f.prefix_epoch, x.interrupt_epoch
             FROM ({PROJECTS} AND (? IS NULL OR cwd=?)) AS p
             LEFT JOIN progress_grants r USING(scope)
             LEFT JOIN media_grants m USING(scope)
             LEFT JOIN create_grants c USING(scope)
             LEFT JOIN resume_grants a USING(scope)
             LEFT JOIN approval_grants v USING(scope)
+            LEFT JOIN interrupt_grants x USING(scope)
             LEFT JOIN prefix_grants f ON f.scope=v.scope AND f.approval_epoch=v.approval_epoch
             ORDER BY p.project""",
         (profile, cwd, cwd),

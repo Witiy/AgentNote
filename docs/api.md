@@ -1,6 +1,6 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.9.8"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.9.9"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
 v0.9.8 可选用 `GET /api/inbox` 条件读取。首次发送请求头 `X-AgentNote-View: v1;;`，下次在同一登录及查询下发送 `v1;<view_tag>;<逗号分隔的 text_tag>`，整个值不超过 1600 字符。无此头仍返回完整响应。
 
@@ -69,7 +69,7 @@ v0.9.7 的双栏界面复用 `GET /api/inbox?catalog=1` 和原有的会话读取
 | GET `/api/questions/{id}` | 发送端 | 按已知编号查询问题 |
 | GET `/api/inbox` | 手机 | 最多 200 条，未过期的待答问题优先。附 VAPID 公钥与设置版本 |
 | POST `/api/questions/{id}/reply` | 手机 | 提交一次回复 |
-| GET、POST `/api/preferences` | 手机 | 获取设置、按版本写入完整设置 |
+| GET、POST `/api/preferences` | 手机 | 获取设置、按版本写入完整设置，或按 `action` 操作对话、任务、收藏及订阅 |
 | POST `/api/media`，GET、POST `/api/media/{id}` | 手机 | 按回答请求一个附件、领取一次或取消 |
 | POST `/api/media/claim`、`/api/media/upload`、`/api/media/revoke` | 发送端 | 领取附件请求、上传或按项目清理 |
 | GET `/api/pdfjs/5.6.205/{asset}` | 公开 | 仅限阅读器模块、worker 和许可文件 |
@@ -230,7 +230,7 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 | 电脑 `POST /api/messages` | `policy` | `source`、`project`、`job_id`。分别在新建本机线程和发送首条输入之前要求 `job_valid=true` |
 | 电脑同上 | `create_bind` | `source`、`id`、`epoch` 和由本机生成的 `session`。同一绑定重试返回 `ok=true`。拒绝已有会话或绑定到不同会话 |
 
-- 每次公告最多 50 个项目。每项含 `project`、32 位小写十六进制 `epoch`、`access`（`readonly` 或 `workspace`）和可空的 24 位 `key_id`。每台电脑最多 32 个模型，每项含 `model` 和去重的 `efforts` 数组，支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh` 中本机可用的子集。不指定模型时沿用电脑默认且不得单选强度。
+- 每次公告最多 50 个项目。每项含 `project`、32 位小写十六进制 `epoch`、`access`（`readonly` 或 `workspace`）和可空的 24 位 `key_id`。每台电脑最多 32 个模型，每项含 `model` 和去重的 `efforts` 数组，支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh` 中本机可用的子集。v0.9.9 起还可按本机能力提供 `max`、`ultra`。不指定模型时沿用电脑默认且不得单选强度。
 - 授权公告有效期 45 秒。每账户每分钟最多 10 次新建。相同手机、编号和内容重试只返回当前状态，内容冲突返回 409。领取前为 `queued`，20 秒内只能领取一次。领取后为 `received`，须在 90 秒内完成绑定。绑定时变为 `bound`，会话详情里的 `mobile_start=true` 表示只展示首条用户输入与任务，不渲染占位回答。绑定前可用 `receipt` 报告 `failed`，超时为 `expired`。绑定后首轮用相同编号复用追问回执、心跳和结果协议。
 - 电脑领取的 `job` 包含 `mode=create`、`id`、`parent_id`、`project`、`epoch`、`access`、`permission_mode`、`text`、`model`、`effort`、`proof`、`progress_sync`。授权代次、模式和选项必须匹配。普通只读项目无签名。继承项目无论只读还是写入均要求项目验证码签名。只有电脑在继承项目上明确授权写入时，才允许新建写入会话。
 - 签名与续聊同样采用 HMAC-SHA256 和紧凑 UTF-8 JSON。按顺序编码 `["agentnote.create.v1", id, project, epoch, access, model或空字符串, effort或空字符串, text]`，输出 64 位小写十六进制。签名只由电脑校验，项目验证码不上传。
@@ -268,7 +268,7 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 
 沿用原有手机和电脑接口，字段按能力逐步使用。
 
-- 手机只在 `followup.can_continue=true` 时可显式从失败或过期消息继续。向原父消息发 `action=continue`，`id` 用新的 UUID v4，`continue_after` 指向当前失败或过期的追问，正文允许改写。不能与 `retry_of` 或 `running_id` 同用。继承签名保留原七项，再追加第八项 `continue_after`。同一请求重试沿用同一编号。此前的消息按时间顺序返回在 `followup.previous`，各自带 `steers`。
+- 手机只在 `followup.can_continue=true` 时可显式从失败或过期消息继续。向原父消息发 `action=continue`，`id` 用新的 UUID v4，`continue_after` 指向当前失败或过期的追问，正文允许改写。不能与 `retry_of` 或 `running_id` 同用。未指定模型时，继承签名保留原七项，再追加第八项 `continue_after`。同一请求重试沿用同一编号。此前的消息按时间顺序返回在 `followup.previous`，各自带 `steers`。
 - `claim` 仅在需要时给出 `continue_after` 或 `after_turn`。后者是已核实中断的手机请求编号，电脑必须从本机定位真实回合。仅在确认该回合仍是原会话最新的失败或中断回合后允许继续。收到后先检查 `policy`，提交前再次核对 `source`、`job_id` 和 `job_valid`，包括只读和追加。
 - 电脑对已运行的追问发 `receipt` 时，`status=failed, terminal=true` 表示已核实失败或中断。不得同时设置 `not_submitted`。仅对 `history_claim` 中带 `verify_terminal=true` 的 `recover` 请求，可在重新核实后发送 `history_finish`，字段为 `status=failed, error=not_completed, terminal=true`。没有完整回答时不创建回复。`history_status` 可能给出 `can_continue=true`，手机刷新并核对最新消息后再显示输入框。旧错误文字不改变状态。
 - 未领取 15 分钟的普通追问标为未提交。领取超过 5 分钟未确认启动的任务，`heartbeat` 探测可额外返回 `expired` 编号列表。电脑核对原任务后，可在领取后 24 小时内以 `receipt` 的 `status=running, verified_start=true` 恢复跟踪。该操作不会领取任务或启动新回合。
@@ -278,7 +278,7 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 
 - `GET /api/version?web=app.js&v=0.9.3` 和 `GET /api/version?web=style.css&v=0.9.3` 仅提供本次部署的两个公开文件。版本须与服务端一致，缺失、重复、混用或附加参数会被拒绝。原始静态路径、版本查询、能力探测和 PDF.js 路径保留。
 - 上述资源与成功的 `GET /api/inbox` 响应按 `Accept-Encoding` 协商 gzip，保留 `Cache-Control: no-store` 和 `Vary: Accept-Encoding`。不声明支持或明确拒绝 gzip 时返回原文。浏览器的收件箱请求超时为 45 秒，包含响应体下载。通用 API 写请求仍为 15 秒，超时不会自动重发。
-- 手机提交 `POST /api/subscribe` 时只发送 `endpoint` 和 `keys` 中的 `auth`、`p256dh`。服务端兼容浏览器附带的 `expirationTime`，限空值或 0 至 2⁵³−1 的整数毫秒时间戳，不入库。其他未知顶层字段、无效端点或密钥仍返回 422。
+- v0.9.3 手机提交 `POST /api/subscribe` 时只发送 `endpoint` 和 `keys` 中的 `auth`、`p256dh`。服务端兼容浏览器附带的 `expirationTime`，限空值或 0 至 2⁵³−1 的整数毫秒时间戳，不入库。其他未知顶层字段、无效端点或密钥仍返回 422。
 
 ## 参考实现
 
@@ -302,3 +302,79 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 - `catalog=1` 时，等待审批的会话可带 `approval_status`（`waiting`、`decided`、`handled`、`desktop` 或 `unknown`）。任务状态不能代替有效的 `approval`。顶层 `approval_delivery` 可返回本手机最近一次权限推送的时间与状态，`accepted` 只表示推送服务已接收。
 - 「权限申请」关闭时，有效的审批仍保留在原对话，通知默认已读并移出通知中心，目录可带 `approval_hidden=true`。通知设置不能代替项目授权。
 - 操作与签名仅在申请有效期间留在服务进程内存。过期、撤权、重复、服务重启或回执不明不产生新的许可。普通权限提醒不带操作详情。附件沿用原有一次性接口，手机端将等待上传和下载停滞分开计时。
+
+## v0.9.9 能力协商与版本查询
+
+普通 `GET /api/version` 仍只返回服务端版本。Bridge 使用 `GET /api/version?bridge=1` 检查下表的能力。手机从 `GET /api/inbox` 读取对应标志或当前会话的可用选项。缺少标志时请省略新字段，旧版服务端会拒绝未知参数。
+
+| Bridge 能力 | 手机端依据 | 用途 |
+| --- | --- | --- |
+| `supports_bridge_version` | `supports_versions`、`bridges[].version` | 区分服务端版本、各节点版本和稳定版 |
+| `supports_followup_models` | 聊天页的 `bridges[].models` | 指定当前追问的模型与推理强度 |
+| `supports_interrupt` | 目录项或 `conversation` 的 `interrupt` | 核对并停止指定回合 |
+
+- 版本上报使用普通 `claim` 的 `presence.version`，格式为三段数字，例如 `0.9.9`。一个账户的不同节点可以运行不同版本。旧节点未上报时保留未知状态。读取目录和聊天不会向 GitHub 发起请求。
+- 用户主动检查更新时，手机向 `POST /api/preferences` 提交 `{"action":"check_version"}`，返回 `{"stable":"0.9.9"}` 这样的版本号。服务端仅读取公开仓库 `Witiy/AgentNote` 的 `stable/VERSION`，不跟随重定向，不传用户凭据，不执行安装。额外参数返回 422，查询失败返回 503。进程缓存成功结果 300 秒，失败结果 30 秒。
+
+### 已有对话选择模型
+
+1. Bridge 用 `claim.presence.models` 公告本机可选列表，格式与 `create_claim.models` 相同。每项包含 `model` 和 `efforts`，如 `{"model":"lab.1","efforts":["low","high"]}`。最多 32 项。模型标识须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$`。仅公告本机实际支持的强度。
+2. `GET /api/inbox?chat=1&…` 仅在当前设备、来源和会话允许续聊，节点在线、`daemon=true` 且会话为 `loaded` 或 `saved` 时，在对应的 `bridges[]` 中提供非空 `models`。公告沿用 45 秒在线窗口。目录的 `bridges[]` 不含此列表。已有对话无需新建项目授权。
+3. 手机向 `POST /api/questions/{父消息编号}/reply` 发送 `action=continue` 时可加 `model` 和可选的 `effort`。省略两者沿用电脑默认。单选强度或对 `steer` 指定模型返回 422。选项过期或不可用返回 409，刷新后重新选择。同一请求的重传和 `retry_of` 重试须保留原模型与强度。
+4. 领取时，Bridge 在 `claim` 顶层传入 `model_node`，与公告的 12 位小写十六进制 `node` 相同。只有当前仍支持所选组合的节点可领取指定模型的任务。收到 `job.model` 和可选的 `job.effort` 后，在本机重新核对选项及原会话。不可用时报告失败，禁止静默改用默认值。
+5. `followup.model` 和 `followup.effort` 记录手机选择。回答详情可带 `selected_model` 和 `selected_effort`。这些字段仅记录请求参数，不能证明实际运行的模型版本。
+
+继承电脑权限且明确指定模型时，按[项目权限](#v05-项目权限)的 HMAC-SHA256 约定签署以下紧凑 UTF-8 JSON。缺省的 `continue_after` 和 `effort` 各用一个空字符串占位。未指定模型时沿用原 v1 签名规则。只读追问仍不传 `proof`。
+
+```js
+JSON.stringify(["agentnote.inherit.v2", "continue", id, mid, session, "", text, continue_after || "", model, effort || ""])
+```
+
+### 远程停止当前回合
+
+请先在电脑上[单独授权停止](mobile-client.md#远程停止当前回合)。只向手机提供已绑定、正在跟踪且可核实的活动回合。原生线程编号、回合编号、目录和命令都留在电脑上。发送端操作使用 `POST /api/messages`，手机操作使用 `POST /api/preferences`。
+
+| 角色与 action | 参数与响应 |
+| --- | --- |
+| 发送端 `interrupt_poll` | `source` 和 1–32 项 `tasks`。每项含 `kind`、任务 `id`、`session`、`project`、`key_id` 和本机生成的随机 UUID v4 `ticket`。返回 `request`（空值或一次性的 `id, ticket, proof`）及需换新票据的 `renew` 列表 |
+| 手机 `interrupt` | 用户确认后提交新的请求 UUID v4 `id`、当前 `ticket` 和 `proof`。成功返回 `{"ok":true,"state":"queued"}`。重复、过期、回合变化或已离线均返回 409 |
+| 发送端 `interrupt_consume` | 提交 `source`、`ticket` 和手机请求 `id`。仅收到 `ok=true` 后才可继续。若审批决定已经提交，返回 409。尚未决定的关联审批会关闭，停止不会批准操作 |
+| 发送端 `interrupt_result` | 同上，另加 `status`。核实原回合已中断用 `interrupted`，核验失败或明确未中断用 `failed`，操作后无法确认用 `unknown`。成功返回 `ok=true` |
+
+`kind=reply` 的任务编号取手机追问编号，`kind=desktop` 取电脑活动消息编号。两者均与手机新生成的停止请求编号分开。只有 `interrupt.state=ready` 时可操作，此时服务器一并返回 `ticket, key_id, kind, target`。其中 `target` 为任务编号。手机用项目验证码按前述 HMAC-SHA256 规则签署下列数组，以 `proof` 发送小写十六进制结果。
+
+```js
+JSON.stringify(["agentnote.interrupt.v1", id, ticket, kind, target, session, project])
+```
+
+- 票据和请求暂存于进程内存。就绪票据由原电脑轮询续期，20 秒无更新显示 `offline`。提交后依次为 `queued`、`checking` 和 `stopping`。提交后 20 秒仍未通过消费核验会转为 `failed`，消费后 20 秒未确认结果会转为 `unknown`。手机刷新不能续期。
+- 原 Bridge 核对签名、授权和本机最新回合，在消费前后分别确认同一回合仍在运行或等待审批。只向该回合调用一次 `turn/interrupt`。断线或回执不明时请核对原会话，禁止自动重发。停止不会撤销已写入的文件，也不保证独立后台进程退出。
+- 手机追问仍须用原任务跟踪和终态 `receipt` 确认结束。此时失败记录可带 `followup.stopped=true`。收到 `queued` 或仅消费票据都不能据此开放新的续聊位置。
+
+### 全文搜索与收藏
+
+`GET /api/inbox` 返回 `supports_search=true` 时，手机用 `POST /api/preferences` 提交下表中的操作。查询仅在当前账户已同步的内容中执行，不调用模型，也不主动读取电脑文件。
+
+| action | 参数与结果 |
+| --- | --- |
+| `find_text` | `query` 去首尾空白后 1–96 字符，按字面匹配，忽略大小写。搜索对话标题、已同步的最终回答和电脑输入、手机追问及补充说明，包含保留期内的归档和有效的历史缓存 |
+| `list_favorites` | `query` 可空，按收藏标题、备注或回答内容查找，按收藏时间倒序排列 |
+| `add_favorite` | 原回答 UUID v4 `id`、1–80 字符的 `title` 和可选的 `note`（最多 1000 字符）。服务端从仍可见的原文创建副本，不接受调用方传入正文。缺少原文返回 404，重复收藏返回 409 |
+| `favorite_detail` | 传 `id`。返回收藏的 `title, note, full_text, truncated, revision, saved_at`、原消息时间与范围。`linked` 表示当前仍能定位原文。返回的 `history` 为真时不应请求附件 |
+| `edit_favorite` | 传 `id`、详情中的 `revision`、新 `title` 和 `note`，省略备注将清空。只修改标题和备注 |
+| `remove_favorite` | 传 `id` 和详情中的 `revision`，只删除收藏副本。编辑和删除遇到版本冲突均返回 409 |
+| `review_favorites` | 传 `device, source, project`，按对话确认时另加 `session`。返回该范围的收藏数 `count` 和整体 `revision` |
+
+两类列表均可指定 `device, source, project, session` 和 `days`（1、7、30）。限定当前对话时传齐范围字段，`device=owner` 的来源必须准确。时间筛选按 Unix 秒滚动计算，标题使用对话活动时间，正文使用消息时间，收藏使用收藏时间。`offset` 默认为 0，最大 100000。每页返回 `items` 和 `more`，最多 25 项，下一页将偏移量加上本次条数。
+
+每个命中项含 `id, device, source, project, session, created_at, title, kind, preview, target`。`kind` 可为 `title`、`answer`、`desktop`、`phone` 或 `favorite`。标题打开对话，回答与电脑输入用消息 `id` 定位。手机输入还要按 `target` 找到对应的追问或补充说明。预览按纯文本显示。聊天中的已收藏消息带 `favorite=true`，首屏响应可带本对话的 `favorite_ids`，以便更新已加载的旧页。
+
+**收藏在同一账户内跨设备共享，独立于原文保留期。** 已截断的回答仅保存同步部分，图片和 PDF 只保留原引用。清理历史或删除单轮消息不会移除收藏。删除项目、删除对话或清空对话时，默认保留收藏。若用户明确勾选一并删除，将 `review_favorites` 的范围版本作为 `favorite_revision` 附加到 `delete_project` 或 `erase`（仅 `mode=delete`、`mode=all`），仍须按原规则提交删除操作自己的 `revision`。收藏范围发生变化时返回 409 并回滚整次删除。
+
+### Edge 推送与订阅核对
+
+`GET /api/inbox` 返回 `supports_push_devices=true` 时，`POST /api/subscribe` 可额外携带 `platform`。可选值为 `iPhone`、`iPad`、`Windows`、`macOS`、`Linux`、`Android`、`浏览器`，默认使用 `浏览器`。保留浏览器原始 `endpoint` 和 `keys.auth`、`keys.p256dh`。新增支持 Edge 生成的单级子域 `https://<节点>.notify.windows.com/…`，服务端仍校验完整主机与密钥，不跟随重定向。
+
+手机向 `POST /api/preferences` 提交 `{"action":"push_devices"}` 获取同账户的 `devices`。核对本机时同时传本机 `endpoint`、`keys` 和 `platform`。仅当前凭据、端点及密钥都对应已登记订阅时，顶层 `registered` 才为真。端点匹配而密钥过期时，设备仍可显示 `current=true`，请以 `registered` 判断是否需要修复。列表不返回任何订阅地址或密钥。
+
+每条记录含 `current, name, platform, provider, focus, last_at, status, category`。服务商可显示 `Microsoft WNS`、`Apple`、`Google FCM`、`Mozilla` 或 `Web Push`。最近投递状态包括 `unknown`、`accepted`（200、201、202）、`auth`（401、403）、`limited`（429）和 `failed`。**accepted 仅表示推送服务已接收**。还需在真实设备上核对系统横幅。推送服务返回 404 或 410 时，服务端移除对应的失效订阅。测试仍向 `POST /api/test-push` 仅提交本机 `endpoint`，失效返回 404，其他投递失败返回 502。

@@ -41,6 +41,31 @@ class BackgroundTests(unittest.TestCase):
             finally:
                 os.umask(old)
 
+    def test_maintenance_leaves_stopped_foreground_and_active_bridges_alone(self):
+        with patch.object(manage, "user_systemctl") as service:
+            self.command("--maintenance-stop")
+            self.assertIn("AGENTNOTE_BRIDGE=idle", self.out.getvalue())
+            with patch.object(manage, "bridge_state", return_value={}):
+                with self.assertRaisesRegex(manage.AgentNoteError, "前台"):
+                    self.command("--maintenance-stop")
+            ticket = "b" * 32
+            state = {"ticket": ticket}
+            with (
+                patch.object(manage, "bridge_state", return_value=state),
+                patch.object(manage, "pending_tasks", return_value=[{}]),
+            ):
+                with self.assertRaisesRegex(manage.AgentNoteError, "手机任务"):
+                    self.command("--maintenance-stop")
+            marker = manage.config_file().with_name("bridge.stop")
+            self.assertFalse(marker.exists())
+            with patch.object(
+                manage, "bridge_state", side_effect=lambda: None if marker.exists() else state
+            ):
+                self.command("--maintenance-stop")
+            self.assertEqual(marker.read_text(), ticket)
+            self.assertIn("AGENTNOTE_BRIDGE=restart", self.out.getvalue())
+            service.assert_not_called()
+
     def test_no_interactive_process_or_project_grants(self):
         label = manage.node_label()
         self.assertRegex(label, "^[0-9a-f]{12}$")

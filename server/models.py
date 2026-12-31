@@ -16,6 +16,8 @@ PermissionMode = Literal["readonly", "inherit"]
 KeyID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{24}$")]
 Proof = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Source = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
+ModelID = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")]
+Effort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 MAX_TEXT = 120_000
 
 
@@ -83,6 +85,8 @@ class Reply(Strict):
 
 
 class Followup(Strict):
+    model: ModelID | None = None
+    effort: Effort | None = None
     action: Literal["continue", "steer"]
     id: UUID4
     running_id: UUID4 | None = None
@@ -94,6 +98,10 @@ class Followup(Strict):
 
     @model_validator(mode="after")
     def validate_permission(self):
+        if self.effort and not self.model:
+            raise ValueError("选择推理强度前请选择模型")
+        if self.model and self.action != "continue":
+            raise ValueError("补充消息不能切换模型")
         if self.continue_after and (
             self.action != "continue"
             or self.continue_after == self.id
@@ -201,7 +209,16 @@ class MediaError(Strict):
     error: Literal["denied", "unavailable", "format", "size", "transfer"]
 
 
+class CreateModel(Strict):
+    model: ModelID
+    efforts: list[Effort] = Field(max_length=8)
+
+
 class Presence(Strict):
+    version: (
+        Annotated[str, StringConstraints(pattern=r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$")] | None
+    ) = None
+    models: list[CreateModel] = Field(max_length=32, default_factory=list)
     source: Source
     node: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{12}$")]
     daemon: Flag
@@ -209,6 +226,7 @@ class Presence(Strict):
 
 
 class Claim(Strict):
+    model_node: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{12}$")] | None = None
     action: Literal["claim"]
     sessions: list[Session] = Field(max_length=100)
     running_id: UUID4 | None = None
@@ -273,6 +291,40 @@ class RunStep(Strict):
         ):
             raise ValueError("未知工具类别")
         return self
+
+
+class InterruptTarget(Strict):
+    kind: Literal["reply", "desktop"]
+    id: UUID4
+    session: Session
+    project: Project
+    key_id: KeyID
+    ticket: UUID4
+
+
+class InterruptPoll(Strict):
+    action: Literal["interrupt_poll"]
+    source: Source
+    tasks: list[InterruptTarget] = Field(min_length=1, max_length=32)
+
+
+class InterruptRequest(Strict):
+    action: Literal["interrupt"]
+    ticket: UUID4
+    id: UUID4
+    proof: Proof
+
+
+class InterruptConsume(Strict):
+    action: Literal["interrupt_consume"]
+    source: Source
+    ticket: UUID4
+    id: UUID4
+
+
+class InterruptResult(InterruptConsume):
+    action: Literal["interrupt_result"]
+    status: Literal["interrupted", "failed", "unknown"]
 
 
 class TrackedTask(Strict):
@@ -426,7 +478,18 @@ class DevicePush(Endpoint):
     focus: Flag | None = None
 
 
+Platform = Literal["iPhone", "iPad", "Windows", "macOS", "Linux", "Android", "浏览器"]
+
+
+class PushDevices(Strict):
+    action: Literal["push_devices"]
+    endpoint: str | None = Field(default=None, min_length=12, max_length=2048)
+    platform: Platform = "浏览器"
+    keys: dict[str, str] | None = Field(default=None, max_length=2)
+
+
 class Sub(Endpoint):
+    platform: Platform = "浏览器"
     keys: dict[str, str] = Field(max_length=6)
     # Older clients send the full PushSubscription.toJSON() object.
     expiration_time: Timestamp | None = Field(default=None, alias="expirationTime", exclude=True)
@@ -599,6 +662,7 @@ class Storage(Strict):
 
 
 class Erase(Strict):
+    favorite_revision: Proof | None = None
     action: Literal["erase"]
     revision: Proof | None = None
     device: Device
@@ -610,6 +674,8 @@ class Erase(Strict):
 
     @model_validator(mode="after")
     def valid_selection(self):
+        if self.favorite_revision and self.mode not in ("all", "delete"):
+            raise ValueError("请核对收藏清理范围")
         if self.mode == "delete" and not self.revision:
             raise ValueError("请先核对对话")
         if (self.mode == "selected") != bool(self.ids):
@@ -622,8 +688,6 @@ class Erase(Strict):
 # The phone selects an advertised grant. It never supplies a path, a session,
 # a permission profile, an approval policy or arbitrary model configuration.
 Epoch = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
-ModelID = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")]
-Effort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
 CreateAccess = Literal["readonly", "workspace"]
 
 
@@ -638,11 +702,6 @@ class CreateProject(Strict):
         if self.access == "workspace" and not self.key_id:
             raise ValueError("项目写入需要独立的项目签名")
         return self
-
-
-class CreateModel(Strict):
-    model: ModelID
-    efforts: list[Effort] = Field(max_length=6)
 
 
 class CreateClaim(Strict):
@@ -668,11 +727,51 @@ class ProjectTarget(Strict):
     project: Project
 
 
+class TextSearch(Strict):
+    action: Literal["find_text", "list_favorites"]
+    query: Annotated[str, StringConstraints(strip_whitespace=True, max_length=96)] = ""
+    offset: int = Field(default=0, ge=0, le=100_000, strict=True)
+    device: Device | None = None
+    source: Source | None = None
+    project: Project | None = None
+    session: Session | None = None
+    days: Literal[1, 7, 30] | None = None
+
+
+class FavoriteDetail(Strict):
+    action: Literal["favorite_detail"]
+    id: UUID4
+
+
+class AddFavorite(Strict):
+    action: Literal["add_favorite"]
+    id: UUID4
+    title: Short
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] = ""
+
+
+class EditFavorite(AddFavorite):
+    action: Literal["edit_favorite"]
+    revision: Epoch
+
+
+class RemoveFavorite(Strict):
+    action: Literal["remove_favorite"]
+    id: UUID4
+    revision: Epoch
+
+
+class ReviewFavorites(ProjectTarget):
+    action: Literal["review_favorites"]
+    session: Session | None = None
+
+
 class ReviewProject(ProjectTarget):
     action: Literal["review_project"]
 
 
 class DeleteProject(ProjectTarget):
+    favorite_revision: Proof | None = None
     action: Literal["delete_project"]
     revision: Proof
 

@@ -1,5 +1,34 @@
 # 升级与回退
 
+## 从 v0.9.8 升至 v0.9.9
+
+请等任务、审批、文件传输与历史同步结束，核对备份并退出交互式 Codex。使用现有在线更新命令，无需重新安装、重新配对或重新授予已有权限。
+
+1. 在运行 Codex 的原节点用普通账号停止后台桥接。前台桥接在原终端按 Ctrl+C。确认已停止后再更新。每台电脑分别操作。
+
+   ```bash
+   ~/.local/bin/agentnote-client bridge --stop
+   ~/.local/bin/agentnote-client bridge --status
+   ~/.local/bin/agentnote-client update --dry-run
+   ~/.local/bin/agentnote-client update
+   ~/.local/bin/agentnote-client status --offline
+   ```
+
+2. 在云服务器更新服务和网页，按提示核对提交、确认安装。
+
+   ```bash
+   sudo /usr/local/bin/agentnote update --dry-run
+   sudo /usr/local/bin/agentnote update
+   sudo /usr/local/bin/agentnote status --offline
+   ```
+
+3. 回到原电脑，用 `~/.local/bin/agentnote-client bridge --start` 恢复原来使用的桥接。重开 Codex，核对 `/hooks`。刷新浏览器或重开主屏幕应用，在「设置 → 版本与更新」核对两端版本。旧桥接未上报版本时显示待核对。点「检查稳定版」才会由云端访问固定的 GitHub 版本地址，查询结果可缓存 5 分钟。
+4. 在可追问的已有对话内测试[切换模型](mobile-client.md#在已有对话切换模型)。电脑浏览器需要独立订阅，[测试推送](iphone.md#电脑浏览器与-edge-推送)。远程停止默认关闭，请按需[单独开启 X](mobile-client.md#远程停止当前回合)。
+
+**后续电脑更新**　安装本版后，在普通终端执行 `anc update --dry-run` 核验远程包，或直接 `anc update` 查看版本并按提示确认。临时包核验和本机预检通过后才暂停原来运行的后台桥接，自动创建备份并更新，随后检查连接并恢复后台桥接。不会主动开启已关闭的桥接。前台桥接或仍在跟踪手机任务时请先处理。没有安装 anc 快捷命令的用户可运行 `~/.local/bin/agentnote-client start update`。云端更新仍在云服务器上确认。
+
+**回退**　先等回合结束并在原项目关闭 X。需要删除的收藏先取消收藏，旧网页无法管理收藏。停止桥接，按下文先回退云端再回退电脑，重新启动并核对 Hook。新增收藏表、推送状态表及任务回执和模型字段在回退时保留。旧版本不会展示这些记录。已发送给 Codex 的选择和已产生的文件改动不会随软件回退撤销。
+
 ## 从 v0.9.7 升至 v0.9.8
 
 原生手机审批需要同时更新电脑、云端和随附网页。等 `stable` 发布目标版本后核对备份，等任务、审批、传输与同步结束，退出交互式 Codex。保留原配对、验证码、项目授权与 Hook。以下命令适用于已启用在线升级的安装，先核对预检结果，再按提示确认更新。

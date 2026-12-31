@@ -122,7 +122,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.9.8"
+CLIENT_VERSION = "0.9.9"
 
 
 def compatible_service(number, minimum=2):
@@ -448,6 +448,8 @@ def project_list(db, profile):
         if row["resume_node"]:
             mode += f"（节点 {row['resume_node']}）"
         mode += "，手机审批已授权" if row["approval_epoch"] else "，手机审批关闭"
+        if row["interrupt_epoch"]:
+            mode += "，手机停止当前回合已授权"
         if row["prefix_epoch"]:
             mode += "，手机可批准永久命令前缀"
         print(row["project"], mode, row["cwd"])
@@ -635,6 +637,7 @@ PERMISSIONS = {
     "resume": "恢复原会话",
     "approval": "手机审批（单次）",
     "prefix": "手机批准永久命令前缀",
+    "interrupt": "手机停止当前回合",
 }
 CREATE_LABELS = {None: "关闭", "readonly": "只读", "workspace": "项目写入"}
 
@@ -653,6 +656,7 @@ def permission_settings(row):
         resume=row and row["resume_access"],
         approval=bool(row and row["approval_epoch"]),
         prefix=bool(row and row["prefix_epoch"]),
+        interrupt=bool(row and row["interrupt_epoch"]),
     )
 
 
@@ -674,10 +678,13 @@ def toggle_permission(settings, field):
             resume=None,
             approval=False,
             prefix=False,
+            interrupt=False,
         )
     elif field == "inherit" and settings["inherit"]:
         # Never turn a signed create grant into an unsigned one implicitly.
-        settings.update(inherit=False, create=None, resume=None, approval=False, prefix=False)
+        settings.update(
+            inherit=False, create=None, resume=None, approval=False, prefix=False, interrupt=False
+        )
     elif field == "approval" and settings["approval"]:
         settings.update(approval=False, prefix=False)
     elif field in ("create", "resume"):
@@ -746,6 +753,10 @@ def review_permissions(cfg, name, cwd, old, new, rotate):
         confirm = "WRITE"
     if input(f"应用以上变更请输入 {confirm}，其他输入取消  ") != confirm:
         return False
+    if new["interrupt"] and not old["interrupt"]:
+        print("持有项目验证码的手机可停止此目录正在跟踪的手机或电脑回合，可能留下部分修改。")
+        if input("接受上述范围请输入 STOP，其他输入取消全部变更  ") != "STOP":
+            return False
     if new["approval"] and not old["approval"]:
         print(f"再次确认手机审批 · {name} · 仅限 {cwd!r} · 同步至 {cfg[0]}")
         print("审批时会向云端发送命令或补丁原文，可能包含密钥和敏感数据，服务器管理员可读取。")
@@ -804,6 +815,7 @@ def write_permissions(db, profile, cwd, name, row, old, new, rotate):
         "resume",
         "approval",
         "prefix",
+        "interrupt",
     ):
         if old[field] == new[field]:
             continue
@@ -843,6 +855,10 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
     require(
         "workspace" not in (new["create"], new["resume"]) or new["inherit"],
         "项目写入需要先明确授权继承电脑权限。",
+    )
+    require(
+        not new["interrupt"] or (new["sync"] and new["reply"] and new["inherit"]),
+        "停止当前回合需要同步全文、手机追问和继承电脑权限。",
     )
     require(
         not new["approval"] or (new["sync"] and new["reply"] and new["inherit"]),
@@ -888,6 +904,10 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
     print("已保存本机授权。已上传内容不受影响。")
     if new["inherit"] and not old["inherit"]:
         print("请在管理菜单按 K 查看项目验证码。仅在自己的手机输入，勿发给 Codex 或他人。")
+    if new["interrupt"] and not old["interrupt"]:
+        print(
+            "请运行最新版 Bridge。要停止电脑回合，还需安装并信任 hooks prompts，输入同步可保持关闭。"
+        )
     if new["approval"] and not old["approval"]:
         print(
             "原生审批需在同节点启动新版 Bridge。可运行 agentnote-client hooks approvals 安装兼容回退，重启 Codex 后在 /hooks 核对并信任。"
@@ -932,13 +952,15 @@ def manage_permissions(mode=None):
             print(f"\n手机授权 · {cfg[2]} / {name} · {cfg[0]}\n仅限 {cwd!r}")
             for i, (field, title) in enumerate(PERMISSIONS.items(), 1):
                 marker = "*" if old[field] != new[field] else " "
-                key = {"approval": "A", "prefix": "F"}.get(field, i % 10)
+                key = {"approval": "A", "prefix": "F", "interrupt": "X"}.get(field, i % 10)
                 print(f"{marker}{key}  {permission_label(field, new[field])}  {title}")
             if old["resume"]:
                 print(f"已授权恢复节点 {row['resume_node']}，本机 {node_label()}。")
             print("9 和 0 需开启追问，可切换关闭 / 只读。开启 6 后可选项目写入。")
             print("A 需开启 4 和 6，并单独安装和信任同步审批 Hook。")
             print("F 需先开启并保存 A。永久命令前缀可能影响其他项目。")
+            print("X 需开启 4 和 6，仅中断指定回合，独立后台任务可能仍在运行。")
+            print("电脑端发起的回合需安装并信任 hooks prompts，不要求开启输入同步。")
             print("T 切换项目   P 预设   D 本机诊断   K 显示验证码")
             action = input("数字多选  * 未保存   S 保存   R 重置   Q 退出不保存  ").strip().lower()
             if action == "q":
@@ -959,7 +981,14 @@ def manage_permissions(mode=None):
                     )
             elif action == "d":
                 bridge_control()
-                start_hooks(new["prompt"] or new["progress"], approvals=new["approval"])
+                start_hooks(
+                    new["prompt"] or new["progress"] or new["interrupt"], approvals=new["approval"]
+                )
+            elif action == "x":
+                if new["reply"] and new["inherit"]:
+                    toggle_permission(new, "interrupt")
+                else:
+                    print("请先开启 4 手机追问和 6 继承电脑权限。")
             elif action == "a":
                 toggle_permission(new, "approval")
             elif action == "f":
@@ -1131,6 +1160,10 @@ def verify_signature(row, proof, fields):
     require(hmac.compare_digest(proof, signature), "手机验证失败，未向 Codex 提交本轮请求。")
 
 
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+MODEL_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+
 def verify_permission(row, job, mode, running_id):
     """A phone can acknowledge an existing grant, never create or widen one."""
     local = permission_mode(row)
@@ -1144,6 +1177,17 @@ def verify_permission(row, job, mode, running_id):
             mode == "reply" and valid_job_id({"id": after}) and after != job["id"],
             "继续对话的消息编号不匹配。",
         )
+    model, effort = job.get("model"), job.get("effort")
+    require(
+        (model is None and effort is None)
+        or (
+            mode == "reply"
+            and isinstance(model, str)
+            and MODEL_ID.fullmatch(model)
+            and (effort is None or effort in MODEL_EFFORTS)
+        ),
+        "模型选择无效，补充消息不能切换模型。",
+    )
     proof = job.get("proof")
     if local == "readonly":
         require(proof is None, "只读项目不接受继承请求。")
@@ -1163,7 +1207,10 @@ def verify_permission(row, job, mode, running_id):
         running_id or "",
         job["text"],
     ]
-    if after is not None:
+    if model:
+        fields[0] = "agentnote.inherit.v2"
+        fields.extend((after or "", model, effort or ""))
+    elif after is not None:
         fields.append(after)
     verify_signature(row, proof, fields)
 
@@ -1600,22 +1647,34 @@ class LocalCodex:
     def models(self):
         """Only publish public model IDs and supported effort names, never account data."""
         choices = []
-        known = ("none", "minimal", "low", "medium", "high", "xhigh")
         page = self.call("model/list", limit=32, includeHidden=False, _timeout=5)
         for entry in page["data"][:32]:
             model = entry.get("model")
             if (
                 entry.get("hidden")
                 or not isinstance(model, str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", model)
+                or not MODEL_ID.fullmatch(model)
                 or any(item["model"] == model for item in choices)
             ):
                 continue
             supported = [
                 option.get("reasoningEffort") for option in entry["supportedReasoningEfforts"]
             ]
-            choices.append(dict(model=model, efforts=[key for key in known if key in supported]))
+            choices.append(
+                dict(model=model, efforts=[key for key in MODEL_EFFORTS if key in supported])
+            )
         return choices
+
+    def check_model(self, job):
+        # The advertised list is a cache, never authority for a later start.
+        model, effort = job["model"], job.get("effort")
+        require(
+            any(
+                item["model"] == model and (effort is None or effort in item["efforts"])
+                for item in self.models()
+            ),
+            "本机不支持所选模型或推理强度，请刷新后重试。",
+        )
 
     def create(self, row, job):
         self.initialize()
@@ -1627,16 +1686,9 @@ class LocalCodex:
             approvalPolicy="on-request",
             approvalsReviewer="user",
         )
-        model, effort = job.get("model"), job.get("effort")
+        model = job.get("model")
         if model is not None:
-            # The advertised list is a cache, never authority for a later start.
-            require(
-                any(
-                    item["model"] == model and (effort is None or effort in item["efforts"])
-                    for item in self.models()
-                ),
-                "本机不支持所选模型或推理强度，请刷新后重试。",
-            )
+            self.check_model(job)
             options["model"] = model
         response = self.call("thread/start", **options)
         thread, sandbox = response["thread"], response["sandbox"]
@@ -1729,11 +1781,14 @@ class LocalCodex:
             return
         # A live inherited session retains its original policy. Cold resume
         # and project creation each have their own explicit local grant.
+        if job.get("model") and create_access is None:
+            # Creation has already pinned the selected model in thread/start.
+            params["model"] = job["model"]
+        if job.get("effort") is not None:
+            params["effort"] = job["effort"]
         pinned = create_access or self.resumed_access
         if pinned is not None:
             params.update(approvalPolicy="on-request", approvalsReviewer="user")
-            if create_access is not None and job.get("effort") is not None:
-                params["effort"] = job["effort"]
             if pinned == "workspace":
                 params["sandboxPolicy"] = dict(
                     type="workspaceWrite",
@@ -1805,7 +1860,9 @@ class LocalCodex:
                 self.check_thread(
                     info, row, allow_saved=True, verified_failure=latest["status"] == "failed"
                 )
-                return VerifiedEnd("电脑已确认本轮中断或失败。可发新消息，原问题不会重发。")
+                if latest["status"] == "interrupted":
+                    return VerifiedEnd("电脑已确认本轮中断。可发新消息，原问题不会重发。")
+                return VerifiedEnd("电脑已确认本轮失败。可发新消息，原问题不会重发。")
         return TurnEnded("Codex 回合已中断或失败，请在原终端核对。")
 
     def wait(self, cfg, row, job, turn, *, recovering=False):
@@ -1931,6 +1988,186 @@ def schedule_review(cfg, row, turn, *, fresh=False):
                 _rescan.remove(key)
 
     threading.Thread(target=run, daemon=True).start()
+
+
+def interrupt_targets(cfg):
+    """Never accept a local thread, turn, path, or grant from the relay."""
+    with mobile_db() as db:
+        if not db:
+            return []
+        rows = db.execute(
+            """WITH active AS (
+                   SELECT 'reply' AS kind,r.id AS mid,r.session,t.scope,b.thread,r.turn,r.started
+                   FROM tracking t JOIN runs r USING(id) JOIN bindings b
+                     ON b.scope=t.scope AND b.session=r.session AND b.mid=t.parent
+                   WHERE r.turn IS NOT NULL
+                   UNION ALL
+                   SELECT 'desktop',mid,session,scope,thread,turn,started FROM desktop_runs)
+               SELECT a.*,p.project,p.cwd,x.interrupt_epoch,k.project_key FROM active a
+               JOIN interrupt_grants x USING(scope) JOIN inherited_grants k USING(scope)
+               JOIN projects p USING(scope)
+               WHERE p.reply=1 AND p.profile=? AND a.started>?
+               ORDER BY a.started DESC LIMIT 32""",
+            (profile_id(cfg), int(time.time()) - 30 * 86400),
+        ).fetchall()
+    return [
+        dict(r)
+        for r in rows
+        if canonical_id(r["thread"])
+        and canonical_id(r["turn"])
+        and canonical_id(r["mid"])
+        and r["session"] == session_key(r["scope"], r["thread"])
+        and re.fullmatch(r"anp_[a-zA-Z0-9_-]{24}", r["project_key"])
+        and (r["kind"] == "reply" or r["mid"] == stop_id(cfg, r["thread"], r["turn"]))
+    ]
+
+
+def interrupt_signed(row, ticket, request):
+    fields = [
+        "agentnote.interrupt.v1",
+        request.get("id"),
+        ticket,
+        row["kind"],
+        row["mid"],
+        row["session"],
+        row["project"],
+    ]
+    data = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
+    proof = request.get("proof")
+    return (
+        canonical_id(request.get("id"))
+        and isinstance(proof, str)
+        and re.fullmatch("[0-9a-f]{64}", proof)
+        and hmac.compare_digest(
+            hmac.digest(row["project_key"].encode(), data, "sha256").hex(), proof
+        )
+    )
+
+
+def interrupt_task(cfg, row, ticket, request):
+    if not interrupt_signed(row, ticket, request):
+        return "failed"
+
+    def live():
+        latest, state = agent.snapshot(row)
+        return (
+            latest["id"] == row["turn"]
+            and state in ("running", "approval")
+            and configuration() == cfg
+            and row in interrupt_targets(cfg)
+        )
+
+    sent = False
+    try:
+        with daemon() as conn:
+            agent = LocalCodex(conn, row["thread"])
+            agent.initialize()
+            if not live():
+                return "failed"
+            claim = dict(action="interrupt_consume", source=cfg[2], ticket=ticket, id=request["id"])
+            before = time.monotonic()
+            if (
+                post(cfg, claim).get("ok") is not True
+                or not live()
+                or time.monotonic() - before >= 12
+            ):
+                return "failed"
+            # A lost reply can only lead to a status check, never another
+            # interrupt. An unrelated or later turn has a different turnId.
+            sent = True
+            agent.call("turn/interrupt", threadId=row["thread"], turnId=row["turn"], _timeout=6)
+            until = time.monotonic() + 5
+            while True:
+                latest, _ = agent.snapshot(row)
+                if latest["id"] != row["turn"]:
+                    return "unknown"
+                if latest["status"] == "interrupted":
+                    return "interrupted"
+                if latest["status"] != "inProgress":
+                    return "failed"
+                if time.monotonic() >= until:
+                    return "unknown"
+                time.sleep(0.3)
+    except BRIDGE_ERRORS:
+        return "unknown" if sent else "failed"
+
+
+def interrupt_once(cfg, offers):
+    # Each offer belongs to this process and this exact local tracking row.
+    # Refresh the nonce on restart, revocation, or loss of connectivity.
+    # Bound its lifetime even if the relay keeps returning empty polls.
+    active = {}
+    for row in interrupt_targets(cfg):
+        prior = offers.get(row["mid"])
+        now = time.monotonic()
+        if not prior or prior[0] != row or now - prior[2] >= 20 or now - prior[3] >= 300:
+            prior = (row, str(uuid4()), now, now)
+        active[row["mid"]] = prior
+    offers.clear()
+    offers.update(active)
+    if not offers:
+        return
+    tasks = [
+        dict(
+            **task_ref(row, row["mid"], row["kind"]),
+            ticket=ticket,
+            key_id=hashlib.sha256(row["project_key"].encode()).hexdigest()[:24],
+        )
+        for row, ticket, _, _ in offers.values()
+        if ticket
+    ]
+    if not tasks:
+        return
+    result = post(cfg, dict(action="interrupt_poll", source=cfg[2], tasks=tasks))
+    request = result.get("request")
+    renew = result.get("renew", [])
+    for mid, (row, ticket, stamp, issued) in list(offers.items()):
+        now = time.monotonic()
+        if ticket and now - stamp < 20 and now - issued < 300:
+            if isinstance(renew, list) and ticket in renew:
+                del offers[mid]
+                continue
+            offers[mid] = row, ticket, now, issued
+            if (
+                isinstance(request, dict)
+                and request.get("ticket") == ticket
+                and canonical_id(request.get("id"))
+            ):
+                # Retire before any side effect. If a result is lost, only a
+                # new signed decision on a new nonce can issue another stop.
+                offers[mid] = row, None, now, issued
+                status = interrupt_task(cfg, row, ticket, request)
+                post(
+                    cfg,
+                    dict(
+                        action="interrupt_result",
+                        source=cfg[2],
+                        ticket=ticket,
+                        id=request["id"],
+                        status=status,
+                    ),
+                )
+                return
+
+
+def interrupt_worker(cfg, watch):
+    offers = {}
+    checked = False
+    while bridge_continue(watch):
+        try:
+            if configuration() != cfg:
+                return
+            if not checked:
+                code, caps = api(cfg[0], "/api/version?bridge=1")
+                if code == 200:
+                    if caps.get("supports_interrupt") is not True:
+                        return
+                    checked = True
+            if checked:
+                interrupt_once(cfg, offers)
+        except BRIDGE_ERRORS:
+            print("暂时无法确认手机停止请求，请在原终端核对。", file=sys.stderr)
+        time.sleep(5 if checked else 30)
 
 
 def approval_worker(cfg, watch):
@@ -2574,6 +2811,9 @@ def run_job(cfg, job, expected):
             agent.attach(
                 row, before_resume=lambda cold: guard_resume(cfg, job, row, expected, cold)
             )
+            if job.get("model"):
+                agent.check_model(job)
+                agent.check_latest(row)
             check_before_submit(cfg, job, row, cold=bool(agent.resumed_access))
             with mobile_db() as db:
                 db.execute(
@@ -3970,6 +4210,8 @@ class BridgeWorkers:
         self.advertise = advertise
         self.presence_at = self.probe_at = 0
         self.presence_supported = False
+        self.version_supported = False
+        self.followup_models = False
         self.workers = {}
         self.retry_at = {}
         self.create_at = self.models_at = 0
@@ -3986,12 +4228,35 @@ class BridgeWorkers:
             try:
                 code, info = api(self.cfg[0], "/api/version?bridge=1")
                 self.presence_supported = code == 200 and info.get("bridge_presence") is True
+                self.version_supported = info.get("supports_bridge_version") is True
+                self.followup_models = (
+                    self.presence_supported and info.get("supports_followup_models") is True
+                )
             except BRIDGE_ERRORS:
                 self.probe_at = now + 30
                 return None
         if self.presence_supported:
-            return bridge_presence(self.cfg, current)
+            report = bridge_presence(self.cfg, current)
+            if self.version_supported:
+                report["version"] = CLIENT_VERSION
+            if current and report["daemon"] and self.followup_models:
+                report["models"] = self.catalog(now)
+            return report
         return None
+
+    def catalog(self, now):
+        if now >= self.models_at:
+            self.models_at = now + 300
+            try:
+                with daemon() as conn:
+                    agent = LocalCodex(conn, None)
+                    agent.initialize()
+                    self.models = agent.models()
+            except (TypeError, AttributeError, *BRIDGE_ERRORS):
+                # An old daemon may still support starting with desktop defaults.
+                self.models = []
+                self.models_at = now + 30
+        return self.models
 
     def claim_create(self, now):
         if now < self.create_at:
@@ -4009,21 +4274,18 @@ class BridgeWorkers:
                 if not projects:
                     return None
                 db.execute("INSERT OR IGNORE INTO create_advertised VALUES(?)", (profile,))
-        if projects and now >= self.models_at:
-            self.models_at = now + 300
-            try:
-                with daemon() as conn:
-                    agent = LocalCodex(conn, None)
-                    agent.initialize()
-                    self.models = agent.models()
-            except (TypeError, AttributeError, *BRIDGE_ERRORS):
-                # An old daemon may still support starting with desktop defaults.
-                self.models = []
+        models = self.catalog(now) if projects else []
+        if not self.followup_models:
+            # A pre-v0.9.9 create_claim schema accepts only the original levels.
+            models = [
+                dict(m, efforts=[e for e in m["efforts"] if e not in ("max", "ultra")])
+                for m in models
+            ]
         payload = dict(
             action="create_claim",
             source=self.cfg[2],
             projects=[create_offer(row) for row in projects.values()],
-            models=self.models if projects else [],
+            models=models,
         )
         require(configuration() == self.cfg, "配置已变化，请核对后重启桥接。")
         code, result = api(self.cfg[0], "/api/messages", self.cfg[1], payload)
@@ -4121,6 +4383,8 @@ class BridgeWorkers:
                 request["presence"] = presence
             elif not available:
                 return False
+            if self.followup_models:
+                request["model_node"] = node_label()
             job = post(self.cfg, request)["job"]
             if job is None:
                 return False
@@ -4181,7 +4445,13 @@ def bridge(once=False, check=False, *, background=False):
         print("手机会话桥接已启动。等待已授权目录的手机请求，按 Ctrl+C 停止。", flush=True)
         workers = BridgeWorkers(cfg, advertise=not once)
         if not once:
-            for worker in (history_worker, observe_worker, media_worker, approval_worker):
+            for worker in (
+                history_worker,
+                observe_worker,
+                media_worker,
+                approval_worker,
+                interrupt_worker,
+            ):
                 threading.Thread(target=worker, args=(cfg, watch), daemon=True).start()
         while bridge_continue(watch):
             require(cfg == configuration(), "配置已变化，请核对后重启桥接。")
@@ -4511,6 +4781,32 @@ def bridge_control(stop=False):
             print("旧版后台桥接正在运行，请在任务结束后停止并重启。")
 
 
+def maintenance_stop():
+    """Called only by the local updater, which verifies this file before launch."""
+    state = bridge_state()
+    if state is None:
+        print("AGENTNOTE_BRIDGE=idle")
+        return
+    ticket = state.get("ticket")
+    require(ticket, "前台桥接正在运行，请先在原终端停止。")
+    cfg = configuration()
+    with start_guard(cfg):
+        require(not pending_tasks(cfg), "仍有手机任务在跟踪，请等任务结束后再更新。")
+        # Never send a stop signal to another process, or follow a replaced worker.
+        require(bridge_state() == state, "桥接状态发生变化，请重试。")
+        if managed_service():
+            verify_service()
+            user_systemctl("stop", SERVICE)
+        else:
+            require(re.fullmatch("[a-f0-9]{32}", ticket), "无法确认后台桥接的运行标识。")
+            atomic(config_file().with_name("bridge.stop"), ticket.encode())
+        deadline = time.monotonic() + 20
+        while bridge_state() is not None:
+            require(time.monotonic() < deadline, "桥接尚未退出，请用 bridge --status 核对。")
+            time.sleep(0.2)
+    print("AGENTNOTE_BRIDGE=restart")
+
+
 def current_bridge():
     # A process can hold the lock briefly before publishing its capabilities.
     state = bridge_state()
@@ -4768,6 +5064,7 @@ def main():
     options.add_argument("--stop", action="store_true", help="请求本机后台桥接退出")
     options.add_argument("--install-service", action="store_true", help="安装并启用 Linux 用户服务")
     options.add_argument("--remove-service", action="store_true", help="停用并移除 Linux 用户服务")
+    options.add_argument("--maintenance-stop", action="store_true", help=argparse.SUPPRESS)
     options.add_argument("--service-node", help=argparse.SUPPRESS)
     options.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -4781,6 +5078,8 @@ def main():
     elif args.command == "bridge":
         if args.status or args.stop:
             bridge_control(args.stop)
+        elif args.maintenance_stop:
+            maintenance_stop()
         elif args.remove_service:
             remove_service()
         elif args.service_node is not None:

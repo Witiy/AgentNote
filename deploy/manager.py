@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -229,7 +230,44 @@ class Manager:
             # maintenance lock is close-on-exec, so it won't live as long as Codex.
             os.execv(target.python, args)
 
-    def change(self, source, action, yes=False, dry_run=False, sha=None):
+    def restore_bridge(self):
+        if self.pending.exists():
+            print("请先检查更新记录并完成回退，随后手动启动桥接。", file=sys.stderr)
+            return
+        target = self.installed_files(self.current()["files"])
+        result = subprocess.run(
+            [target.python, "-IB", target.root / "manage.py", "bridge", "--start"],
+            stdin=subprocess.DEVNULL,
+        )
+        require(
+            result.returncode == 0,
+            "未能确认桥接恢复。请用 agentnote-client status --offline 核对版本，"
+            "检查连接后执行 agentnote-client bridge --start。需要回退时用 agentnote-client rollback。",
+        )
+
+    def pause_bridge(self, before, cleanup):
+        require(
+            self.role == "client" and before and release.version(before["version"]) >= (0, 9, 9),
+            "请先按升级指南用 agentnote-client update 升级到 v0.9.9 或更高版本。",
+        )
+        target = self.installed_files(before["files"])
+        result = subprocess.run(
+            [target.python, "-IB", target.root / "manage.py", "bridge", "--maintenance-stop"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        marker = result.stdout.strip()
+        require(
+            result.returncode == 0
+            and marker in ("AGENTNOTE_BRIDGE=restart", "AGENTNOTE_BRIDGE=idle"),
+            "无法确认桥接状态，未更新。请检查 agentnote-client bridge --status。",
+        )
+        if marker == "AGENTNOTE_BRIDGE=restart":
+            cleanup.callback(self.restore_bridge)
+            print("已暂停后台桥接，将在安装后检查服务连接并恢复。")
+
+    def change(self, source, action, yes=False, dry_run=False, sha=None, *, quick=False):
         # Use exactly the bytes we validated, even if the local checkout changes mid-flight.
         source = source.resolve()
         with tempfile.TemporaryDirectory(prefix="agentnote-stage-") as temp:
@@ -239,9 +277,9 @@ class Manager:
                 dest.parent.mkdir(mode=0o700, exist_ok=True)
                 dest.write_bytes(release.read(source, name))
             meta = release.verify(staged)
-            self._change(staged, meta, action, yes, dry_run, sha)
+            self._change(staged, meta, action, yes, dry_run, sha, quick)
 
-    def _change(self, source, meta, action, yes, dry_run, sha):
+    def _change(self, source, meta, action, yes, dry_run, sha, quick=False):
         self.command_check()
         before = self.current()
         number = meta["version"]
@@ -277,13 +315,15 @@ class Manager:
                 )
             )
             confirm("UPDATE", yes)
-        with lock(self.root):
+        with lock(self.root), contextlib.ExitStack() as cleanup:
             require(
                 self.current() == before and not self.pending.exists(), "状态已变化，请重新检查。"
             )
             require(release.verify(source) == meta, "源码在检查期间发生变化。")
             if before:
                 self.installed_files(before["files"])
+            if quick:
+                self.pause_bridge(before, cleanup)
             self.launcher(source, meta)
             state = {"role": self.role, "version": number, "files": meta["files"], "commit": sha}
             if action == "init":
@@ -338,7 +378,7 @@ class Manager:
             if self.role == "client":
                 print("请重启 Codex。")
 
-    def online(self, yes, dry_run):
+    def online(self, yes, dry_run, *, quick=False):
         sha, meta = release.latest()
         print(f"稳定版 v{meta['version']} · https://github.com/{release.REPO}/commit/{sha}")
         before = self.current()
@@ -359,8 +399,10 @@ class Manager:
                 return
             # The client probe imports the staged client. Require consent before that import.
             print("请审查上述提交。确认后将执行本机预检、备份和更新。")
+            if quick:
+                print("请先退出 Codex。将暂停并恢复本机原本运行的后台桥接，不会启动已关闭的桥接。")
             confirm("UPDATE", yes)
-            self.change(source, "update", yes=True, sha=sha)
+            self.change(source, "update", yes=True, sha=sha, quick=quick)
 
 
 def main():
@@ -370,7 +412,10 @@ def main():
     commands.add_parser("status").add_argument("--offline", action="store_true")
     start = commands.add_parser("start", help="在当前项目启动手机桥接和 Codex（仅客户端）")
     # Installed anc shortcuts forward all arguments to start. Preserve their bytes.
-    start.add_argument("option", nargs="?", choices=["manage"], help="仅管理手机授权")
+    start.add_argument(
+        "option", nargs="?", choices=["manage", "update"], help="管理手机授权或检查稳定版更新"
+    )
+    start.add_argument("--dry-run", action="store_true", help="仅适用于 anc update，核验后退出")
     commands.add_parser("hooks", help="管理当前 Codex 账号的 Hook（仅客户端）").add_argument(
         "hook", choices=["approvals", "approvals-rollback"]
     )
@@ -407,7 +452,13 @@ def main():
     if args.role == "server":
         os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
     mgr = Manager(args.role)
-    if args.action == "start" and args.option == "manage":
+    if args.action == "start" and args.dry_run and args.option != "update":
+        parser.error("--dry-run 仅适用于 anc update")
+    if args.action == "start" and args.option == "update":
+        require(args.role == "client", "anc update 仅适用于电脑端。")
+        os.umask(0o077)
+        mgr.online(False, args.dry_run, quick=True)
+    elif args.action == "start" and args.option == "manage":
         mgr.client_entry("mobile", mobile=["manage"])
     elif args.action == "hooks":
         mgr.client_entry("hooks", hook=args.hook)

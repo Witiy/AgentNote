@@ -4,16 +4,32 @@
 
 已经注册旧客户端时，请先按[迁移指南](upgrade.md)确认原安装。下列步骤用于新安装。
 
-**v0.7 手机续聊。** 在确认 Stop Hook 后，按[手机续聊指南](mobile-client.md)选择只同步全文、只读追问或继承当前 Codex 会话权限。同学邀请或为新机器单独发放令牌时，按[设备配对](sharing.md)将 `configure` 换成 `pair`。
+**手机续聊。** 在确认 Stop Hook 后，按[手机续聊指南](mobile-client.md)选择只同步全文、只读追问或继承当前 Codex 会话权限。同学邀请或为新机器单独发放令牌时，按[设备配对](sharing.md)将 `configure` 换成 `pair`。
 
 电脑端任务开始和中断可按需[单独启用附加 Hook](mobile-client.md)。同步电脑输入还需在具体项目目录授权。[按需读取历史记录](mobile-client.md#按需同步电脑历史)需单独授权并保持桥接在线。已安装附加 Hook 时，先用 `hooks prompts-rollback` 还原这两项，再回滚普通提醒 Hook。
 
 ## 1. 准备
 
-- 准备 Linux 或 macOS、Python 3.11+、可用的 `codex` 命令，以及服务端初始化时生成的 `an_agent_` 发送端令牌。手机端令牌只留在手机上。
+- 准备 Linux 或 macOS、Python 3.11+、可用的 `codex` 命令，以及手机生成的发送端配对码或服务端初始化时生成的 `an_agent_` 发送端令牌。手机端令牌只留在手机上。
 - 确保发送端可以直接连接服务 HTTPS 地址。如果服务限制了发送端网络，先在服务端允许这台机器访问外网时使用的出口 IP。
 - 使用自己的普通账号，在**可信、固定、只有自己能改写**的仓库副本中执行命令。Codex 将直接运行这里的代码。不要从共享可写目录、其他项目的临时副本或未经审核的分支注册 Hook。安装副本只用于运行。开发与发布请使用另一份独立副本。
 - 如果这台机器尚无项目，请先执行 `git clone --branch stable https://github.com/Witiy/AgentNote.git` 和 `cd AgentNote`。以下命令都从仓库根目录执行。有多个 Python 版本时，把第一条命令的 `python3` 换成合适的解释器。若系统缺少 `venv`，请安装对应 Python 版本的 venv 组件。
+
+### 首次安装向导
+
+在可信的完整源码副本中，用运行 Codex 的账号执行一条命令。加上 `--check` 可以只检查本机条件。
+
+```bash
+python3 -IB deploy/setup_client.py
+```
+
+向导会核对 Python、Codex、目录权限、发布清单和已有安装。按 `1` 使用手机生成的[发送端配对码](sharing.md)，按 `2` 使用发送端令牌。地址和凭证按提示输入，配对码和令牌均隐藏输入。
+
+向导在仓库的 `.venv` 安装客户端和桥接依赖，注册 MCP，验证握手，再接入 `~/.local/bin/agentnote-client` 更新管理。完成后请重启 Codex，直接进行第 2 节的消息测试。自动提醒、桥接和项目授权仍需按需开启。
+
+中途失败可以在原目录重跑。已保存的发送端配置只会在输入 `INSTALL` 确认后复用。其他虚拟环境、不同路径的同名 MCP 注册或已纳入更新管理的安装都会让向导停止，原内容保持不变。已经安装的用户按[升级指南](upgrade.md)操作。
+
+### 手动安装
 
 ```bash
 python3 -m venv .venv

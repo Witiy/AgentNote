@@ -82,6 +82,9 @@ class Tasks(Fixture):
         url = urlsplit(route.request.url)
         if url.path == "/api/preferences" and route.request.method == "POST":
             data = route.request.post_data_json
+            if data.get("action") == "check_version":
+                assert list(data) == ["action"]
+                return route.fulfill(json=dict(stable="0.10.0"))
             if data.get("action") == "device_push":
                 assert data["endpoint"] == "https://example.invalid/mock"
                 assert set(data) <= {"action", "endpoint", "focus"}
@@ -100,7 +103,8 @@ class Tasks(Fixture):
         query = parse_qs(url.query)
         data = dict(
             server_now=SECONDS,
-            version="0.9.8",
+            version="0.9.9",
+            supports_versions=True,
             items=self.items,
             vapid_key="ZmFrZQ",
             supports_device_push=True,
@@ -111,6 +115,7 @@ class Tasks(Fixture):
                 dict(
                     device="owner",
                     node="A",
+                    version="0.9.9",
                     source="实验室电脑",
                     stamp=SECONDS - 8,
                     online=True,
@@ -183,6 +188,11 @@ def test_tasks(page, output):
     assert "已处理" not in page.inner_text("#taskBoard")
     assert page.locator("article:visible").count() == 0
     snap("tasks")
+    page.emulate_media(color_scheme="dark")
+    assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
+    assert page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(16, 27, 25)"
+    snap("tasks-dark")
+    page.emulate_media(color_scheme="light")
     page.click('[data-gate="approval"]')
     assert rows.count() == 4
     assert "试验报告" in page.inner_text("#taskBoard")
@@ -226,6 +236,16 @@ def test_tasks(page, output):
     assert "训练申请" not in page.inner_text("#taskBoard")
     page.click("#settings")
     page.wait_for_selector("#prefs")
+    page.click("#versions summary")
+    page.locator("#versionRows", has_text="未上报版本").wait_for()
+    assert "与云端一致" in page.inner_text("#versionRows")
+    assert "anc update" in page.inner_text("#updateCommands")
+    assert "agentnote-client update" in page.inner_text("#updateCommands")
+    page.click("#stableCheck")
+    page.locator("#versionResult", has_text="云端可更新").wait_for()
+    assert "1 个电脑节点可更新" in page.inner_text("#versionResult")
+    snap("versions")
+    page.click("#versions summary")
     page.click("#diagnostics summary")
     page.locator("#checks", has_text="推送服务已接收").wait_for()
     assert "桥接离线" in page.inner_text("#checks")

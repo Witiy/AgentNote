@@ -153,6 +153,59 @@ class ClientUpdateTests(unittest.TestCase):
             self.assertEqual(launch.call_count, 12)
         self.unchanged()
 
+    def test_quick_upgrade_and_restart_or_restore(self):
+        updater.apply(SOURCE, self.backup)
+        mgr = manager.Manager("client")
+        mgr.change(SOURCE, "init")
+        current = mgr.current()
+        source = self.home / "new"
+        for name in manager.release.PAYLOAD:
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(SOURCE / name, source / name)
+        (source / "VERSION").write_text("1.1.0")
+        (source / "client/manage.py").write_text(
+            (source / "client/manage.py").read_text() + "\n# revision\n"
+        )
+        (source / manager.release.MANIFEST).write_text(json.dumps(manager.release.describe(source)))
+        real_run = subprocess.run
+        calls = []
+
+        def run(args, **kw):
+            if "bridge" in args:
+                calls.append(args[-1])
+                return subprocess.CompletedProcess(args, 0, stdout="AGENTNOTE_BRIDGE=restart\n")
+            return real_run(args, **kw)
+
+        with patch.object(subprocess, "run", side_effect=run):
+            mgr.change(source, "update", quick=True, dry_run=True)
+            self.assertFalse(calls)
+            with patch.object(updater, "apply", side_effect=RuntimeError("demo failure")):
+                with self.assertRaisesRegex(RuntimeError, "demo failure"):
+                    mgr.change(source, "update", quick=True, yes=True)
+            self.assertEqual(calls, ["--maintenance-stop", "--start"])
+            self.assertEqual(mgr.current(), current)
+            mgr.change(source, "update", quick=True, yes=True)
+            mgr.change(source, "update", quick=True, yes=True)
+            self.assertEqual(calls, ["--maintenance-stop", "--start"] * 2)
+            self.assertEqual(mgr.current()["version"], "1.1.0")
+            mgr.rollback(yes=True)
+            self.assertEqual(mgr.current(), current)
+        self.unchanged()
+
+    def test_anc_update_only_uses_confirmed_online_path(self):
+        for args in ([], ["--dry-run"]):
+            with (
+                patch.object(os, "getuid", return_value=1000),
+                patch.object(sys, "argv", ["manager.py", "client", "start", "update", *args]),
+                patch.object(manager.Manager, "online") as online,
+            ):
+                old = os.umask(0o077)
+                try:
+                    manager.main()
+                finally:
+                    os.umask(old)
+                online.assert_called_once_with(False, bool(args), quick=True)
+
     def test_background_commands_use_the_installed_client(self):
         for flag in ("--start", "--check", "--install-service", "--remove-service"):
             with (

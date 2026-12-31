@@ -21,14 +21,22 @@ self.addEventListener('notificationclick', (e) => {
   e.waitUntil(
     (async () => {
       const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      const windows = list.filter((c) => new URL(c.url).origin === dest.origin);
+      const windows = list.filter((c) => {
+        const url = new URL(c.url);
+        return url.origin === dest.origin && url.pathname === '/';
+      });
       const app =
         windows.find((c) => c.focused) ||
         windows.find((c) => c.visibilityState === 'visible') ||
         windows[0];
       if (!app) return self.clients.openWindow(dest.href);
-      await app.focus();
-      app.postMessage({ reload: true, id: e.notification.data?.id || '' });
+      try {
+        await app.focus();
+        app.postMessage({ reload: true, id: e.notification.data?.id || '' });
+      } catch {
+        // A desktop tab can close between matchAll() and focus().
+        return self.clients.openWindow(dest.href);
+      }
     })(),
   );
 });

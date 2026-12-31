@@ -7,6 +7,7 @@ and their original phone/agent role boundaries, including on migrated installati
 import asyncio
 import base64
 import gzip
+import heapq
 import json
 import os
 import re
@@ -16,6 +17,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from dataclasses import field as media_field
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -23,6 +25,7 @@ import database
 import models as wire
 import prefs
 import push
+import requests
 from access import (
     Access,
     account_action,
@@ -71,6 +74,13 @@ def setup(db):
     # No changes to the v0.2/v0.3 tables. A rollback cannot make guest data visible.
     db.executescript("""
     CREATE TABLE IF NOT EXISTS an_mobile(uid TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS an_favorites(
+      uid TEXT NOT NULL, mid TEXT NOT NULL, device TEXT NOT NULL, origin TEXT NOT NULL,
+      source TEXT NOT NULL, project TEXT NOT NULL, session TEXT NOT NULL, created_at INTEGER NOT NULL,
+      full_text TEXT NOT NULL, truncated INTEGER NOT NULL, title TEXT NOT NULL, note TEXT NOT NULL,
+      saved_at INTEGER NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(uid,mid));
+    CREATE INDEX IF NOT EXISTS an_favorite_scope ON an_favorites(uid,device,origin,project,session);
+    CREATE INDEX IF NOT EXISTS an_favorite_time ON an_favorites(uid,saved_at DESC,mid DESC);
     CREATE TABLE IF NOT EXISTS an_removed_projects(
       uid TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY(uid,scope));
     CREATE TABLE IF NOT EXISTS an_notes(
@@ -152,11 +162,22 @@ def setup(db):
                     "retry_of TEXT",
                     "continue_after TEXT",
                     "after_turn TEXT",
+                    "model TEXT",
+                    "effort TEXT",
                     "terminal INTEGER NOT NULL DEFAULT 0",
                     "claim_expired INTEGER NOT NULL DEFAULT 0",
+                    "phone_stopped INTEGER NOT NULL DEFAULT 0",
                 ),
             ),
-            ("an_activity", ("last_heartbeat INTEGER", "approval_at INTEGER", "progress TEXT")),
+            (
+                "an_activity",
+                (
+                    "last_heartbeat INTEGER",
+                    "approval_at INTEGER",
+                    "progress TEXT",
+                    "stopped_mid TEXT",
+                ),
+            ),
             (
                 "an_notes",
                 (
@@ -167,6 +188,8 @@ def setup(db):
                     "connected_turn TEXT",
                     "approval_handled TEXT",
                     "approval_kind TEXT",
+                    "selected_model TEXT",
+                    "selected_effort TEXT",
                     "dismissed INTEGER NOT NULL DEFAULT 0",
                 ),
             ),
@@ -275,12 +298,20 @@ database.EXTENSIONS.append(setup)
 database.CLEANUPS.append(cleanup)
 
 
-def send_push(row, kind, mid, ttl, preview=None):
+def send_push(row, kind, mid, ttl, preview=None, *, uid=None):
     code = push.deliver(json.loads(row["payload"]), config["email"], kind, mid, ttl, preview)
-    if code in (404, 410):
-        with connect(True) as db:
+    # An endpoint can be replaced or unbound during the network call.
+    with connect(True, uid=uid) as db:
+        key = row["endpoint"], row["payload"]
+        if code in (404, 410):
+            db.execute("DELETE FROM subs WHERE endpoint=? AND payload=?", key)
+        else:
             db.execute(
-                "DELETE FROM subs WHERE endpoint=? AND payload=?", (row["endpoint"], row["payload"])
+                """INSERT INTO an_push_info(endpoint,platform,last_at,code,category)
+                   SELECT endpoint,'浏览器',?,?,? FROM subs WHERE endpoint=? AND payload=?
+                   ON CONFLICT(endpoint) DO UPDATE SET
+                   last_at=excluded.last_at,code=excluded.code,category=excluded.category""",
+                (now(), code, kind, *key),
             )
     return code
 
@@ -381,7 +412,7 @@ def fanout(uid, kind, mid, ttl, project):
         ).fetchall()
     for row in rows:
         if device_enabled(uid, row["device"]):
-            code = send_push(row, kind, mid, ttl, preview)
+            code = send_push(row, kind, mid, ttl, preview, uid=uid)
             if kind == "permission":
                 with approval_lock:
                     k = uid, row["device"]
@@ -442,7 +473,17 @@ def version(
     return {
         "version": VERSION,
         **({"media_actions": True} if media else {}),
-        **({"bridge_presence": True, "supports_native_approvals": True} if bridge else {}),
+        **(
+            {
+                "bridge_presence": True,
+                "supports_native_approvals": True,
+                "supports_interrupt": True,
+                "supports_bridge_version": True,
+                "supports_followup_models": True,
+            }
+            if bridge
+            else {}
+        ),
     }
 
 
@@ -461,6 +502,10 @@ def accepts_reply(cfg, policy, project):
 
 
 def cancel_blocked_replies(db, uid, cfg, policy):
+    with interrupt_lock:
+        for key, item in list(interrupts.items()):
+            if item.uid == uid and not accepts_reply(cfg, policy, item.task.project):
+                del interrupts[key]
     # Changing delivery alone must not strand the open terminal. Revoking
     # access, even briefly, irreversibly cancels all affected challenges.
     with approval_lock:
@@ -552,13 +597,62 @@ def mark(db, data, uid):
     return {"ok": True}
 
 
+release_lock = threading.Lock()
+release_check = {}
+
+
+def stable_version():
+    """Opt-in version lookup. No caller URLs, credentials, redirects or install actions."""
+    with release_lock:
+        if time.monotonic() >= release_check.get("until", 0):
+            number = None
+            try:
+                with requests.Session() as client:
+                    client.trust_env = False
+                    with client.get(
+                        "https://raw.githubusercontent.com/Witiy/AgentNote/stable/VERSION",
+                        allow_redirects=False,
+                        timeout=(3, 4),
+                        stream=True,
+                    ) as response:
+                        if response.status_code == 200:
+                            raw = response.raw.read(40)
+                            if re.fullmatch(rb"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\n?", raw):
+                                number = raw.decode("ascii").strip()
+            except (
+                requests.RequestException,
+                OSError,
+                requests.packages.urllib3.exceptions.HTTPError,
+            ):
+                pass
+            release_check.update(version=number, until=time.monotonic() + (300 if number else 30))
+        if not release_check.get("version"):
+            raise HTTPException(503, "暂时无法从 GitHub 查询稳定版本，请稍后再试。")
+        return {"stable": release_check["version"]}
+
+
 @app.post("/api/preferences", dependencies=PHONE)
 def update_preferences(request: Request, data: dict):
     if hasattr(request.state, "exchange"):
         return request.state.exchange
     action = data.get("action")
+    if action == "check_version":
+        if len(data) != 1:
+            raise HTTPException(422, "版本查询不接受其他参数。")
+        return stable_version()
     if action in ("invite", "pair", "user", "rename", "revoke"):
         return account_action(data)
+    if action in ("find_text", "list_favorites", "favorite_detail", "review_favorites"):
+        with connect() as db:
+            db.execute("BEGIN")
+            uid = identity().uid
+            if action == "favorite_detail":
+                return favorite_action(db, uid, parse(wire.FavoriteDetail, data))
+            if action == "review_favorites":
+                target = parse(wire.ReviewFavorites, data)
+                scope = project_scope(uid, target.device, target.source, target.project)
+                return review_favorites(db, (*scope, target.session) if target.session else scope)
+            return text_search(db, uid, parse(wire.TextSearch, data))
     # Dispatch before taking the preferences write lock. The relay owns its
     # own authorization snapshot, in the order media_lock -> database.
     if action in ("media_request", "media_fetch", "media_cancel"):
@@ -569,6 +663,8 @@ def update_preferences(request: Request, data: dict):
         return fetch_media(ticket) if action == "media_fetch" else cancel_media(ticket)
     with connect(True) as db:
         uid = identity().uid
+        if action == "push_devices":
+            return push_devices(db, identity(), parse(wire.PushDevices, data))
         if action == "device_push":
             choice = parse(wire.DevicePush, data)
             verify_endpoint(db, choice.endpoint)
@@ -581,6 +677,15 @@ def update_preferences(request: Request, data: dict):
                 db.execute("DELETE FROM an_push_focus WHERE endpoint=?", args)
             row = db.execute("SELECT 1 FROM an_push_focus WHERE endpoint=?", args).fetchone()
             return {"focus": row is not None}
+        if action in ("add_favorite", "edit_favorite", "remove_favorite"):
+            model = {
+                "add_favorite": wire.AddFavorite,
+                "edit_favorite": wire.EditFavorite,
+                "remove_favorite": wire.RemoveFavorite,
+            }[action]
+            return favorite_action(db, uid, parse(model, data))
+        if action == "interrupt":
+            return request_interrupt(db, identity(), parse(wire.InterruptRequest, data))
         if action == "approval_decide":
             return approval_action(db, identity(), parse(wire.ApprovalDecision, data))
         if action == "mobile":
@@ -643,7 +748,7 @@ WITH_TEXT = MESSAGE_FIELDS + ", n.full_text" + MESSAGE_TABLES
 # A messages-first scan would sort the account's entire history for each page.
 CHAT_MESSAGES = (
     MESSAGE_FIELDS
-    + """, n.full_text,n.desktop_prompt,n.prompt_truncated,n.progress
+    + """, n.full_text,n.desktop_prompt,n.prompt_truncated,n.progress,n.selected_model,n.selected_effort
  FROM an_notes n CROSS JOIN messages m ON m.id=n.mid
  LEFT JOIN an_delivery d ON m.id=d.mid WHERE n.uid=? AND """
 )
@@ -775,7 +880,7 @@ def followups(db, uid, mids):
     marks = ",".join("?" for _ in mids)
     jobs = db.execute(
         f"""SELECT mid,id,mode,status,text,error,created_at,result_id,steerable,
-             updated,started_at,last_heartbeat,approval_at,not_submitted,phone,terminal,claim_expired,after_turn,
+             updated,started_at,last_heartbeat,approval_at,not_submitted,phone,terminal,claim_expired,after_turn,model,effort,phone_stopped,
              (SELECT h.mid FROM an_history_turns h WHERE h.uid=an_jobs.uid
               AND h.past_reply_id=an_jobs.id AND h.imported>?) AS history_result_id
          FROM an_jobs WHERE uid=? AND mid IN ({marks}) ORDER BY rowid""",
@@ -790,7 +895,12 @@ def followups(db, uid, mids):
         mid = job.pop("mid")
         updated = job.pop("updated")
         phone = job.pop("phone")
+        if not job["model"]:
+            job.pop("model")
+            job.pop("effort")
         job["not_submitted"] = bool(job["not_submitted"])
+        if job.pop("phone_stopped") and job["status"] == "failed":
+            job["stopped"] = True
         can_recover = recoverable(job)
         can_continue = may_continue(job)
         job.pop("terminal")
@@ -865,6 +975,10 @@ def card(row, job, can_reply, detail):
     if detail:
         data["full_text"] = row["full_text"]
         if "desktop_prompt" in row.keys():
+            if row["selected_model"]:
+                data.update(
+                    selected_model=row["selected_model"], selected_effort=row["selected_effort"]
+                )
             data["desktop_prompt"] = row["desktop_prompt"]
             data["prompt_truncated"] = bool(row["prompt_truncated"])
             if row["progress"]:
@@ -1385,6 +1499,7 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
           c.unread,c.turns+coalesce(b.added,0) AS count,j.status AS state,coalesce(stop.permission_mode,'readonly') AS permission_mode,
           n.seq AS last_seq,d.category AS latest_category,m.created_at AS last_message,j.updated AS job_updated,
           j.not_submitted AS job_not_submitted,j.id AS job_id,
+          j.phone_stopped,act.mid=act.stopped_mid AS desktop_stopped,
           CASE WHEN d.category='permission' THEN (
             SELECT max(jt.terminal) FROM an_jobs jt WHERE jt.uid=:uid AND jt.mid=stop.mid
               AND jt.mode IN ('reply','prior')) END AS job_terminal,
@@ -1392,7 +1507,7 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
           n.started_at,n.last_heartbeat,n.duration_seconds,
           j.started_at AS job_start,j.last_heartbeat AS job_beat,j.approval_at AS job_wait,
           act.started AS act_start,act.last_heartbeat AS act_beat,act.approval_at AS act_wait,
-          act.stamp,act.after_seq,act.state AS activity_state,coalesce(label.title,'') AS custom_title,
+          act.stamp,act.after_seq,act.state AS activity_state,act.mid AS desktop_id,coalesce(label.title,'') AS custom_title,
           label.pinned,project.pinned AS project_pinned,project.prompt_allowed
         FROM catalog c
         LEFT JOIN anchors b ON b.device=c.device AND b.origin=c.origin AND b.project=c.project AND b.session=c.session
@@ -1421,8 +1536,11 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
     )
     pauses = {r[0] for r in db.execute("SELECT scope FROM an_prompt_pauses WHERE uid=?", (uid,))}
     result = []
+    stopping = interrupt_list(uid)
     for row in rows:
         item = dict(row)
+        desktop_id = item.pop("desktop_id")
+        job_id = item["job_id"]
         anchor = item.pop("anchor")
         item["history_revision"] = (
             f"{anchor or ''}:{item.pop('revision') or 0}:{item['history_count']}:{item.pop('cached_prompts') or 0}"
@@ -1460,7 +1578,24 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
             )
         )
         permission = item["latest_category"] == "permission"
+        desktop = item["activity_state"] and (
+            not item["state"]
+            or (
+                item["stamp"] >= item["job_updated"]
+                and item["state"] not in ("received", "running")
+            )
+        )
+        phone_stopped, desktop_stopped = item.pop("phone_stopped"), item.pop("desktop_stopped")
+        target = ("desktop", desktop_id) if desktop else ("reply", job_id)
         item["task"] = task_status(item, t)
+        control = stopping.get((*scope, item["session"], *target))
+        if (desktop and desktop_stopped) or (not desktop and phone_stopped):
+            control = {"state": "interrupted"}
+        if control and (
+            item["task"] in ("running", "approval", "disconnected")
+            or (control["state"] == "interrupted" and item["task"] == "failed")
+        ):
+            item["interrupt"] = control
         if item["task"] == "approval" or (
             permission and item["task"] in ("unknown", "disconnected")
         ):
@@ -1626,6 +1761,225 @@ def mixed_page(db, uid, cfg, cutoff, entry, before, t):
     return page, len(page) < len(results)
 
 
+# Reuse only messages still visible in the authenticated conversation. Imported
+# text can complete a truncated Stop and has an independent 24-hour lifetime.
+VISIBLE_ANSWERS = """
+SELECT n.mid AS id,n.device,m.source,n.project,n.session,m.created_at,
+       CASE WHEN h.full_text!='' AND (n.truncated OR n.full_text IS NULL)
+            THEN h.full_text ELSE n.full_text END AS full_text,
+       CASE WHEN h.full_text!='' AND (n.truncated OR n.full_text IS NULL)
+            THEN h.truncated ELSE n.truncated END AS truncated,
+       coalesce(n.desktop_prompt,CASE WHEN h.prompt_stamp>:past THEN h.desktop_prompt END) AS prompt,
+       0 AS history
+FROM an_notes n JOIN messages m ON m.id=n.mid JOIN an_delivery d ON d.mid=n.mid
+LEFT JOIN an_history_turns h ON h.uid=n.uid AND h.mid=n.mid AND h.imported>:past
+WHERE n.uid=:uid AND m.created_at>:cutoff AND d.category='stop'
+    AND n.session IS NOT NULL AND n.project IS NOT NULL AND n.connected_turn IS NULL
+    AND NOT EXISTS(SELECT 1 FROM an_creates c WHERE c.uid=n.uid AND c.mid=n.mid)
+UNION ALL
+SELECT h.mid,c.device,coalesce(nullif(c.origin,''),c.name),c.project,c.session,
+       h.created_at,h.full_text,h.truncated,
+       CASE WHEN h.past_reply_id IS NULL AND h.prompt_stamp>:past THEN h.desktop_prompt END,1
+FROM an_history_turns h JOIN an_history_chats c ON c.uid=h.uid AND c.id=h.chat
+WHERE h.uid=:uid AND h.imported>:past AND h.full_text!=''
+    AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.id=h.mid AND m.created_at>:cutoff)
+"""
+
+
+def search_params(db, uid):
+    t = now()
+    return dict(
+        uid=uid, cutoff=t - mobile_settings(db, uid).retention * 86400, past=t - HISTORY_TTL
+    )
+
+
+def find_answer(db, uid, mid):
+    return db.execute(
+        f"SELECT * FROM ({VISIBLE_ANSWERS}) WHERE id=:mid", dict(search_params(db, uid), mid=mid)
+    ).fetchone()
+
+
+def text_search(db, uid, data):
+    # Streaming literal search keeps deleted content out of secondary indexes.
+    # Hold a read snapshot, never a write lock, while inspecting long answers.
+    args = search_params(db, uid)
+    if data.action == "find_text" and not data.query:
+        raise HTTPException(422, "请输入搜索内容。")
+    matcher = re.compile(re.escape(data.query), re.IGNORECASE)
+    since = now() - data.days * 86400 if data.days else 0
+
+    def matches_scope(row):
+        return (
+            (not data.device or data.device == row["device"])
+            and (not data.source or data.device != "owner" or data.source == row["source"])
+            and (not data.project or data.project == row["project"])
+            and (not data.session or data.session == row["session"])
+        )
+
+    def hit(row, kind, text, title, target=None):
+        if not text or row["created_at"] < since:
+            return
+        match = matcher.search(text)
+        if not match:
+            return
+        start = max(0, match.start() - 42)
+        end = min(len(text), match.end() + 82)
+        yield dict(
+            id=row["id"],
+            device=row["device"],
+            source=row["source"],
+            project=row["project"],
+            session=row["session"],
+            created_at=row["created_at"],
+            title=title,
+            kind=kind,
+            preview=("…" if start else "") + text[start:end] + ("…" if end < len(text) else ""),
+            target=target,
+        )
+
+    def chats():
+        labels = {}
+
+        def key(row):
+            return (
+                *project_scope(uid, row["device"], row["source"], row["project"]),
+                row["session"],
+            )
+
+        selected = (
+            (data.device, data.project, data.session, data.source)
+            if data.device and data.project and data.session
+            else None
+        )
+        for row in conversation_catalog(db, uid, args["cutoff"], selected, include_archived=True):
+            if not matches_scope(row):
+                continue
+            labels[key(row)] = row["title"]
+            yield from hit(row, "title", row["title"], row["title"])
+        if not labels:
+            return
+        # Apply scope and date restrictions before decoding large text fields.
+        clauses = ["created_at >= :since"]
+        args["since"] = since
+        for field in ("device", "project", "session", "source"):
+            if getattr(data, field) and (field != "source" or data.device == "owner"):
+                clauses.append(f"{field}=:{field}")
+                args[field] = getattr(data, field)
+        query = f"SELECT * FROM ({VISIBLE_ANSWERS}) WHERE " + " AND ".join(clauses)
+        for row in db.execute(query, args):
+            title = labels.get(key(row))
+            if title:
+                yield from hit(row, "answer", row["full_text"], title)
+                yield from hit(row, "desktop", row["prompt"], title)
+        for row in db.execute(
+            """SELECT j.mid AS id,j.id AS target,j.device,m.source,j.project,j.session,
+                      j.created_at,j.text FROM an_jobs j JOIN messages m ON m.id=j.mid
+                      WHERE j.uid=:uid AND m.created_at>:cutoff""",
+            args,
+        ):
+            title = labels.get(key(row))
+            if title:
+                yield from hit(row, "phone", row["text"], title, row["target"])
+
+    def favorites():
+        for row in db.execute(
+            """SELECT mid AS id,device,source,project,session,saved_at AS created_at,
+                      title,note,full_text FROM an_favorites WHERE uid=? AND saved_at>=?
+                      ORDER BY saved_at DESC,mid DESC""",
+            (uid, since),
+        ):
+            if not matches_scope(row):
+                continue
+            for field in ("note", "full_text", "title"):
+                result = next(hit(row, "favorite", row[field], row["title"]), None)
+                if result:
+                    yield result
+                    break
+
+    limit = 25
+    stop = data.offset + limit + 1
+    if data.action == "list_favorites":
+        # Already in display order. Stop reading as soon as a page is full.
+        page = list(islice(favorites(), data.offset, stop))
+    else:
+        page = heapq.nlargest(
+            stop, chats(), key=lambda r: (r["created_at"], r["id"], r["kind"], r["target"] or "")
+        )[data.offset :]
+    return dict(items=page[:limit], more=len(page) > limit)
+
+
+def favorite_action(db, uid, data):
+    mid = str(data.id)
+    key = (uid, mid)
+    where = "WHERE uid=? AND mid=?"
+    saved = db.execute("SELECT * FROM an_favorites " + where, key).fetchone()
+    if data.action == "add_favorite":
+        if saved:
+            raise HTTPException(409, "已在其他设备收藏，请刷新。")
+        row = find_answer(db, uid, mid)
+        if not row or not row["full_text"]:
+            raise HTTPException(404, "原回答已过期或未同步全文。")
+        origin = project_scope(uid, row["device"], row["source"], row["project"])[2]
+        db.execute(
+            """INSERT INTO an_favorites(uid,mid,device,origin,source,project,session,created_at,
+                     full_text,truncated,title,note,saved_at,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                *key,
+                row["device"],
+                origin,
+                row["source"],
+                row["project"],
+                row["session"],
+                row["created_at"],
+                row["full_text"],
+                row["truncated"],
+                data.title,
+                data.note,
+                now(),
+                uuid4().hex,
+            ),
+        )
+        return {"ok": True}
+    if not saved:
+        raise HTTPException(404, "找不到此收藏，请刷新。")
+    if data.action == "favorite_detail":
+        original = find_answer(db, uid, mid)
+        linked = bool(
+            original
+            and all(original[k] == saved[k] for k in ("device", "project", "session"))
+            and (saved["device"] != "owner" or saved["origin"] == original["source"])
+        )
+        result = dict(saved)
+        result.pop("uid")
+        result.pop("origin")
+        return dict(result, id=mid, linked=linked, history=not linked or bool(original["history"]))
+    if saved["revision"] != data.revision:
+        raise HTTPException(409, "收藏已在其他设备上更新，请重新打开。")
+    if data.action == "remove_favorite":
+        db.execute("DELETE FROM an_favorites " + where, key)
+    else:
+        db.execute(
+            "UPDATE an_favorites SET title=?, note=?, revision=? " + where,
+            (data.title, data.note, uuid4().hex, *key),
+        )
+    return {"ok": True}
+
+
+def review_favorites(db, scope, revision=None):
+    # An explicit second choice, bound to exactly the reviewed copies. A
+    # concurrent save/edit must roll back the whole chat/project deletion.
+    predicate = CHAT_KEY if len(scope) == 5 else PROJECT_KEY
+    rows = db.execute(
+        f"SELECT mid,revision FROM an_favorites WHERE {predicate} ORDER BY mid", scope
+    ).fetchall()
+    current = digest(json.dumps([scope, [tuple(row) for row in rows]]))
+    if revision is not None:
+        if current != revision:
+            raise HTTPException(409, "收藏已变化，请重新确认。")
+        db.execute(f"DELETE FROM an_favorites WHERE {predicate}", scope)
+    return dict(count=len(rows), revision=current)
+
+
 def erased_fingerprint(device, mid):
     # A delayed Stop retry may not undo an explicit erasure. Only a subsequent
     # user-requested history job can re-import that turn as a read-only copy.
@@ -1688,6 +2042,8 @@ def project_removal(db, uid, data):
         return {"revision": revision, "count": len(chats), "notices": len(notices)}
     if revision != data.revision:
         raise HTTPException(409, "项目内容已变化，请重新确认。")
+    if data.favorite_revision:
+        review_favorites(db, scope, data.favorite_revision)
     # One transaction: a busy chat or pending question rolls back the whole project.
     for row in chats:
         erase_records(db, scope, row, "delete", None, t)
@@ -1736,6 +2092,8 @@ def erase_chat(db, uid, data):
     row = conversations[0]
     if data.revision is not None and data.revision != row["erase_revision"]:
         raise HTTPException(409, "对话已更新，请刷新并重新确认。")
+    if data.favorite_revision:
+        review_favorites(db, (*scope, data.session), data.favorite_revision)
     return erase_records(db, scope, row, data.mode, data.ids, t)
 
 
@@ -1915,8 +2273,10 @@ def report_bridge(actor, report, t):
         BRIDGES[key] = dict(
             device=actor.device,
             source=actor.name or report.source,
+            **({"version": report.version} if report.version else {}),
             node=report.node,
             daemon=report.daemon,
+            models=[m.model_dump() for m in report.models],
             sessions=report.sessions,
             stamp=t,
         )
@@ -1951,7 +2311,17 @@ def bridge_status(db, uid, t, cfg, entries, *, chat):
         sessions = (
             {key: value for key, value in states.items() if key in identifiers} if online else {}
         )
-        result.append(dict(report, online=online, sessions=sessions))
+        record = dict(report, online=online, sessions=sessions)
+        # Limit the advertised catalog to the active, reply-enabled chat. A
+        # directory poll and a stale or unrelated binding never expose models.
+        if not (
+            chat
+            and report["daemon"]
+            and report["models"]
+            and any(state in ("loaded", "saved") for state in sessions.values())
+        ):
+            record.pop("models")
+        result.append(record)
     return result
 
 
@@ -2116,6 +2486,21 @@ def inbox(
             ).fetchall()
         if chat:
             attach_approvals(db, uid, rows)
+            if scopes:
+                # The browser keeps older pages on incremental refresh. Include
+                # only IDs from this chat so another phone can update their stars.
+                scope = project_scope(uid, device, scopes[0]["source"], project)
+                saved = {
+                    row[0]
+                    for row in db.execute(
+                        f"SELECT mid FROM an_favorites WHERE {CHAT_KEY}", (*scope, session)
+                    )
+                }
+                if not before:
+                    extra["favorite_ids"] = sorted(saved)
+                for item in rows:
+                    if item["id"] in saved:
+                        item["favorite"] = True
         if chat or catalog:
             extra["bridges"] = bridge_status(
                 db, uid, t, cfg, scopes if chat else extra["catalog"], chat=chat
@@ -2125,6 +2510,9 @@ def inbox(
             **extra,
             "vapid_key": config["vapid_key"],
             "supports_device_push": True,
+            "supports_push_devices": True,
+            "supports_versions": True,
+            "supports_search": True,
             "server_now": t,
             "version": VERSION,
             "media_actions": True,
@@ -2182,6 +2570,197 @@ def append_progress(db, task, key, previous, t):
             db.execute(
                 "UPDATE an_jobs SET progress=? WHERE uid=? AND device=? AND id=?", (encoded, *key)
             )
+
+
+# Stop capabilities are ephemeral. No raw Codex IDs, command lines or paths
+# are supplied by the phone. Writes run under BEGIN IMMEDIATE before this lock.
+INTERRUPT_LEASE = 20
+interrupt_lock = threading.Lock()
+interrupts = OrderedDict()
+
+
+@dataclass
+class Interrupt:
+    uid: str
+    device: str
+    source: str
+    task: wire.InterruptTarget
+    stamp: float
+    state: str = "ready"
+    phone: str | None = None
+    request: wire.InterruptRequest | None = None
+    after_seq: int = 0
+
+    def scope(self):
+        return (
+            *project_scope(self.uid, self.device, self.source, self.task.project),
+            self.task.session,
+            self.task.kind,
+            str(self.task.id),
+        )
+
+    def current(self, db):
+        if not (
+            device_enabled(self.uid, self.device, db)
+            and (not self.phone or device_enabled(self.uid, self.phone, db))
+            and accepts_reply(mobile_settings(db, self.uid), prefs.read(db), self.task.project)
+        ):
+            return False
+        # Keep exactly the same turn, phone, retention and device checks as
+        # tracking. Probing a job cannot refresh it or cause a submission.
+        task = self.task.model_dump(exclude={"ticket", "key_id"})
+        probe = wire.Heartbeat(action="heartbeat", source=self.source, tasks=[task], probe=True)
+        return str(self.task.id) in heartbeat(db, self, probe)["active"]
+
+
+def expire_interrupts(t):
+    for key, item in list(interrupts.items()):
+        age = t - item.stamp
+        if age > 900:
+            del interrupts[key]
+        elif age >= INTERRUPT_LEASE and item.state in ("queued", "checking", "stopping"):
+            item.state = "unknown" if item.state == "stopping" else "failed"
+            item.request = None
+
+
+def interrupt_list(uid):
+    result = {}
+    with interrupt_lock:
+        t = time.monotonic()
+        expire_interrupts(t)
+        for (owner, ticket), item in interrupts.items():
+            if owner != uid:
+                continue
+            state = item.state
+            if state == "ready" and t - item.stamp >= INTERRUPT_LEASE:
+                state = "offline"
+            data = dict(state=state)
+            if state == "ready":
+                data.update(
+                    ticket=ticket,
+                    key_id=item.task.key_id,
+                    kind=item.task.kind,
+                    target=str(item.task.id),
+                )
+            result[item.scope()] = data
+    return result
+
+
+def interrupt_poll(db, actor, poll):
+    t = time.monotonic()
+    with interrupt_lock:
+        expire_interrupts(t)
+        result = None
+        renew = []
+        for task in poll.tasks:
+            key = actor.uid, str(task.ticket)
+            item = interrupts.get(key)
+            if item is None:
+                item = Interrupt(actor.uid, actor.device, poll.source, task, t)
+                if not item.current(db):
+                    continue
+                for old, prev in list(interrupts.items()):
+                    if prev.scope() == item.scope():
+                        # A restarted worker must never inherit an earlier decision.
+                        del interrupts[old]
+                if len(interrupts) >= 256:
+                    interrupts.popitem(last=False)
+                interrupts[key] = item
+            elif item.task != task or item.device != actor.device or item.source != poll.source:
+                continue
+            if item.state == "ready":
+                item.stamp = t
+                interrupts.move_to_end(key)
+            elif item.state in ("failed", "unknown"):
+                # A lost poll response retired the old decision. The Bridge
+                # can offer a new nonce, never re-submit that decision.
+                renew.append(key[1])
+            elif not result and item.state == "queued" and item.current(db):
+                item.state = "checking"
+                result = item.request.model_dump(mode="json", exclude={"action"})
+        return {"request": result, "renew": renew}
+
+
+def request_interrupt(db, actor, data):
+    with interrupt_lock:
+        t = time.monotonic()
+        expire_interrupts(t)
+        item = interrupts.get((actor.uid, str(data.ticket)))
+        if (
+            not item
+            or item.state != "ready"
+            or t - item.stamp >= INTERRUPT_LEASE
+            or not item.current(db)
+        ):
+            raise HTTPException(409, "回合已变化、停止请求已提交或电脑离线，请刷新核对。")
+        item.state, item.stamp, item.phone, item.request = "queued", t, actor.device, data
+        return {"ok": True, "state": "queued"}
+
+
+def consume_interrupt(db, actor, data):
+    with interrupt_lock:
+        t = time.monotonic()
+        expire_interrupts(t)
+        item = interrupts.get((actor.uid, str(data.ticket)))
+        if (
+            not item
+            or item.device != actor.device
+            or item.source != data.source
+            or not item.request
+            or item.request.id != data.id
+            or item.state not in ("checking", "stopping")
+        ):
+            raise HTTPException(409, "停止请求已失效。")
+        if isinstance(data, wire.InterruptResult):
+            if data.status != "failed" and item.state != "stopping":
+                raise HTTPException(409, "尚未核对停止请求。")
+            item.state, item.request, item.stamp = data.status, None, t
+            if data.status == "interrupted" and item.task.kind == "desktop":
+                # Reconcile the same active desktop event, never a later one.
+                db.execute(
+                    f"""UPDATE an_activity SET state='interrupted',stamp=?,approval_at=NULL,
+                        progress=NULL,desktop_prompt=NULL,stopped_mid=mid,after_seq=max(after_seq,?)
+                        WHERE {CHAT_KEY} AND mid=?""",
+                    (now(), item.after_seq, *item.scope()[:5], str(item.task.id)),
+                )
+            elif data.status == "interrupted":
+                # Do not grant a new composer here. Only the ordinary tracking
+                # receipt verifies a terminal phone turn and releases its job.
+                db.execute(
+                    """UPDATE an_jobs SET phone_stopped=1 WHERE uid=? AND device=?
+                       AND id=? AND mode IN ('reply','prior')""",
+                    (item.uid, item.device, str(item.task.id)),
+                )
+            return {"ok": True}
+        if item.state != "checking" or not item.current(db):
+            raise HTTPException(409, "当前回合已变化。")
+        # An already submitted approval takes precedence. Otherwise close
+        # pending cards before the Bridge tries this exact interruption.
+        with approval_lock:
+            matches = [
+                key
+                for key, ticket in pending_approvals.items()
+                if key[0] == item.uid
+                and ticket.device == item.device
+                and ticket.request.project == item.task.project
+                and ticket.request.session == item.task.session
+                and (item.device != "owner" or ticket.request.source == item.source)
+                and approval_valid(db, key, ticket)
+            ]
+            if any(pending_approvals[key].answer for key in matches):
+                item.state, item.request = "failed", None
+                raise HTTPException(409, "审批已提交，请稍后核对。")
+            for key in matches:
+                pending_approvals.pop(key)
+                db.execute(
+                    "UPDATE an_notes SET approval_kind='closed',seen=1 WHERE uid=? AND mid=?", key
+                )
+        # Use the pre-interrupt position so a later permission is never hidden.
+        item.after_seq = db.execute(
+            "SELECT coalesce(max(seq),0) FROM an_notes WHERE uid=?", (item.uid,)
+        ).fetchone()[0]
+        item.state, item.stamp = "stopping", t
+        return {"ok": True}
 
 
 def heartbeat(db, actor, data):
@@ -2379,6 +2958,8 @@ def replace_unsubmitted(db, uid, previous, row, data):
         or previous["started_at"] is not None
         or previous["result_id"]
         or previous["text"] != data.text
+        or previous["model"] != data.model
+        or previous["effort"] != data.effort
         or previous["permission_mode"] != data.permission_mode
         or previous["device"] != row["device"]
         or previous["session"] != row["session"]
@@ -2424,6 +3005,8 @@ def enqueue(db, row, data, actor, t):
             or existing["text"] != data.text
             or existing["mode"] != mode
             or existing["running_id"] != running
+            or existing["model"] != data.model
+            or existing["effort"] != data.effort
             or existing["retry_of"] != retry_of
             or existing["continue_after"] != after
             or existing["permission_mode"] != data.permission_mode
@@ -2440,6 +3023,12 @@ def enqueue(db, row, data, actor, t):
         or row["created_at"] <= t - cfg.retention * 86400
     ):
         raise HTTPException(409, "原设备不可用、续聊已关闭或已有新回复，请刷新。")
+    if data.model and not any(
+        option["model"] == data.model and (not data.effort or data.effort in option["efforts"])
+        for node in bridge_status(db, uid, t, cfg, [row], chat=True)
+        for option in node.get("models", [])
+    ):
+        raise HTTPException(409, "电脑未上报该模型或推理强度，请刷新并重新选择。")
     expire(db, uid, t)
     previous = db.execute(
         "SELECT * FROM an_jobs WHERE uid=? AND mid=? AND mode='reply'", (uid, mid)
@@ -2488,8 +3077,8 @@ def enqueue(db, row, data, actor, t):
             raise HTTPException(429, "每轮最多补充八次。")
     db.execute(
         """INSERT INTO an_jobs(uid,id,device,mid,session,project,mode,running_id,text,
-         created_at,status,updated,phone,permission_mode,proof,retry_of,continue_after,after_turn)
-         VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
+         created_at,status,updated,phone,permission_mode,proof,retry_of,continue_after,after_turn,model,effort)
+         VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)""",
         (
             uid,
             jid,
@@ -2508,6 +3097,8 @@ def enqueue(db, row, data, actor, t):
             retry_of,
             after,
             after_turn,
+            data.model,
+            data.effort,
         ),
     )
     db.execute("UPDATE an_notes SET seen=1 WHERE uid=? AND mid=?", (uid, mid))
@@ -2541,6 +3132,25 @@ def claim(db, actor, data):
     ).fetchall()
     for row in rows:
         note = lookup(db, row["mid"])
+        # An older Bridge would silently ignore the selection for readonly
+        # turns. Only hand these requests to a capable node with this binding.
+        if (
+            row["model"]
+            and note
+            and not (
+                data.model_node
+                and any(
+                    node["node"] == data.model_node
+                    and any(
+                        m["model"] == row["model"]
+                        and (not row["effort"] or row["effort"] in m["efforts"])
+                        for m in node.get("models", [])
+                    )
+                    for node in bridge_status(db, uid, t, cfg, [note], chat=True)
+                )
+            )
+        ):
+            continue
         if (
             note
             and data.presence
@@ -2573,7 +3183,9 @@ def claim(db, actor, data):
                 "permission_mode": row["permission_mode"],
                 "proof": row["proof"],
                 "running_id": row["running_id"],
-                **{k: row[k] for k in ("continue_after", "after_turn") if row[k]},
+                **{
+                    k: row[k] for k in ("continue_after", "after_turn", "model", "effort") if row[k]
+                },
                 "progress_sync": row["mode"] == "reply"
                 and live_enabled(
                     db, cfg, project_scope(uid, actor.device, note["source"], row["project"])
@@ -3054,7 +3666,7 @@ def bind_create(db, actor, data):
     )
     db.execute(
         """INSERT INTO an_jobs(uid,id,device,mid,session,project,mode,text,created_at,status,phone,updated,
-        permission_mode,proof) VALUES(?,?,?,?,?,?,'reply',?,?,'received',?,?,?,?)""",
+        permission_mode,proof,model,effort) VALUES(?,?,?,?,?,?,'reply',?,?,'received',?,?,?,?,?,?)""",
         (
             uid,
             row["id"],
@@ -3068,6 +3680,8 @@ def bind_create(db, actor, data):
             t,
             mode,
             row["proof"],
+            row["model"],
+            row["effort"],
         ),
     )
     db.execute(
@@ -4172,6 +4786,13 @@ def publish(db, actor, msg, tasks, *, recovered=False, approval_kind=None):
             elapsed(start, t),
         ),
     )
+    if msg.job_id and job["model"]:
+        # Record only the explicit selection attached to this job. Do not
+        # infer the model used for earlier turns from today's desktop defaults.
+        db.execute(
+            "UPDATE an_notes SET selected_model=?,selected_effort=? WHERE uid=? AND mid=?",
+            (job["model"], job["effort"], uid, mid),
+        )
     if progress and text and live_enabled(db, cfg, scope):
         db.execute("UPDATE an_notes SET progress=? WHERE uid=? AND mid=?", (progress, uid, mid))
     if msg.job_id:
@@ -4364,6 +4985,18 @@ def approval_action(db, actor, data):
             pending_approvals.pop(key, None)
             if isinstance(data, wire.ApprovalPoll):
                 return {"state": "expired"}
+            # The interrupt may already have closed the matching prompt. A
+            # cleanup acknowledgement must not consume or grant a decision.
+            if (
+                isinstance(data, wire.ApprovalClose)
+                and not data.handled
+                and db.execute(
+                    """SELECT 1 FROM an_notes n JOIN messages m ON n.mid=m.id
+                   WHERE n.uid=? AND n.mid=? AND n.device=? AND (n.device!='owner' OR m.source=?) AND n.approval_kind='closed'""",
+                    (*key, actor.device, data.source),
+                ).fetchone()
+            ):
+                return {"ok": True}
             raise HTTPException(409, "审批已失效，请回到原电脑核对。")
         if deciding:
             if data.decision == "prefix" and not ticket.request.prefix:
@@ -4442,6 +5075,11 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
                 result["job_valid"] = job_valid(db, actor, query, cfg)
             return result
     with connect(True) as db:
+        if action == "interrupt_poll":
+            return interrupt_poll(db, actor, parse(wire.InterruptPoll, data))
+        if action in ("interrupt_consume", "interrupt_result"):
+            model = wire.InterruptConsume if action == "interrupt_consume" else wire.InterruptResult
+            return consume_interrupt(db, actor, parse(model, data))
         if action == "approval_request":
             return request_approval(db, actor, parse(wire.ApprovalRequest, data), tasks)
         if action in ("approval_poll", "approval_close"):
@@ -4476,6 +5114,47 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
         return publish(db, actor, parse(Message, data), tasks)
 
 
+def push_devices(db, actor, data):
+    """Never expose another subscription's endpoint or keys to a browser."""
+    records = []
+    registered = False
+    for row in db.execute(
+        """SELECT s.endpoint,s.payload,e.device,d.name,i.platform,i.last_at,i.code,i.category,
+                  f.endpoint IS NOT NULL AS focus
+           FROM subs s JOIN an_endpoints e ON e.endpoint=s.endpoint AND e.uid=?
+           LEFT JOIN an_devices d ON d.id=e.device AND d.uid=e.uid
+           LEFT JOIN an_push_info i ON i.endpoint=s.endpoint
+           LEFT JOIN an_push_focus f ON f.endpoint=s.endpoint
+           ORDER BY i.last_at DESC LIMIT 5""",
+        (actor.uid,),
+    ).fetchall():
+        endpoint = row["endpoint"]
+        local = endpoint == data.endpoint and row["device"] == actor.device
+        platform = row["platform"] or "浏览器"
+        if local:
+            registered = data.keys == json.loads(row["payload"])["keys"]
+            if registered and platform != data.platform:
+                platform = data.platform
+                db.execute(
+                    """INSERT INTO an_push_info(endpoint,platform) VALUES(?,?)
+                       ON CONFLICT(endpoint) DO UPDATE SET platform=excluded.platform""",
+                    (endpoint, platform),
+                )
+        records.append(
+            dict(
+                current=local,
+                name=row["name"] or "默认设备",
+                platform=platform,
+                provider=push.provider(endpoint),
+                focus=bool(row["focus"]),
+                last_at=row["last_at"],
+                status=push.delivery_status(row["code"]),
+                category=row["category"],
+            )
+        )
+    return {"registered": registered, "devices": records}
+
+
 @app.post("/api/subscribe", dependencies=PHONE)
 def subscribe(data: Sub):
     sub = {"endpoint": data.endpoint, "keys": {k: data.keys.get(k, "") for k in ("auth", "p256dh")}}
@@ -4489,6 +5168,10 @@ def subscribe(data: Sub):
         if other_devices >= 5:
             raise HTTPException(409, "最多支持五个设备，请先取消旧订阅。")
         db.execute("INSERT OR REPLACE INTO subs VALUES(?,?)", (data.endpoint, json.dumps(sub)))
+        db.execute(
+            "INSERT OR REPLACE INTO an_push_info(endpoint,platform) VALUES(?,?)",
+            (data.endpoint, data.platform),
+        )
     return {"ok": True}
 
 
@@ -4511,6 +5194,8 @@ def test_push(data: Endpoint):
         raise HTTPException(404, "请先打开通知。")
     code = send_push(row, "test", "", 60)
     if code not in (200, 201, 202):
+        if code in (404, 410):
+            raise HTTPException(404, "订阅已过期，请修复本机订阅。")
         raise HTTPException(502, f"推送服务未接收（{code}）。请检查网络、联系邮箱或重新订阅。")
     return {"ok": True}
 

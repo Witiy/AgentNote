@@ -57,6 +57,7 @@ const nodes = new Map();
 const expanded = new Map();
 const drafts = new Map();
 const retryIds = new Map();
+const modelChoices = new Map();
 const sending = new Set();
 const states = {
   queued: '等待发送端接收',
@@ -1520,7 +1521,7 @@ async function api(path, data, view) {
     429: '请求过于频繁，请稍后重试。',
   };
   if (path === 'test-push' && response.status === 404)
-    instructions[404] = '服务器找不到本机订阅。请先取消本机订阅，再重新订阅。';
+    instructions[404] = pushInventory ? '订阅已失效，请修复本机订阅。' : '服务器找不到本机订阅。请先取消本机订阅，再重新订阅。';
   if (path === 'media' || data?.action === 'media_request') {
     const hint = attachmentError(response.status, result);
     if (hint && response.status !== 401) instructions[response.status] = hint;
@@ -1747,7 +1748,10 @@ function projectVerifier(item, form, update, feedback = show) {
       projectKeys.set(cacheKey, key);
       if (persistentId) keyTransaction((store) => store.put(key, persistentId));
     }
-    const fields = request.action === 'approval_decide'
+    const fields = request.action === 'interrupt'
+      ? ['agentnote.interrupt.v1', request.id, request.ticket, item.interrupt.kind,
+          item.interrupt.target, item.session, item.project]
+      : request.action === 'approval_decide'
       ? approvalFields(item, request.decision)
       : request.action === 'create'
         ? [
@@ -1761,14 +1765,16 @@ function projectVerifier(item, form, update, feedback = show) {
             request.text,
           ]
         : [
-            'agentnote.inherit.v1',
+            request.model ? 'agentnote.inherit.v2' : 'agentnote.inherit.v1',
             request.action,
             request.id,
             item.id,
             item.session,
             request.running_id || '',
             request.text,
-            ...(request.continue_after ? [request.continue_after] : []),
+            ...(request.model
+              ? [request.continue_after || '', request.model, request.effort || '']
+              : request.continue_after ? [request.continue_after] : []),
           ];
     const payload = JSON.stringify(fields);
     request.proof = hex(await crypto.subtle.sign('HMAC', key, utf8.encode(payload)));
@@ -1894,11 +1900,97 @@ function updateReply(item, key, accepted = null, hint = '') {
   if (accepted) {
     if (drafts.get(key)?.trim() === accepted.text) drafts.delete(key);
     retryIds.delete(key);
+    modelChoices.delete(key);
     persistDraft(key);
   }
   $('continue-' + item.id)?.dispatchEvent(
     new CustomEvent('submission', { detail: { key, accepted, hint } }),
   );
+}
+const effortLabels = {
+  none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', ultra: '超高',
+};
+function modelLabel(model, effort) {
+  return model + (effort ? ' · 推理强度 ' + effortLabels[effort] : '');
+}
+function modelControls(prefix, models) {
+  const choices = element('div', 'start-choices', '');
+  function select(label, id) {
+    const name = element('label', '', label);
+    const control = element('select', '', '');
+    control.id = prefix + id;
+    name.append(control);
+    choices.append(name);
+    return control;
+  }
+  const model = select('模型', 'Model');
+  const effort = select('推理强度', 'Effort');
+  function updateEfforts(value) {
+    const levels = models.find((m) => m.model === model.value)?.efforts || [];
+    effort.replaceChildren(new Option('默认', ''));
+    for (const level of levels) effort.add(new Option(effortLabels[level] || level, level));
+    effort.value = levels.includes(value) ? value : '';
+    effort.disabled = !levels.length;
+  }
+  function restore(saved) {
+    model.replaceChildren(new Option(prefix === 'start' ? '电脑默认' : '沿用原会话', ''));
+    for (const option of models) model.add(new Option(option.model, option.model));
+    model.value = saved?.model || '';
+    if (!model.value) model.selectedIndex = 0;
+    model.disabled = !models.length;
+    updateEfforts(saved?.effort);
+    // Never silently replace a saved but unavailable selection with defaults.
+    let reselect = null;
+    if (saved?.model && model.value !== saved.model) reselect = model;
+    else if (saved?.effort && effort.value !== saved.effort) reselect = effort;
+    if (reselect) {
+      const placeholder = new Option('请重新选择', '-', false, true);
+      placeholder.disabled = true;
+      reselect.add(placeholder);
+      reselect.disabled = false;
+    }
+    return reselect;
+  }
+  return { choices, model, effort, updateEfforts, restore };
+}
+function followupModels(item) {
+  const rows = thread?.bridges?.get(deviceId(item)) || [];
+  const available = rows.filter((r) => bridgeOnline(r) && r.models?.length);
+  const node = available.find((r) => r.sessions[item.session] === 'loaded') ||
+    available.find((r) => r.sessions[item.session] === 'saved');
+  return node?.models || [];
+}
+function sameChoice(a, b) {
+  return (a?.model || '') === (b?.model || '') && (a?.effort || '') === (b?.effort || '');
+}
+function followupPicker(item, key, form, update) {
+  const models = followupModels(item);
+  const { choices, model, effort, restore } = modelControls('reply', models);
+  const hint = element('p', 'model-hint', '');
+  const controls = element('fieldset', 'followup-picker', '');
+  controls.append(choices, hint);
+  form.append(controls);
+  let reselect;
+  function set(value) {
+    const choice = value?.model
+      ? { model: value.model, ...(value.effort ? { effort: value.effort } : {}) }
+      : null;
+    if (choice) modelChoices.set(key, choice);
+    else modelChoices.delete(key);
+    reselect = restore(choice);
+    controls.hidden = !models.length && !choice;
+    hint.hidden = !choice;
+    hint.textContent = reselect
+      ? modelLabel(choice.model, choice.effort) + ' 暂不可用，请重新选择。'
+      : '更改会应用到电脑上的原会话，不影响其他对话。';
+  }
+  set(modelChoices.get(key));
+  model.onchange = effort.onchange = (e) => {
+    set({ model: model.value, effort: e.target === effort ? effort.value : '' });
+    persistDraft(key);
+    update();
+  };
+  return { set, controls, invalid: () => !!reselect };
 }
 function conversationInput(item, tools, root, steering) {
   const label = steering ? '补充说明' : '回复';
@@ -1951,6 +2043,7 @@ function conversationInput(item, tools, root, steering) {
       : '上轮可能已部分执行，重发前请核对。';
     edit = button('编辑重发', 'plain', () => {
       if (input.disabled || input.value) return;
+      picker?.set(after);
       input.value = after.text;
       input.dispatchEvent(new Event('input'));
       input.focus();
@@ -1959,6 +2052,8 @@ function conversationInput(item, tools, root, steering) {
     form.append(notice);
   }
   form.append(info, input);
+  const picker = !steering && (docked || modelChoices.has(key) || after?.model)
+    ? followupPicker(item, key, form, update) : null;
   const verifier = inherit ? projectVerifier(item, form, update) : null;
   if (inherit) {
     const note = element(
@@ -1990,7 +2085,8 @@ function conversationInput(item, tools, root, steering) {
   function update() {
     input.disabled = submitted || sending.has(key);
     if (edit) edit.disabled = input.disabled || !!input.value;
-    send.disabled = input.disabled || !input.value.trim() || (inherit && !verifier.ready());
+    if (picker) picker.controls.disabled = input.disabled;
+    send.disabled = input.disabled || picker?.invalid() || !input.value.trim() || (inherit && !verifier.ready());
     if (!input.disabled && input.value) send.textContent = sendLabel;
   }
   form.addEventListener('submission', ({ detail }) => {
@@ -2031,10 +2127,13 @@ function conversationInput(item, tools, root, steering) {
     }
     const auth = token;
     const previous = retryIds.get(key);
+    const choice = picker && modelChoices.get(key);
+    const retry = previous?.text === text && !previous.retry_of && sameChoice(previous, choice);
     const request = {
       action: steering ? 'steer' : 'continue',
-      id: previous?.text === text && !previous.retry_of ? previous.id : crypto.randomUUID(),
+      id: retry ? previous.id : crypto.randomUUID(),
       text,
+      ...choice,
       ...(inherit ? { permission_mode: 'inherit' } : {}),
       ...(steering ? { running_id: item.followup.id } : {}),
       ...(after ? { continue_after: after.id } : {}),
@@ -2069,6 +2168,7 @@ function conversationInput(item, tools, root, steering) {
   };
 }
 function receiptLabel(entry) {
+  if (entry.stopped) return '已停止';
   if (entry.history_result_id) return '已从历史找回回答 · 只读';
   if (entry.not_submitted === true) return '未提交给 Codex';
   const task = entry.task || entry.status;
@@ -2139,6 +2239,7 @@ function staleDraft(item, root) {
       copyControl(drafts.get(staleKey), '复制草稿'),
       button('清除', 'plain', () => {
         drafts.delete(staleKey);
+        modelChoices.delete(staleKey);
         persistDraft(staleKey);
         note.remove();
       }),
@@ -2203,13 +2304,17 @@ async function confirmRemoval(row, kind, back = closeHistory) {
   alert.append(icon('trash'), element('b', '', project ? row.project : row.title),
     element('p', '', description));
   content.replaceChildren(alert, note('同一账户的其他手机也会生效。电脑上的文件和原会话不受影响。', 'desktop'));
+  const copies = project && searchEnabled ? await favoriteChoice(row, true, id) : null;
+  if (!current()) return;
   const cancel = button('取消', '', back);
   bottom.append(cancel);
   const confirm = primary('确认删除', async () => {
     if (!current() || confirm.disabled) return;
     cancel.disabled = confirm.disabled = $('historyClose').disabled = $('historyBack').disabled = true;
     try {
-      const result = await api('preferences', payload);
+      const result = await api('preferences', {
+        ...payload, ...(copies?.checked ? { favorite_revision: copies.value } : {}),
+      });
       if (!current()) return;
       if (!result.ok) throw new Error();
       if (project) {
@@ -2521,6 +2626,11 @@ function taskBadge(row) {
   const badge = element('span', 'task-status', '');
   badge.dataset.state = state;
   badge.title = 'Codex 当前回合状态';
+  if (row?.interrupt?.state === 'interrupted') {
+    badge.dataset.state = 'completed';
+    badge.textContent = '已停止';
+    return badge;
+  }
   if (state === 'approval' && ['handled', 'decided'].includes(row.approval_status)) {
     const settled = row.approval_status === 'handled';
     badge.dataset.state = settled ? 'completed' : 'received';
@@ -2557,6 +2667,7 @@ function taskBadge(row) {
 // current task for the conversation. Only a fresh chat can offer a decision.
 let tasksOnly = false, taskGate = 'all', boardSignature = '';
 function taskGroup(row) {
+  if (row.interrupt?.state === 'interrupted') return 'done';
   const state = taskState(row);
   if (state === 'approval') return row.approval_status === 'handled' ? null : 'approval';
   if (liveStates.has(state)) return 'live';
@@ -2587,7 +2698,83 @@ function taskEntry(row) {
   go.append(icon('next'));
   footer.append(element('span', '', times.join(' · ') || stamp(row.created_at)), go);
   entry.append(footer);
-  return entry;
+  const stop = interruptControl(row);
+  if (!stop) return entry;
+  const wrap = element('div', 'interrupt-task', '');
+  wrap.append(entry, stop);
+  return wrap;
+}
+function interruptControl(row) {
+  const state = row?.interrupt?.state;
+  if (!state || state === 'interrupted') return null;
+  if (state === 'ready' && taskState(row) !== 'disconnected')
+    return button('停止运行', 'interrupt-stop', () => confirmInterrupt(row));
+  const label = {
+    queued: '等待电脑确认停止',
+    checking: '电脑正在核对',
+    stopping: '正在停止…',
+    failed: '未能停止，请核对',
+    unknown: '停止结果待核对',
+  }[state] || '电脑离线，无法停止';
+  return element('span', 'interrupt-status', label);
+}
+function confirmInterrupt(row) {
+  const auth = token, { ticket, key_id } = row.interrupt;
+  const view = sheet('停止本轮运行？', deviceTitle(row) + ' / ' + row.project);
+  const current = () => sheetID === view && token === auth;
+  const form = element('div', '', '');
+  content.append(
+    element('b', '', topic(row)),
+    note('仅中断当前 Codex 回合。已写入的文件不会回退，独立启动的后台进程可能继续运行。', 'desktop'),
+    form,
+  );
+  let busy = false;
+  const fail = (message) => report(view, { status: 409, message });
+  const verifier = projectVerifier({ ...row, key_id, id: ticket }, form, update, fail);
+  primary('取消', closeHistory);
+  const send = primary('确认停止', submit, true);
+  function update() {
+    send.disabled = busy || !verifier.ready();
+  }
+  async function submit() {
+    if (send.disabled || !current()) return;
+    busy = true;
+    update();
+    $('historyError').hidden = true;
+    let sent = false;
+    try {
+      const request = { action: 'interrupt', id: crypto.randomUUID(), ticket };
+      if (!(await verifier.sign(request)) || !current()) return;
+      const online = await sync();
+      if (!current()) return;
+      const latest = thread?.chat ? thread.info : catalog?.find((r) => sameChat(r, row));
+      if (!online || latest?.interrupt?.ticket !== ticket || taskState(latest) === 'disconnected') {
+        send.hidden = true;
+        fail('连接中断或回合已变化，未提交停止请求。请返回核对。');
+        return;
+      }
+      // Never retry when the response was lost or a different turn appears.
+      sent = true;
+      send.hidden = true;
+      const reply = await api('preferences', request);
+      if (!reply.ok || reply.state !== 'queued') throw new Error('ack');
+      if (current()) {
+        closeHistory();
+        show('已请求停止，等待电脑确认。');
+      }
+    } catch (e) {
+      if (current()) {
+        if (e.status) report(view, e);
+        else fail(sent ? '停止结果待确认，请刷新核对。' : '项目验证失败，请核对。');
+      }
+    } finally {
+      busy = false;
+      update();
+      if (sent && token === auth) await sync();
+    }
+  }
+  update();
+  verifier.open();
 }
 function taskOptions(id, label, choices) {
   const select = $(id);
@@ -2684,6 +2871,7 @@ function projectEntry(group, home = false) {
   return withActions(control, row, true);
 }
 // --- On-demand history ---
+let searchEnabled = false;
 let historyEnabled = false,
   historyTitles = false,
   historyConnect = false,
@@ -2727,6 +2915,7 @@ function closeHistory() {
   historySheet.close();
   if (catalog && !$('directory').hidden) drawDirectory();
   content.replaceChildren();
+  discardStaleMedia();
   bottom.replaceChildren();
   $('historyBack').onclick = null;
   $('historyTitle').textContent =
@@ -2745,6 +2934,7 @@ function sheet(title, sub, back) {
   $('historyError').hidden = true;
   content.replaceChildren();
   bottom.replaceChildren();
+  discardStaleMedia();
   if (!historySheet.open) historySheet.showModal();
   $('historyClose').focus({ preventScroll: true });
   historySheet.scrollTop = 0;
@@ -3144,6 +3334,7 @@ function confirmRetry(item) {
   content.append(
     permissionBadge(item),
     element('div', 'user-message', step.text),
+    ...(step.model ? [note('沿用上次选择 ' + modelLabel(step.model, step.effort))] : []),
     note(inherit
       ? '将原消息发到同一对话。Codex 可按电脑授权修改文件或执行命令。'
       : '将原消息发到同一对话，按只读权限执行。', 'desktop'),
@@ -3176,6 +3367,7 @@ function confirmRetry(item) {
           id: crypto.randomUUID(),
           retry_of: step.id,
           text: step.text,
+          ...(step.model ? { model: step.model, effort: step.effort } : {}),
           ...(inherit ? { permission_mode: 'inherit' } : {}),
         };
     sending.add(key);
@@ -3745,7 +3937,7 @@ function chooseTurns(row, back) {
   update();
   load();
 }
-function confirmErase(row, mode, back, ids) {
+async function confirmErase(row, mode, back, ids) {
   const desc = {
     delete: ['删除对话', '将删除此对话的云端消息、归档、历史缓存、名称和置顶。', ''],
     all: ['清空云端记录', '移除此对话的所有云端消息，保留对话入口。', byteSize(row.bytes)],
@@ -3768,6 +3960,9 @@ function confirmErase(row, mode, back, ids) {
     alert,
     note('同一账户的其他设备也会生效。电脑原始记录不受影响，仍可读取时可手动重新同步。', 'desktop'),
   );
+  const copies = searchEnabled && ['delete', 'all'].includes(mode)
+    ? await favoriteChoice(row, false, id) : null;
+  if (sheetID !== id) return;
   const cancel = button('取消', '', back);
   bottom.append(cancel);
   const auth = token;
@@ -3786,6 +3981,7 @@ function confirmErase(row, mode, back, ids) {
           ...scopeOf(row),
           ...(row.erase_revision ? { revision: row.erase_revision } : {}),
           mode,
+          ...(copies?.checked ? { favorite_revision: copies.value } : {}),
           ...(ids ? { ids } : {}),
         });
         if (auth !== token || id !== sheetID) return;
@@ -3851,11 +4047,14 @@ function restoreWork() {
   workStore = newDraftStore.slice('agentnote.new.'.length);
   cacheStore = savedLogin('sessionStorage') === token ? 'sessionStorage' : 'localStorage';
   localWork((work) => {
-    for (const { key, text, id } of work.drafts) {
+    for (const { key, text, id, model, effort } of work.drafts) {
       if (typeof key !== 'string' || !/^(continue|steer):\[/.test(key) || !safeDraft(text)) continue;
       drafts.set(key, text);
+      if (key.startsWith('continue:') && typeof model === 'string' &&
+          /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(model) && (!effort || Object.hasOwn(effortLabels, effort)))
+        modelChoices.set(key, { model, effort });
       if (typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id))
-        retryIds.set(key, { id, text: text.trim() });
+        retryIds.set(key, { id, text: text.trim(), ...modelChoices.get(key) });
     }
     for (const row of work.positions)
       if (typeof row.id === 'string' && Number.isFinite(row.y)) positions.set(row.id, row);
@@ -3867,8 +4066,10 @@ function persistDraft(key) {
   localWork((work) => {
     work.drafts = work.drafts.filter((d) => d.key !== key).slice(-31);
     if (text && safeDraft(text) && safeDraft(key)) {
-      const id = pending?.text === text.trim() && !pending.retry_of ? pending.id : undefined;
-      work.drafts.push({ key, text, id, at: Date.now() });
+      const choice = modelChoices.get(key);
+      const id = pending?.text === text.trim() && !pending.retry_of && sameChoice(pending, choice)
+        ? pending.id : undefined;
+      work.drafts.push({ key, text, id, ...choice, at: Date.now() });
     }
   });
 }
@@ -4006,50 +4207,10 @@ function composeNew(row) {
   input.maxLength = 4000;
   input.rows = 5;
   input.value = saved?.text || '';
-  const choices = element('div', 'start-choices', '');
-  function select(label, id) {
-    const name = element('label', '', label);
-    const control = element('select', '', '');
-    control.id = id;
-    name.append(control);
-    choices.append(name);
-    return control;
-  }
-  const model = select('模型', 'startModel');
-  const effort = select('推理强度', 'startEffort');
   const models = grant.models || [];
-  model.add(new Option('电脑默认', ''));
-  for (const option of models) model.add(new Option(option.model, option.model));
-  model.value = saved?.model || '';
-  if (!model.value) model.selectedIndex = 0;
-  model.disabled = !models.length;
-  function updateEfforts(value) {
-    const labels = {
-      none: '无',
-      minimal: '最低',
-      low: '低',
-      medium: '中',
-      high: '高',
-      xhigh: '极高',
-    };
-    const levels = models.find((m) => m.model === model.value)?.efforts || [];
-    effort.replaceChildren(new Option('默认', ''));
-    for (const level of levels) effort.add(new Option(labels[level] || level, level));
-    effort.value = levels.includes(value) ? value : '';
-    effort.disabled = !levels.length;
-  }
-  updateEfforts(saved?.effort);
-  // Even when only the computer default remains, selecting it must be explicit.
-  let reselect = null;
-  if (saved?.model && model.value !== saved.model) reselect = model;
-  else if (saved?.effort && effort.value !== saved.effort) reselect = effort;
-  if (reselect) {
-    const placeholder = new Option('请重新选择', '-', false, true);
-    placeholder.disabled = true;
-    reselect.add(placeholder);
-    reselect.disabled = false;
-    fail('可用模型或推理强度已变化，请重新选择后发送。');
-  }
+  const { choices, model, effort, updateEfforts, restore } = modelControls('start', models);
+  let reselect = restore(saved);
+  if (reselect) fail('可用模型或推理强度已变化，请重新选择后发送。');
   const inherit = permissionMode(grant) === 'inherit';
   const write = grant.access === 'workspace';
   const info = element('div', 'row start-access', '');
@@ -4246,6 +4407,12 @@ function manage(row, project) {
         : '已暂停。开启后只同步新回合，不补传之前的输入。';
   }
   historyMenu(row, project);
+  if (searchEnabled && !project && row.project) {
+    const menu = $('historyActions');
+    menu.hidden = false;
+    const back = () => { closeHistory(); manage(row, false); };
+    menu.prepend(toolRow('搜索本对话', 'search', () => openSearch({ row, back })));
+  }
   if (inboxActions && row.project && (project || row.erase_revision)) {
     const back = () => {
       closeHistory();
@@ -4466,7 +4633,7 @@ function drawDirectory() {
   if (!rows.length && !(home && !query && devices.size)) {
     $('dirEmpty').hidden = false;
     $('dirEmpty').textContent = query
-      ? '没有匹配的对话。'
+      ? searchEnabled ? '目录中没有匹配项。试试「全文搜索」。' : '没有匹配的对话。'
       : local
         ? '这里还没有对话。'
         : '这里还没有对话。在电脑上启用项目同步后，新回复会出现在这里。普通通知和提问可在通知中心查看。';
@@ -4507,6 +4674,275 @@ function drawDirectory() {
   }
   tickBridges();
 }
+// Search only on submission. Keep keywords and synchronized excerpts out of
+// URLs, local storage, and the directory cache.
+function markedText(tag, value, query) {
+  const node = element(tag, '', '');
+  const index = query ? value.toLowerCase().indexOf(query.toLowerCase()) : -1;
+  if (index < 0) node.textContent = value;
+  else node.append(value.slice(0, index), element('mark', '', value.slice(index, index + query.length)),
+    value.slice(index + query.length));
+  return node;
+}
+
+function openSearch({ favorites = false, row, query = '', back, scope = {} } = {}) {
+  const view = sheet(favorites ? '我的收藏' : row ? '搜索本对话' : '全文搜索',
+    favorites ? '按标题、备注或回答内容查找' : row ? topic(row) : '搜索已同步的对话标题、提问和回答', back);
+  const form = element('form', 'text-search', '');
+  const input = element('input', '', '');
+  input.type = 'search';
+  input.maxLength = 96;
+  input.value = query;
+  input.autocomplete = 'off';
+  input.placeholder = favorites ? '搜索收藏' : '输入关键词';
+  input.setAttribute('aria-label', input.placeholder);
+  const submit = element('button', 'solid', '搜索');
+  submit.type = 'submit';
+  form.append(input, submit);
+  const filters = element('div', 'text-filters', '');
+  function choices(label, entries) {
+    const select = element('select', '', '');
+    select.setAttribute('aria-label', label);
+    select.add(new Option(label, ''));
+    for (const [value, text] of entries) select.add(new Option(text, value));
+    filters.append(select);
+    return select;
+  }
+  let devices, projects, days;
+  if (!favorites) {
+    if (!row) {
+      const rows = catalog || [];
+      devices = choices('全部设备', new Map(rows.map((r) => [deviceId(r), deviceTitle(r)])));
+      projects = choices('全部项目', []);
+      const resetProjects = () => {
+        projects.length = 1;
+        const names = rows.filter((r) => !devices.value || deviceId(r) === devices.value)
+          .map((r) => r.project).filter(Boolean);
+        for (const name of new Set(names)) projects.add(new Option(name, name));
+      };
+      devices.onchange = resetProjects;
+      if (scope.device) devices.value = deviceId(scope);
+      resetProjects();
+      if (scope.project) projects.value = scope.project;
+    }
+    days = choices('全部时间', [[1, '近 24 小时'], [7, '近 7 天'], [30, '近 30 天']]);
+    form.append(filters);
+  }
+  const results = element('div', 'text-results', '');
+  const state = element('p', 'text-state', '');
+  state.setAttribute('role', 'status');
+  content.append(form, results, state);
+  let generation = 0;
+  const more = button('加载更多', '', () => run(results.childElementCount));
+  async function run(offset = 0) {
+    const keyword = input.value.trim();
+    const attempt = ++generation;
+    $('historyError').hidden = more.hidden = true;
+    if (!offset) results.replaceChildren();
+    if (!favorites && !keyword) {
+      state.textContent = '请输入搜索内容。';
+      return;
+    }
+    const filter = row ? scopeOf(row) : {};
+    if (devices?.value) {
+      const [device, source] = JSON.parse(devices.value);
+      filter.device = device;
+      if (source) filter.source = source;
+    }
+    if (projects?.value) filter.project = projects.value;
+    if (days?.value) filter.days = Number(days.value);
+    state.textContent = '正在查找…';
+    try {
+      const page = await api('preferences', {
+        action: favorites ? 'list_favorites' : 'find_text', query: keyword, offset, ...filter,
+      });
+      if (view !== sheetID || generation !== attempt) return;
+      const kinds = { title: '标题', answer: '回答', desktop: '电脑提问', phone: '手机提问', favorite: '收藏' };
+      for (const item of page.items) {
+        const hit = button('', 'text-hit', () => favorites
+          ? favoriteDetails(item.id, () => openSearch({ favorites, query: keyword }))
+          : locateText(item, keyword));
+        hit.dataset.kind = item.kind;
+        hit.append(markedText('b', item.title, keyword), markedText('span', item.preview, keyword),
+          element('small', '', [kinds[item.kind], projectPath(item), stamp(item.created_at)].join(' · ')));
+        results.append(hit);
+      }
+      more.hidden = !page.more;
+      state.textContent = results.childElementCount
+        ? (page.more ? '已显示 ' : '共 ') + results.childElementCount + ' 条'
+        : favorites && !keyword ? '暂无收藏。在回答下方点「收藏」，即可在这里查看。' : '没有找到匹配的内容。';
+    } catch (e) {
+      if (generation !== attempt || view !== sheetID) return;
+      state.textContent = '';
+      more.hidden = !offset;
+      report(view, e);
+    }
+  }
+  content.append(more);
+  more.hidden = true;
+  form.onsubmit = (event) => { event.preventDefault(); run(); };
+  form.oninput = () => {
+    generation++;
+    state.textContent = '';
+    results.replaceChildren();
+    more.hidden = true;
+    if (favorites && !input.value) run();
+  };
+  filters.onchange = () => { if (input.value.trim()) run(); };
+  if (favorites || query) run();
+  else input.focus();
+}
+
+async function locateText(hit, query = '') {
+  closeHistory();
+  const pending = activeChat(hit) ? null : openThread(hit, true, false);
+  const current = thread;
+  if (pending) await pending;
+  if (thread !== current || hit.kind === 'title') return;
+  while (!nodes.has(hit.id) && current.hasMore && items.length && !$('older').disabled) {
+    const cursor = items.at(-1).id;
+    await $('older').onclick();
+    if (thread !== current) return;
+    if (items.at(-1)?.id === cursor) break;
+  }
+  requestAnimationFrame(() => {
+    if (thread !== current) return;
+    const turn = nodes.get(hit.id)?.el;
+    const selector = hit.kind === 'phone' ? '[data-job="' + CSS.escape(hit.target) + '"]'
+      : hit.kind === 'desktop' ? '.desktop-prompt' : '.agent-text';
+    const target = turn?.querySelector(selector);
+    if (!target) return show('找不到原文，记录可能已更新或清理。');
+    if (target.offsetHeight > window.innerHeight / 2) {
+      const y = target.getBoundingClientRect().top - $('threadBar').offsetHeight - 16;
+      window.scrollBy(0, y);
+    } else target.scrollIntoView({ block: 'center' });
+    target.classList.add('located-text');
+    setTimeout(() => target.classList.remove('located-text'), 3200);
+    if (!query) return;
+    // Leave Markdown, math and media nodes untouched, including copy controls.
+    const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const start = node.data.toLowerCase().indexOf(query.toLowerCase());
+      if (start === -1 || start + query.length > node.length) continue;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, start + query.length);
+      const rect = range.getBoundingClientRect();
+      if (!rect.height) continue;
+      window.scrollBy(0, rect.top - window.innerHeight / 2);
+      if (CSS.highlights && window.Highlight) {
+        const match = new Highlight(range);
+        CSS.highlights.set('found', match);
+        setTimeout(() => { if (CSS.highlights.get('found') === match) CSS.highlights.delete('found'); }, 5000);
+      }
+      break;
+    }
+  });
+}
+
+function updateFavorite(id, saved) {
+  // Older cached pages may be outside the next incremental refresh.
+  const item = items.find((item) => item.id === id);
+  if (item && thread?.chat) {
+    item.favorite = saved;
+    drawChat();
+  }
+  sync();
+}
+function editFavorite(item, back) {
+  const editing = !!item.revision;
+  const view = sheet(editing ? '编辑收藏' : '收藏回答', projectPath(item), back);
+  function field(tag, label, max, value) {
+    const box = element('label', 'favorite-field', label);
+    const input = element(tag, '', '');
+    input.maxLength = max;
+    input.value = value;
+    box.append(input);
+    content.append(box);
+    return input;
+  }
+  const firstLine = snippet(item.full_text.trim().split('\n', 1)[0]);
+  const title = field('input', '标题', 80, editing ? item.title : Array.from(firstLine).slice(0, 48).join('') || '收藏回答');
+  const memo = field('textarea', '备注（选填）', 1000, item.note || '');
+  if (!editing) content.append(note((item.truncated ? '此回答已截断。' : '') +
+    '已同步的回答文字将独立保存在云端，直到你删除收藏。图片和 PDF 仅保留引用。', 'bookmark'));
+  const save = primary('保存', async () => {
+    if (save.disabled || !title.value.trim()) return title.focus();
+    save.disabled = true;
+    try {
+      await api('preferences', {
+        action: editing ? 'edit_favorite' : 'add_favorite', id: item.id,
+        title: title.value, note: memo.value, revision: item.revision,
+      });
+      if (view !== sheetID) return;
+      if (editing) return back();
+      closeHistory();
+      updateFavorite(item.id, true);
+      show('已保存到我的收藏。');
+    } catch (e) {
+      report(view, e);
+    } finally {
+      save.disabled = false;
+    }
+  });
+}
+async function favoriteDetails(id, back) {
+  const view = sheet('收藏详情', '正在加载…', back);
+  try {
+    const item = await api('preferences', { action: 'favorite_detail', id });
+    if (view !== sheetID) return;
+    $('historyScope').textContent = projectPath(item) + ' · 收藏于 ' + stamp(item.saved_at);
+    const reopen = () => favoriteDetails(id, back);
+    const remove = button('取消收藏', 'plain warn-row', async () => {
+      if (!confirm('删除这条收藏和备注？原对话不受影响。')) return;
+      remove.disabled = true;
+      try {
+        await api('preferences', { action: 'remove_favorite', id, revision: item.revision });
+        if (view !== sheetID) return;
+        if (back) back();
+        else closeHistory();
+        updateFavorite(id, false);
+      } catch (e) {
+        report(view, e);
+      } finally {
+        remove.disabled = false;
+      }
+    });
+    const actions = element('div', 'row favorite-actions', '');
+    actions.append(copyControl(item.full_text, '复制回答'), button('编辑', 'plain', () => editFavorite(item, reopen)), remove);
+    content.append(element('h3', '', item.title), actions);
+    if (item.note) content.append(element('p', 'favorite-memo', item.note));
+    if (item.truncated) content.append(note('收藏时原文已截断。'));
+    const body = element('div', 'agent-text saved-answer', '');
+    body.append(markdown(item.full_text, { ...item, category: 'stop' }));
+    content.append(body);
+    if (item.linked) primary('回到原文', () => locateText(item));
+    else content.append(note('原文已清理，仍可查看收藏的回答文字。', 'bookmark'));
+  } catch (e) {
+    report(view, e);
+  }
+}
+
+async function favoriteChoice(row, project, view) {
+  const { device, source } = row;
+  try {
+    const copies = await api('preferences', { action: 'review_favorites', device, source,
+      project: row.project, session: project ? undefined : row.session });
+    if (sheetID !== view || !copies.count) return;
+    const choice = element('label', 'favorite-choice', '');
+    const box = element('input', '', '');
+    box.type = 'checkbox';
+    box.value = copies.revision;
+    choice.append(box, '同时删除' + (project ? '项目' : '对话') + '中的 ' + copies.count + ' 条收藏');
+    content.append(choice);
+    return box;
+  } catch (e) {
+    if (view !== sheetID) return;
+    if (e.status === 401) return report(view, e);
+    content.append(note('暂时无法核对收藏。已收藏的文字副本会保留。', 'bookmark'));
+  }
+}
+
 function hideSearch() {
   $('search').value = '';
   $('searchBar').hidden = true;
@@ -4532,6 +4968,16 @@ $('searchClose').onclick = () => {
   drawDirectory();
 };
 $('search').oninput = drawDirectory;
+$('openFavorites').onclick = () => openSearch({ favorites: true });
+$('searchText').onclick = () => {
+  const row = catalog?.find((r) => deviceId(r) === deviceKey);
+  const scope = row ? { device: row.device, source: row.source, project: projectKey } : {};
+  const query = Array.from($('search').value.trim()).slice(0, 96).join('');
+  openSearch({ query, scope });
+};
+$('search').onkeydown = (event) => {
+  if (searchEnabled && event.key === 'Enter' && !event.isComposing) $('searchText').click();
+};
 $('openDirectory').onclick = () => {
   if (directory) return navigate(null, null);
   forgetFocus();
@@ -4644,11 +5090,21 @@ function chatTurn(item, previousText) {
       if (item.truncated) text.append(element('p', 'warn', '内容已截断，完整回答请在原会话中查看。'));
     }
     block.append(header);
+    if (item.selected_model)
+      block.append(element('div', 'model-hint', '已选 ' + modelLabel(item.selected_model, item.selected_effort)));
     if (item.progress?.length) block.append(progressPanel(item.progress, false));
     block.append(text);
     const copy = copyControl(content, '复制回答');
     copy.prepend(icon('copy'));
     block.append(copy);
+    if (searchEnabled && item.full_text && item.session && item.project) {
+      const save = button(item.favorite ? '已收藏' : '收藏', 'plain answer-save',
+        () => item.favorite ? favoriteDetails(item.id) : editFavorite(item));
+      save.prepend(icon('bookmark'));
+      save.setAttribute('aria-pressed', String(!!item.favorite));
+      copy.classList.add('with-favorite');
+      block.append(save);
+    }
   } else if (!item.mobile_start) {
     const notice = element('aside', 'chat-notice', '');
     notice.append(icon('bell'), element('span', '', item.title + ' · ' + time));
@@ -4659,10 +5115,13 @@ function chatTurn(item, previousText) {
   }
   for (const { entry, steering } of followupEntries(item.followup)) {
     const user = element('div', 'user-message', '');
+    user.dataset.job = entry.id;
     if (steering) user.append(element('b', '', '补充说明'));
     user.append(element('div', '', entry.text));
     const state = entry.history_result_id ? 'stored' : entry.status;
     const line = element('div', 'user-status ' + state, stamp(entry.created_at));
+    if (entry.model && state !== 'completed')
+      line.append(document.createTextNode(' · ' + modelLabel(entry.model, entry.effort)));
     if (state === 'completed') line.append(icon('check'));
     else line.append(document.createTextNode(' · ' + receiptLabel(entry)));
     if (entry.error && !entry.history_result_id)
@@ -4719,6 +5178,7 @@ function chatComposer(latest) {
     latest && conversationKey(latest, steering),
     step?.status,
     !!allowed,
+    allowed && !steering && followupModels(latest),
   ]);
   if (composerSignature === next) return;
   composerSignature = next;
@@ -4825,12 +5285,15 @@ function drawChat(prepend = false) {
     current.info?.started_at,
     current.info?.approval_at,
     current.info?.approval_status,
+    current.info?.interrupt,
     current.info?.duration_seconds,
     task === 'disconnected' && current.info.last_heartbeat,
   ]);
   if (!$('threadTask').firstChild || current.timing !== timing) {
     current.timing = timing;
     $('threadTask').replaceChildren(taskBadge(current.info));
+    const stop = interruptControl(current.info);
+    if (stop) $('threadTask').append(stop);
   }
   const nearEnd = document.documentElement.scrollHeight - window.innerHeight - window.scrollY < 145;
   const latest = items.find((i) => i.category === 'stop' && !i.history);
@@ -4867,11 +5330,14 @@ function drawChat(prepend = false) {
     const signature = JSON.stringify([
       item.category,
       item.mobile_start,
+      item.favorite,
       item.connected,
       item.approval?.live ? { ...item.approval, expires_at: null } : item.approval,
       item.approval_handled,
       item.approval_kind,
       item.duration_seconds,
+      item.selected_model,
+      item.selected_effort,
       item.progress,
       item.history,
       visibleFollowup(item.followup),
@@ -5117,10 +5583,12 @@ function clearLogin() {
   historyConnect = false;
   historyEnabled = false;
   closeExtras();
+  searchEnabled = false;
+  $('openFavorites').hidden = $('searchText').hidden = true;
   projectKeys.clear();
   keyTransaction((store) => store.clear());
   token = '';
-  supportsDevicePush = false;
+  pushInventory = supportsDevicePush = false;
   resetPushFocus();
   taskClock = null;
   revision++;
@@ -5131,6 +5599,7 @@ function clearLogin() {
   expanded.clear();
   drafts.clear();
   retryIds.clear();
+  modelChoices.clear();
   sending.clear();
   inView.disconnect();
   seenInChat.disconnect();
@@ -5307,6 +5776,8 @@ async function sync(onConnected, automatic = false) {
       return true;
     }
     inboxActions = result.inbox_actions === true;
+    searchEnabled = result.supports_search === true;
+    $('openFavorites').hidden = $('searchText').hidden = !searchEnabled;
     mediaActions = result.media_actions === true;
     historyConnect = result.history_connect === true;
     if (thread?.chat) {
@@ -5322,6 +5793,10 @@ async function sync(onConnected, automatic = false) {
         const older = items
           .slice(previous + 1)
           .filter((i) => i.history || i.created_at > (result.cutoff || 0));
+        if (result.favorite_ids) {
+          const favorites = new Set(result.favorite_ids);
+          for (const item of older) item.favorite = favorites.has(item.id);
+        }
         result.items.push(...older);
         if (!older.length) thread.hasMore = result.has_more;
       } else thread.hasMore = result.has_more;
@@ -5344,6 +5819,8 @@ async function sync(onConnected, automatic = false) {
       $(id).hidden = !mobileEnabled;
     vapid = result.vapid_key;
     supportsDevicePush = result.supports_device_push === true;
+    pushInventory = result.supports_push_devices === true;
+    $('versions').hidden = !result.supports_versions;
     document.querySelector('footer').textContent =
       'AgentNote' + (result.version ? ' · v' + result.version : '');
     $('intro').hidden = true;
@@ -5705,11 +6182,42 @@ async function subscription() {
   return sw?.pushManager?.getSubscription();
 }
 let supportsDevicePush = false, pushSeq = 0, focusEndpoint = '';
+let pushInventory = false, lastLocalPush = null;
 function resetPushFocus() {
   pushSeq++;
   focusEndpoint = '';
-  $('deviceFocusRow').hidden = true;
+  lastLocalPush = null;
+  $('repairPush').hidden = $('deviceFocusRow').hidden = $('pushInventory').hidden = true;
   $('deviceFocus').setAttribute('aria-checked', 'false');
+  $('pushList').replaceChildren();
+}
+function pushPlatform() {
+  const ua = navigator.userAgent;
+  if (/iPhone|iPod/.test(ua)) return 'iPhone';
+  if (/iPad/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) return 'iPad';
+  if (/Android/.test(ua)) return 'Android';
+  if (/Windows/.test(ua)) return 'Windows';
+  if (/Macintosh/.test(ua)) return 'macOS';
+  return /Linux/.test(ua) ? 'Linux' : '浏览器';
+}
+function subscriptionData(sub) {
+  const { endpoint, keys } = sub.toJSON();
+  return { endpoint, keys: { auth: keys.auth, p256dh: keys.p256dh } };
+}
+function showPushDevices(data) {
+  const list = $('pushList');
+  for (const row of data.devices) {
+    const status = {
+      accepted: '推送服务已接收', auth: '推送服务拒绝认证', limited: '推送服务限流',
+      failed: '提交失败', unknown: '暂无投递记录',
+    }[row.status] || '未知';
+    const label = (row.current ? '本机 · ' : '') + row.platform + ' · ' + row.provider;
+    const detail = [row.name, row.focus ? '只提醒待处理' : '按分类提醒',
+      row.last_at && stamp(row.last_at), status].filter(Boolean).join(' · ');
+    list.append(deviceRow(label, detail));
+    if (row.current) lastLocalPush = row;
+  }
+  $('pushInventory').hidden = !list.children.length;
 }
 async function pushState() {
   let info = '此服务未启用 Web Push。打开通知中心可自动刷新。';
@@ -5718,33 +6226,61 @@ async function pushState() {
   const current = () => token && token === auth && seq === pushSeq;
   $('enable').hidden = $('disable').hidden = $('testPush').hidden = true;
   if (vapid && sw?.pushManager && 'Notification' in window) {
+    $('pushInfo').textContent = '正在核对本机订阅…';
     const active = await subscription();
     if (!current()) return;
-    $('enable').hidden = !!active;
-    $('disable').hidden = $('testPush').hidden = !active;
-    info = active
-      ? '本机已订阅。测试推送会忽略静音设置。'
-      : '开启推送后，即使通知中心未打开也可收到提醒。';
-    if (Notification.permission === 'denied') {
-      $('enable').hidden = $('testPush').hidden = true;
-      info = '请在系统或浏览器设置中允许通知，再打开此页面。';
-    } else if (active && supportsDevicePush) {
-      // Local subscription controls and test delivery work without this optional preference.
-      api('preferences', { action: 'device_push', endpoint: active.endpoint })
-        .then(({ focus }) => {
-          if (!current() || !supportsDevicePush || typeof focus !== 'boolean') return;
-          focusEndpoint = active.endpoint;
-          $('deviceFocus').setAttribute('aria-checked', String(focus));
-          $('deviceFocusRow').hidden = false;
-        })
-        .catch(() => {});
+    const allowed = Notification.permission === 'granted';
+    const denied = Notification.permission === 'denied';
+    $('enable').hidden = !!active || denied;
+    $('disable').hidden = !active;
+    $('testPush').hidden = !active || !allowed;
+    info = active ? '本机已订阅。测试推送会忽略静音设置。' : '开启推送后，即使通知中心未打开也可收到提醒。';
+    let focus;
+    try {
+      if (pushInventory) {
+        const data = await api('preferences', {
+          action: 'push_devices', platform: pushPlatform(), ...(active ? subscriptionData(active) : {}),
+        });
+        if (!current()) return;
+        showPushDevices(data);
+        const expired = active?.expirationTime && Number(active.expirationTime) <= Date.now();
+        if (active && (!data.registered || expired || !allowed)) {
+          info = !allowed ? '本机通知权限已变化，请重新授权。' :
+            expired ? '本机订阅已过期。' : '本机与云端的订阅不一致，暂时无法接收推送。';
+          $('repairPush').hidden = denied;
+          $('testPush').hidden = true;
+        } else if (active) {
+          focus = lastLocalPush?.focus;
+          if (lastLocalPush?.status === 'failed') info += ' 最近一次提交失败，请测试推送。';
+          if (lastLocalPush?.status === 'auth') info += ' 推送服务认证失败，请核对云端配置。';
+        }
+      } else if (active && supportsDevicePush) {
+        ({ focus } = await api('preferences', { action: 'device_push', endpoint: active.endpoint }));
+      }
+      if (!current()) return;
+      if (active && allowed && typeof focus === 'boolean') {
+        focusEndpoint = active.endpoint;
+        $('deviceFocus').setAttribute('aria-checked', String(focus));
+        $('deviceFocusRow').hidden = false;
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (active && (pushInventory || error.status === 404)) {
+        info = '浏览器保留着订阅，暂时无法核对云端记录。请重新检查。';
+        if (error.status === 404) {
+          info = '云端找不到本机订阅，请修复。';
+          $('repairPush').hidden = denied;
+          $('testPush').hidden = true;
+        }
+      }
     }
+    if (denied) info = '浏览器已阻止通知。请在网站权限和系统设置中允许通知，再打开此页面。';
   } else if (vapid && workerStatus === 'loading') info = '正在准备系统推送…';
   else if (vapid && workerStatus === 'failed')
     info = '推送服务不可用。请检查浏览器权限、HTTPS 证书和 /sw.js，再重新打开应用。';
   else if (vapid)
     info = '请使用支持推送的 HTTPS 浏览器。iPhone 和 iPad 需通过 Safari 添加到主屏幕后，从图标打开。';
-  $('pushInfo').textContent = info;
+  if (current()) $('pushInfo').textContent = info;
 }
 async function unsubscribe() {
   const sub = await subscription();
@@ -5781,10 +6317,22 @@ action('logout', async () => {
     clearLogin();
   }
 });
-action('enable', async () => {
+async function enablePush(repair) {
+  const auth = token;
+  const previousFocus = lastLocalPush?.focus;
   if ((await Notification.requestPermission()) !== 'granted') {
     show('未获通知权限，仍可打开通知中心查看消息。');
     return;
+  }
+  if (!auth || token !== auth) return;
+  if (repair) {
+    try {
+      await unsubscribe();
+    } catch (error) {
+      // A subscription from an earlier login may belong to another device.
+      if (error.status !== 404) throw error;
+    }
+    if (token !== auth) return;
   }
   const key = vapid.replace(/-/g, '+').replace(/_/g, '/');
   const bytes = Uint8Array.from(atob(key), (ch) => ch.charCodeAt(0));
@@ -5794,8 +6342,10 @@ action('enable', async () => {
   });
   try {
     // Send only the fields understood by older servers, even on WebKit.
-    const { endpoint, keys } = sub.toJSON();
-    await api('subscribe', { endpoint, keys: { auth: keys.auth, p256dh: keys.p256dh } });
+    if (!token || auth !== token) throw new Error('登录已变化');
+    const data = subscriptionData(sub);
+    if (pushInventory) data.platform = pushPlatform();
+    await api('subscribe', data);
   } catch (err) {
     try {
       await sub.unsubscribe();
@@ -5804,8 +6354,14 @@ action('enable', async () => {
     }
     throw err;
   }
-  show('推送已开启，请发送测试通知。');
-});
+  if (auth !== token) return;
+  if (repair && previousFocus) {
+    await api('preferences', { action: 'device_push', endpoint: sub.endpoint, focus: true });
+  }
+  show(repair ? '本机订阅已修复，请发送测试通知。' : '推送已开启，请发送测试通知。');
+}
+action('enable', () => enablePush(false));
+action('repairPush', () => enablePush(true));
 action('disable', async () => {
   await unsubscribe();
   show('推送已关闭');
@@ -5836,6 +6392,7 @@ action('deviceFocus', async () => {
 
 // Phone-only preferences. Server time anchors pauses even if this phone travels.
 const icons = {
+  bookmark: 'M6 3h12v18l-6-4-6 4z',
   sidebar: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M9 4v16',
   expand: 'M8 4H4v4M16 4h4v4M20 16v4h-4M8 20H4v-4',
   code: 'M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16',
@@ -5925,6 +6482,10 @@ function clearCode() {
 }
 function closeExtras() {
   checkSeq++;
+  versionSeq++;
+  $('versions').open = false;
+  $('versionRows').replaceChildren();
+  $('versionResult').textContent = '';
   $('diagnostics').open = false;
   $('checks').replaceChildren();
   $('checkPush').textContent = '';
@@ -5946,6 +6507,63 @@ function deviceRow(title, description) {
 }
 // Read a snapshot on demand. Do not change the open chat, preferences or any
 // approval, and never infer the local project's grants from its notification mode.
+let versionSeq = 0;
+function versionOrder(a, b) {
+  const left = a.split('.').map(Number), right = b.split('.').map(Number);
+  return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
+}
+async function versions(check) {
+  const seq = ++versionSeq, auth = token;
+  const current = () => seq === versionSeq && token === auth && $('versions').open;
+  const rows = $('versionRows'), result = $('versionResult'), commands = $('updateCommands');
+  $('stableCheck').disabled = true;
+  if (!check) rows.textContent = '正在读取版本…';
+  result.textContent = check ? '正在查询稳定版…' : '';
+  commands.replaceChildren();
+  try {
+    const data = await api('inbox?catalog=1');
+    if (!current()) return;
+    const nodes = data.bridges || [];
+    rows.replaceChildren(deviceRow('云端服务', 'v' + data.version));
+    if (!nodes.length) rows.append(deviceRow('电脑端', '没有最近上报的桥接，请在电脑上查看版本。'));
+    for (const item of nodes) {
+      const version = item.version;
+      const status = !version ? '未上报版本，请在电脑上检查' :
+        'v' + version + (version === data.version ? ' · 与云端一致' : ' · 与云端版本不同');
+      rows.append(deviceRow(item.source + ' · ' + item.node, (item.online ? '在线 · ' : '上次上报 · ') + status));
+    }
+    const command = (label, cmd) => {
+      const row = deviceRow(label, cmd);
+      row.append(copyControl(cmd));
+      commands.append(row);
+    };
+    if (nodes.some(n => n.version && versionOrder(n.version, '0.9.9') >= 0))
+      command('电脑端 · v0.9.9 起', 'anc update');
+    if (!nodes.length || nodes.some(n => !n.version || versionOrder(n.version, '0.9.9') < 0))
+      command('电脑端 · 通用命令', '~/.local/bin/agentnote-client update');
+    command('云端服务', 'sudo /usr/local/bin/agentnote update');
+    if (!check) return;
+    const { stable } = await api('preferences', { action: 'check_version' });
+    if (!current()) return;
+    const older = nodes.filter(n => n.version && versionOrder(stable, n.version) > 0).length;
+    const cloud = versionOrder(stable, data.version);
+    result.textContent = '稳定版 v' + stable + ' · ' +
+      (cloud > 0 ? '云端可更新' : cloud < 0 ? '云端版本更高' : '云端已是稳定版') +
+      (older ? ' · ' + older + ' 个电脑节点可更新' : '');
+  } catch {
+    if (!current()) return;
+    if (!commands.children.length) rows.textContent = '暂时无法获取本机版本。';
+    result.textContent = '暂时无法查询，请稍后重试或查看版本记录。';
+  } finally {
+    if (current()) $('stableCheck').disabled = false;
+  }
+}
+$('versions').ontoggle = () => {
+  if ($('versions').open && token) versions(false);
+  else versionSeq++;
+};
+$('stableCheck').onclick = () => versions(true);
+
 let checkSeq = 0;
 async function diagnose() {
   const seq = ++checkSeq, auth = token;
@@ -5979,12 +6597,15 @@ async function diagnose() {
       const setting = '默认' + modes[base.levels.permission];
       checks.append(deviceRow('权限申请提醒', [setting, muted(base), '另受项目规则影响'].filter(Boolean).join(' · ')));
     }
-    const last = data.approval_delivery;
+    const last = pushInventory
+      ? lastLocalPush?.category === 'permission' && { at: lastLocalPush.last_at, status: lastLocalPush.status }
+      : data.approval_delivery;
     if (last) {
       const status = { accepted: '推送服务已接收，请在本机确认送达', failed: '提交失败，请测试本机推送', unavailable: '推送不可用' };
       checks.append(deviceRow('本机最近一次审批推送', stamp(last.at) + ' · ' + (status[last.status] || '状态未知')));
     }
     $('checkPush').textContent = $('pushInfo').textContent;
+    if (!$('repairPush').hidden) checks.append(deviceRow('订阅需修复', '点「查看本机推送」前往修复。'));
   } catch (e) {
     if (!current()) return;
     if (e.status === 401) return clearLogin();

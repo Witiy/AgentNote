@@ -18,8 +18,14 @@
 
 ```bash
 CHROMIUM_PATH=/path/to/chromium python -IB tests/native_smoke.py quick
-# 可将 quick 改为 long、double 或 prefix
+# 还可测试 long、double、prefix、model、stop
 ```
+
+## v0.9.9 专项
+
+- `model` 复用电脑发起的原会话，通过真实网页提交不同模型和高推理强度。核对同一个 thread、首轮上下文、第二轮请求以及电脑第三轮沿用的选项。模型服务由本机回环模拟，不需要真实账号或额度。
+- `stop` 在真实 Codex 原生审批等待时，从手机对话中断手机追问，再从任务列表中断同一对话下一轮电脑发起的任务。逐轮核对实际 turnId 和 interrupted 回执。
+- `python -IB tests/edge_smoke.py` 自动寻找 Microsoft Edge，也可指定 `EDGE_PATH`。没有时改用 Chromium。网页和 Service Worker 使用本机真实服务，模拟浏览器授权、WNS 订阅及系统通知托盘。另用 `test_edge_push.py` 核对加密 Web Push 请求、错误和过期。实际 Windows 通知仍需单机验收。
 
 ## 可选检查和边界
 

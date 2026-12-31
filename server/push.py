@@ -10,7 +10,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from pywebpush import WebPushException, webpush
 
 ALLOWED = re.compile(
-    r"https://(?:(?:[a-z0-9-]+\.)+push\.apple\.com|fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com)"
+    r"https://(?:(?:[a-z0-9-]+\.)+push\.apple\.com|fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com"
+    r"|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.notify\.windows\.com)"
     r"/[a-zA-Z0-9%_.:/?&=+~-]+"
 )
 
@@ -171,6 +172,31 @@ def decode(text):
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
+def provider(endpoint):
+    host = endpoint.split("/", 3)[2] if endpoint.startswith("https://") else ""
+    if host.endswith(".notify.windows.com"):
+        return "Microsoft WNS"
+    if host.endswith(".push.apple.com"):
+        return "Apple"
+    if host == "fcm.googleapis.com":
+        return "Google FCM"
+    if host == "updates.push.services.mozilla.com":
+        return "Mozilla"
+    return "Web Push"
+
+
+def delivery_status(code):
+    if not code:
+        return "unknown"
+    if code in (200, 201, 202):
+        return "accepted"
+    if code in (401, 403):
+        return "auth"
+    if code == 429:
+        return "limited"
+    return "failed"
+
+
 def valid(sub):
     try:
         if not ALLOWED.fullmatch(sub["endpoint"]):
@@ -199,7 +225,7 @@ def deliver(sub, email, kind, mid, ttl=300, preview=None):
         "notify": "有一条新通知",
         "test": "测试通知已送达",
         "stop": "Codex 有新回复，点开查看结果",
-        "permission": "Codex 有权限请求，请到终端查看",
+        "permission": "Codex 有权限申请，点开核对",
         "progress": "有新的进度更新",
         "error": "有一项异常需要关注",
     }[kind]

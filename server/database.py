@@ -33,6 +33,11 @@ CREATE TABLE IF NOT EXISTS an_codes (
     role TEXT NOT NULL, expires_at INTEGER NOT NULL, invite INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS an_endpoints (
     endpoint TEXT PRIMARY KEY, uid TEXT NOT NULL, device TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS an_push_info (
+    endpoint TEXT PRIMARY KEY, platform TEXT NOT NULL, last_at INTEGER, code INTEGER, category TEXT);
+CREATE TRIGGER IF NOT EXISTS push_info_cleanup AFTER DELETE ON an_endpoints BEGIN
+    DELETE FROM an_push_info WHERE endpoint=OLD.endpoint;
+END;
 CREATE TABLE IF NOT EXISTS an_push_focus (endpoint TEXT PRIMARY KEY);
 CREATE TRIGGER IF NOT EXISTS focus_cleanup AFTER DELETE ON an_endpoints BEGIN
     DELETE FROM an_push_focus WHERE endpoint=OLD.endpoint;
