@@ -8,8 +8,8 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.9.6" />
-    <script src="/api/version?web=app.js&amp;v=0.9.6" defer></script>
+    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.9.7" />
+    <script src="/api/version?web=app.js&amp;v=0.9.7" defer></script>
   </head>
   <body>
     <main>
@@ -49,17 +49,64 @@
           <button id="continueLogin" type="button" class="solid">已保存，进入对话</button>
         </section>
         <p class="tip">
-          在 iPhone 的 Safari 里轻点「分享」→「添加到主屏幕」。从主屏幕打开并登录即可设置推送。
+          在 iPhone 或 iPad 的 Safari 里轻点「分享」→「添加到主屏幕」。从主屏幕打开并登录即可设置推送。
         </p>
       </section>
       <section id="inbox" hidden>
-        <header id="appTop">
-          <div class="brand"><img src="/icon.svg" alt="" width="32" height="32" />AgentNote</div>
-          <button id="openInbox" hidden aria-label="通知中心">
-            <span data-icon="bell"></span><span id="inboxCount" hidden></span>
-          </button>
-          <button id="settings" aria-controls="panel"><span data-icon="sliders"></span>设置</button>
-        </header>
+        <div id="sidebar">
+          <header id="appTop">
+            <div class="brand"><img src="/icon.svg" alt="" width="32" height="32" />AgentNote</div>
+            <button id="toggleDirectory" class="plain" aria-controls="directory" aria-expanded="true" hidden>
+              <span data-icon="sidebar"></span>
+            </button>
+            <button id="openInbox" hidden aria-label="通知中心">
+              <span data-icon="bell"></span><span class="inbox-label">通知中心</span><span id="inboxCount" hidden></span>
+            </button>
+            <button id="settings" aria-label="设置" aria-controls="panel"><span data-icon="sliders"></span><span>设置</span></button>
+          </header>
+          <section id="directory" aria-label="对话目录" hidden>
+            <div id="dirPath" hidden>
+              <button type="button" class="plain" id="dirBack"><span data-icon="prev"></span>返回</button>
+              <span id="dirParent"></span>
+            </div>
+            <div class="row" id="dirHeading">
+              <h1 id="dirTitle">对话</h1>
+              <button id="dirRefresh" class="plain" aria-label="刷新目录"><span data-icon="refresh"></span></button>
+              <button id="searchToggle" class="plain" aria-label="搜索对话" aria-expanded="false"><span data-icon="search"></span></button>
+            </div>
+            <p id="bridgeNodes" hidden></p>
+            <div id="searchBar" hidden>
+              <input type="search" id="search" autocomplete="off" placeholder="搜索设备、项目或对话" aria-label="搜索设备、项目或对话" />
+              <button id="searchClose" class="plain">取消</button>
+            </div>
+            <section id="running" class="home-section" hidden>
+              <h2>运行中</h2>
+              <div id="runningRows" class="dir-list"></div>
+            </section>
+            <section id="pinned" class="home-section" hidden>
+              <h2>已置顶</h2>
+              <div id="pinnedRows" class="dir-list"></div>
+            </section>
+            <section id="devices" class="home-section" hidden>
+              <h2>设备</h2>
+              <div id="deviceRows" class="dir-list"></div>
+            </section>
+            <div id="projectRows" class="dir-list"></div>
+            <button type="button" id="newChat" class="solid" hidden>
+              <span data-icon="plus"></span><span id="newLabel">新建对话</span>
+            </button>
+            <button type="button" id="findLocal" hidden>
+              <span data-icon="desktop"></span>查找电脑端对话<span data-icon="next"></span>
+            </button>
+            <div id="sessionRows" class="dir-list"></div>
+            <section id="recent" class="home-section" hidden>
+              <h2>最近对话</h2>
+              <div id="recentRows" class="dir-list"></div>
+            </section>
+            <p id="dirEmpty" hidden></p>
+          </section>
+          <p id="dirOffline" role="status" hidden>目录未更新，请刷新重试。</p>
+        </div>
         <button id="openDirectory" class="plain" hidden><span data-icon="prev"></span>返回对话</button>
         <div id="inboxHeading" class="row">
           <h1>通知中心</h1>
@@ -72,47 +119,6 @@
         <button id="quickState" hidden aria-controls="panel">
           <span data-icon="bell"></span><span id="effective"></span><span data-icon="next"></span>
         </button>
-        <section id="directory" aria-label="对话目录" hidden>
-          <div id="dirPath" hidden>
-            <button type="button" class="plain" id="dirBack"><span data-icon="prev"></span>返回</button>
-            <span id="dirParent"></span>
-          </div>
-          <div class="row" id="dirHeading">
-            <h1 id="dirTitle">对话</h1>
-            <button id="dirRefresh" class="plain" aria-label="刷新目录"><span data-icon="refresh"></span></button>
-            <button id="searchToggle" class="plain" aria-label="搜索对话" aria-expanded="false"><span data-icon="search"></span></button>
-          </div>
-          <p id="bridgeNodes" hidden></p>
-          <div id="searchBar" hidden>
-            <input type="search" id="search" autocomplete="off" placeholder="搜索设备、项目或对话" aria-label="搜索设备、项目或对话" />
-            <button id="searchClose" class="plain">取消</button>
-          </div>
-          <section id="running" class="home-section" hidden>
-            <h2>运行中</h2>
-            <div id="runningRows" class="dir-list"></div>
-          </section>
-          <section id="pinned" class="home-section" hidden>
-            <h2>已置顶</h2>
-            <div id="pinnedRows" class="dir-list"></div>
-          </section>
-          <section id="devices" class="home-section" hidden>
-            <h2>设备</h2>
-            <div id="deviceRows" class="dir-list"></div>
-          </section>
-          <div id="projectRows" class="dir-list"></div>
-          <button type="button" id="newChat" class="solid" hidden>
-            <span data-icon="plus"></span><span id="newLabel">新建对话</span>
-          </button>
-          <button type="button" id="findLocal" hidden>
-            <span data-icon="desktop"></span>查找电脑端对话<span data-icon="next"></span>
-          </button>
-          <div id="sessionRows" class="dir-list"></div>
-          <section id="recent" class="home-section" hidden>
-            <h2>最近对话</h2>
-            <div id="recentRows" class="dir-list"></div>
-          </section>
-          <p id="dirEmpty" hidden></p>
-        </section>
         <nav id="tabs" aria-label="消息筛选">
           <button id="notices" hidden aria-pressed="false">通知</button>
           <button id="pending" aria-pressed="false">待回复 <span id="count">0</span></button>

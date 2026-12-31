@@ -1781,6 +1781,7 @@ async function mark(item, changes, btn) {
       show(changes.archived ? '已移至归档' : '已移回通知中心');
       await sync();
     } else {
+      updateCatalogRead(item, changes.read);
       const current = items.find((x) => x.id === item.id);
       if (current) {
         current.read = changes.read;
@@ -2202,7 +2203,8 @@ async function confirmRemoval(row, kind, back = closeHistory) {
         saveNewDrafts();
       } else if (focused === row.id) forgetFocus();
       closeHistory();
-      const fresh = await sync();
+      const fresh = project && thread && sameProject(row, { ...thread, source: thread.origin })
+        ? await $('exitThread').onclick() : await sync();
       if (auth === token) show(fresh ? (project ? '项目已删除，电脑原件保留。' : '已从通知中心删除。') : '已删除，请刷新查看。');
     } catch (e) {
       report(id, e);
@@ -2385,8 +2387,8 @@ function bridgeText(el, text, state = '') {
   if (el.dataset.state !== state) el.dataset.state = state;
 }
 function tickBridges() {
-  if (!thread) {
-    if (!directory || !catalog) return;
+  if (!thread || splitView()) {
+    if (!catalog || (!directory && !splitView())) return;
     for (const label of $('deviceRows').querySelectorAll('.bridge-status')) {
       const rows = bridges.get(label.dataset.device);
       const live = rows?.some(bridgeOnline);
@@ -2395,7 +2397,7 @@ function tickBridges() {
     }
     const rows = bridges.get(deviceKey);
     bridgeText($('bridgeNodes'), rows ? rows.map(nodeLabel).join('\n') : '');
-    return;
+    if (!thread) return;
   }
   const row = thread.info;
   const rows = row && thread.bridges?.get(deviceId(row));
@@ -2491,8 +2493,8 @@ function tickTasks() {
   if (document.hidden || $('inbox').hidden) return;
   tickBridges();
   tickApprovals();
-  const root = thread?.chat ? $('threadTask') : directory && catalog ? $('directory') : null;
-  if (root) root.querySelectorAll('.task-status[data-task]').forEach(tickTask);
+  if (thread?.chat) $('threadTask').querySelectorAll('.task-status[data-task]').forEach(tickTask);
+  if (!$('directory').hidden) $('directory').querySelectorAll('.task-status[data-task]').forEach(tickTask);
 }
 // One local ticker for the visible view. Never re-render messages, the
 // directory or the composer on a tick, and leave network polling unchanged.
@@ -2602,7 +2604,7 @@ function closeHistory() {
   approvalReview = null;
   sheetID++;
   historySheet.close();
-  if (catalog && directory && !thread) drawDirectory();
+  if (catalog && !$('directory').hidden) drawDirectory();
   content.replaceChildren();
   bottom.replaceChildren();
   $('historyBack').onclick = null;
@@ -3623,7 +3625,7 @@ function confirmErase(row, mode, back, ids) {
         });
         if (auth !== token || id !== sheetID) return;
         if (!result.ok) throw new Error();
-        const current = thread?.chat && sameChat(row, { ...thread, source: thread.origin });
+        const current = activeChat(row);
         const inSettings = !$('panel').hidden;
         closeHistory();
         if (current && (mode === 'forget' || mode === 'delete')) await $('exitThread').onclick();
@@ -4090,8 +4092,19 @@ manager.onclick = (event) => {
 };
 $('threadMore').onclick = () => manage(thread?.info, false);
 
+// Keep the document as the chat scroll container, including on iPad Safari.
+// A short phone in landscape stays single-column.
+const wideView = matchMedia('(min-width: 740px) and (min-height: 500px), (min-width: 1024px)');
+const splitView = () => wideView.matches && catalog !== null;
+let collapsed = false;
+function activeChat(row) {
+  return thread?.chat && sameChat(row, { ...thread, source: thread.origin });
+}
 function sessionEntry(row, showPath) {
-  const node = button('', 'dir-entry session-row', () => openThread(row, true));
+  const node = button('', 'dir-entry session-row', () => {
+    if (!activeChat(row) || !thread.opened) openThread(row, true);
+  });
+  if (activeChat(row)) node.setAttribute('aria-current', 'page');
   const head = element('span', 'session-title', '');
   head.append(element('b', '', topic(row)), element('time', '', shortTime(row.created_at)));
   const preview = snippet(row.body);
@@ -4125,6 +4138,7 @@ function drawDirectory() {
   const senders = [...bridges.keys()].sort();
   const signature = JSON.stringify([
     catalog,
+    thread?.chat && [thread.device, thread.origin, thread.project, thread.session],
     deviceKey,
     projectKey,
     query,
@@ -4241,7 +4255,8 @@ function navigate(device, project) {
   projectKey = project;
   hideSearch();
   drawDirectory();
-  window.scrollTo(0, 0);
+  if (splitView()) $('directory').scrollTop = 0;
+  else window.scrollTo(0, 0);
 }
 $('dirBack').onclick = () => navigate(projectKey === null ? null : deviceKey, null);
 $('searchToggle').onclick = () => {
@@ -4267,20 +4282,44 @@ $('openInbox').onclick = () => {
   openFolder(false);
   window.scrollTo(0, 0);
 };
+$('toggleDirectory').onclick = () => {
+  collapsed = !collapsed;
+  layout();
+  if (!collapsed) refreshSidebar();
+};
+wideView.addEventListener('change', () => {
+  if (!token || !catalog) return;
+  if (thread?.chat) {
+    layout();
+    requestAnimationFrame(chatScroll);
+  } else render();
+  if (splitView()) refreshSidebar();
+});
 function layout() {
   const chat = !!thread?.chat;
-  const browsing = !thread && catalog !== null && directory;
+  const split = splitView();
+  const browsing = !split && !thread && catalog !== null && directory;
+  $('inbox').classList.toggle('split', split);
+  $('sidebar').classList.toggle('collapsed', split && collapsed);
+  const toggle = $('toggleDirectory');
+  toggle.hidden = !split;
+  toggle.title = collapsed ? '展开侧边栏' : '收起侧边栏';
+  toggle.setAttribute('aria-label', toggle.title);
+  toggle.setAttribute('aria-expanded', String(!collapsed));
   const list = !thread && !browsing;
   $('inbox').classList.toggle('browsing', browsing);
   $('inbox').classList.toggle('chatting', chat);
-  $('appTop').hidden = chat;
-  $('openInbox').hidden = !browsing;
-  $('openDirectory').hidden = !list || !catalog;
+  $('appTop').hidden = chat && !split;
+  $('openInbox').hidden = !split && !browsing;
+  $('openInbox').classList.toggle('selected', split && list);
+  $('openDirectory').hidden = split || !list || !catalog;
   $('notices').hidden = !catalog;
   $('inboxHeading').hidden = chat || browsing;
   $('readAll').hidden = !list || !inboxActions;
   $('readAll').title = archived ? '标记所有归档消息为已读' : '标记所有未归档消息为已读';
-  $('directory').hidden = !browsing;
+  $('directory').hidden = split ? collapsed : !browsing;
+  if (!split || collapsed) $('dirOffline').hidden = true;
+  if (split && !collapsed) drawDirectory();
   $('cards').hidden = browsing;
   $('threadBar').hidden = !thread;
   $('tabs').hidden = !list;
@@ -4656,7 +4695,7 @@ function isNotice(item) {
 function render() {
   layout();
   if (thread?.chat) return drawChat();
-  if (!thread && catalog && directory) {
+  if (!thread && catalog && directory && !splitView()) {
     $('empty').hidden = true;
     return drawDirectory();
   }
@@ -4782,6 +4821,11 @@ function clearLogin() {
   seenInChat.disconnect();
   hideSearch();
   deviceKey = projectKey = catalog = null;
+  sidebarRequest = null;
+  catalogUnread.clear();
+  collapsed = false;
+  $('dirOffline').hidden = true;
+  $('directory').scrollTop = 0;
   deviceAliases.clear();
   directory = true;
   composerSignature = directorySignature = '';
@@ -4828,13 +4872,72 @@ function clearLogin() {
   focused = '';
   history.replaceState(null, '', '/');
 }
+let sidebarRequest = null, lastCatalog = 0;
+function applyCatalog(result) {
+  lastCatalog = Date.now();
+  $('dirOffline').hidden = true;
+  bridges = groupBy(Array.isArray(result.bridges) ? result.bridges : [], deviceId);
+  catalog = Array.isArray(result.catalog) ? result.catalog : null;
+  historyProjects = result.history_projects || [];
+  historyTitles = result.history_titles === true;
+  createProjects = Array.isArray(result.create_projects) ? result.create_projects : [];
+  catalogUnread.clear();
+  for (const item of result.items)
+    if (item.status === 'pending' || item.read === false) catalogUnread.add(item.id);
+  showInboxCount();
+}
+// Mirror confirmed read receipts without fetching the full catalog for every
+// visible turn. Pending questions still count until they have been answered.
+const catalogUnread = new Set();
+function updateCatalogRead(item, read) {
+  if (!catalog || item.archived || item.status === 'pending' || catalogUnread.has(item.id) !== read)
+    return;
+  if (read) catalogUnread.delete(item.id);
+  else catalogUnread.add(item.id);
+  showInboxCount();
+  const row = item.session && catalog.find((entry) => sameChat(entry, item));
+  if (row) {
+    row.unread = Math.max(0, (row.unread || 0) + (read ? -1 : 1));
+    if (!$('directory').hidden) drawDirectory();
+  }
+}
+function showInboxCount() {
+  const count = catalogUnread.size;
+  $('openInbox').setAttribute('aria-label', count ? '通知中心，' + count + ' 条待处理或未读' : '通知中心');
+  $('inboxCount').textContent = count;
+  $('inboxCount').hidden = !count;
+}
+// Never replace open chat items, drafts or the current history cursor with a
+// directory response. A foreground catalog read or account change supersedes it.
+async function refreshSidebar(force = false) {
+  if (!splitView() || collapsed || (!thread && !archived) || $('inbox').hidden) return;
+  if (!force && (sidebarRequest || Date.now() - lastCatalog < 15000)) return;
+  const request = {};
+  sidebarRequest = request;
+  lastCatalog = Date.now();
+  try {
+    const result = await api('inbox?catalog=1');
+    if (sidebarRequest !== request || !splitView() || collapsed) return;
+    if (!Array.isArray(result.catalog)) throw new Error();
+    applyCatalog(result);
+    drawDirectory();
+  } catch (err) {
+    if (sidebarRequest !== request) return;
+    if (err.status === 401) clearLogin();
+    else if (splitView() && !collapsed) $('dirOffline').hidden = false;
+  } finally {
+    if (sidebarRequest === request) sidebarRequest = null;
+  }
+}
+
 let syncInFlight = 0;
-async function sync(onConnected) {
+async function sync(onConnected, automatic = false) {
   if (!token || exchangeBusy || !$('issued').hidden) return;
   if (syncInFlight && !$('intro').hidden) return;
   const key = ++revision;
   syncInFlight = key;
   try {
+    if (!thread && !archived) sidebarRequest = null;
     const query = thread?.chat
       ? chatQuery(thread)
       : thread
@@ -4867,20 +4970,11 @@ async function sync(onConnected) {
         if (!older.length) thread.hasMore = result.has_more;
       } else thread.hasMore = result.has_more;
     } else if (!thread && !archived) {
-      bridges = groupBy(Array.isArray(result.bridges) ? result.bridges : [], deviceId);
-      catalog = Array.isArray(result.catalog) ? result.catalog : null;
-      historyProjects = result.history_projects || [];
-      historyTitles = result.history_titles === true;
-      createProjects = Array.isArray(result.create_projects) ? result.create_projects : [];
+      sidebarRequest = null;
+      applyCatalog(result);
       if (await restoreNewDrafts(token, key)) return;
       if (location.hash) directory = false;
       if (!catalog) noticesOnly = false;
-      const count = result.items.filter(
-        (i) => i.status === 'pending' || i.read === false,
-      ).length;
-      $('openInbox').setAttribute('aria-label', count ? '通知中心，' + count + ' 条待处理或未读' : '通知中心');
-      $('inboxCount').textContent = count;
-      $('inboxCount').hidden = !count;
     }
     items = result.items;
     if (retryIds.size) for (const item of items) reconcileDrafts(item);
@@ -4950,6 +5044,7 @@ async function sync(onConnected) {
     }
     render();
     tickTasks();
+    refreshSidebar(!automatic);
     if (!base && $('panel').hidden && !loadingPrefs) loadPreferences(true);
     return true;
   } catch (err) {
@@ -5070,7 +5165,7 @@ function changeScope() {
   $('projectBar').hidden = true;
   $('clock').textContent = '同步中…';
   $('project').value = '';
-  return sync();
+  return sync(undefined, true);
 }
 function forgetFocus() {
   pushTarget = focused = '';
@@ -5104,7 +5199,7 @@ function openThread(item, fromDirectory = false) {
     origin: item.source,
     info,
     fromDirectory,
-    scrollY: window.scrollY,
+    scrollY: splitView() && fromDirectory ? 0 : window.scrollY,
     filter: $('project').value,
     chat: catalog !== null,
   };
@@ -5131,13 +5226,14 @@ $('exitThread').onclick = async () => {
   noticesOnly = old.notices;
   directory = old.fromDirectory;
   if (!directory) history.replaceState(null, '', '/#' + encodeURIComponent(old.source));
-  await changeScope();
+  const fresh = await changeScope();
   if (thread || !token) return;
-  if (directory) window.scrollTo(0, old.scrollY);
+  if (directory) window.scrollTo(0, splitView() ? 0 : old.scrollY);
   else if (old.filter) {
     $('project').value = old.filter;
     render();
   }
+  return fresh;
 };
 function openFolder(next, waiting = false, notices = false) {
   forgetFocus();
@@ -5151,7 +5247,11 @@ $('project').onchange = () => {
   forgetFocus();
   render();
 };
-$('dirRefresh').onclick = $('chatRefresh').onclick = $('refresh').onclick = async () => {
+$('dirRefresh').onclick = () => {
+  if (splitView() && (thread || archived)) return refreshSidebar(true);
+  return $('refresh').onclick();
+};
+$('chatRefresh').onclick = $('refresh').onclick = async () => {
   if (await sync()) {
     const action = thread?.chat && $('composer').querySelector('.recover-turn');
     show(action ? '已刷新云端记录。如需核对原回合，请点「' + action.textContent + '」。' : '已更新');
@@ -5180,7 +5280,7 @@ setInterval(() => {
     items.some((item) => liveStates.has(item.followup?.status));
   if (active || ++ticks >= 6) {
     ticks = 0;
-    sync();
+    sync(undefined, true);
   }
 }, 3000);
 
@@ -5240,7 +5340,7 @@ async function pushState() {
   else if (vapid && workerStatus === 'failed')
     info = '推送服务不可用。请检查浏览器权限、HTTPS 证书和 /sw.js，再重新打开应用。';
   else if (vapid)
-    info = '请使用支持推送的 HTTPS 浏览器。iPhone 需通过 Safari 添加到主屏幕后，从图标打开。';
+    info = '请使用支持推送的 HTTPS 浏览器。iPhone 和 iPad 需通过 Safari 添加到主屏幕后，从图标打开。';
   $('pushInfo').textContent = info;
 }
 async function unsubscribe() {
@@ -5319,6 +5419,7 @@ action('testPush', async () => {
 
 // Phone-only preferences. Server time anchors pauses even if this phone travels.
 const icons = {
+  sidebar: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M9 4v16',
   expand: 'M8 4H4v4M16 4h4v4M20 16v4h-4M8 20H4v-4',
   code: 'M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16',
   flow: 'M8 3h8v5H8zM3 16h7v5H3zM14 16h7v5h-7zM12 8v4M6.5 16v-4h11v4',

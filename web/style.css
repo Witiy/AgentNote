@@ -3259,3 +3259,215 @@ html.reading-media {
   border-radius: 3px;
   box-shadow: 0 0 0 100px #244e4230;
 }
+
+/* Wide workspace. The sidebar has its own scroller; chat, sticky tools and
+   attachments keep the same document coordinates as on the phone. */
+main:has(#inbox.split:not([hidden])) {
+  --rail: clamp(278px, 29vw, 354px);
+  --edge: max(20px, min(3.4vw, 48px));
+  max-width: none;
+  padding-left: calc(var(--rail) + env(safe-area-inset-left) + var(--edge));
+  padding-right: max(var(--edge), env(safe-area-inset-right));
+}
+main:has(#inbox.split #sidebar.collapsed) {
+  --rail: 68px;
+}
+#inbox.split {
+  max-width: 840px;
+  margin: auto;
+}
+.split #sidebar {
+  position: fixed;
+  z-index: 4;
+  inset: 0 auto 0 0;
+  width: calc(var(--rail) + env(safe-area-inset-left));
+  padding-left: env(safe-area-inset-left);
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid #d6e3db;
+  background: #edf3ef;
+}
+.split #appTop {
+  padding: max(14px, env(safe-area-inset-top)) 14px 12px;
+  margin: 0;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.split #settings,
+#toggleDirectory,
+.split #openInbox {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--green);
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  width: 44px;
+  padding: 0;
+}
+.split #settings span:last-child {
+  display: none;
+}
+.split #appTop button:hover,
+.split #appTop button:focus-visible {
+  background: #dceae2;
+}
+.split #openInbox {
+  order: 1;
+  justify-content: start;
+  width: 100%;
+  padding: 0 12px;
+  gap: 10px;
+  margin-top: 8px;
+}
+.split #openInbox.selected {
+  background: var(--green);
+  color: white;
+}
+.split #inboxCount {
+  margin-left: auto;
+  position: static;
+  box-shadow: none;
+}
+.split #openInbox.selected #inboxCount {
+  color: var(--green);
+  background: white;
+}
+.split .collapsed #appTop {
+  flex-direction: column;
+  padding-inline: 0;
+  border: none;
+}
+.split .collapsed #appTop .brand {
+  margin: 4px 0 12px;
+  font-size: 0;
+  gap: 0;
+}
+.split .collapsed #openInbox {
+  width: 44px;
+  justify-content: center;
+  padding: 0;
+}
+.split .collapsed #inboxCount {
+  position: absolute;
+  right: -5px;
+  top: -6px;
+  box-shadow: 0 0 0 2px #edf3ef;
+}
+.split .collapsed #openInbox.selected #inboxCount {
+  color: white;
+  background: #a84e15;
+}
+.inbox-label {
+  display: none;
+}
+.split #sidebar:not(.collapsed) .inbox-label {
+  display: inline;
+}
+.split #directory {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 12px max(32px, env(safe-area-inset-bottom));
+  scrollbar-width: thin;
+  scrollbar-color: #bbcfc5 transparent;
+}
+.split #dirHeading {
+  gap: 2px;
+  margin: 0 6px 6px;
+}
+.split #dirTitle {
+  font-size: 20px;
+}
+.split #dirPath {
+  margin: -6px 6px 0;
+}
+.split .dir-list {
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+.split .dir-item,
+.split .device-row,
+.split .dir-list > .session-row {
+  border: 0;
+  border-radius: 13px;
+  margin-bottom: 3px;
+  padding: 0 10px;
+}
+.split .dir-item:has([aria-current='page']),
+.split .dir-list > .session-row[aria-current='page'] {
+  background: white;
+  box-shadow: 0 1px 4px #1136290a, inset 3px 0 var(--green);
+}
+.split .dir-item:hover,
+.split .device-row:hover,
+.split .dir-list > .session-row:hover {
+  background-color: #e0ebe4;
+}
+.split .dir-entry {
+  gap: 8px;
+  padding-block: 10px;
+}
+.split .dir-icon {
+  width: 34px;
+  height: 34px;
+  background: white;
+  border-radius: 10px;
+}
+.split .home-section h2 {
+  margin: 0 10px 5px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.split .home-section + .home-section,
+.split #recent {
+  margin-top: 16px;
+}
+.split .dir-content b,
+.split .session-title b {
+  font-size: 15px;
+}
+.split .session-title {
+  gap: 6px;
+}
+.split .session-row {
+  gap: 3px;
+}
+.split .session-row .dir-summary {
+  font-size: 13px;
+}
+.split .session-foot {
+  flex-wrap: wrap;
+  gap: 3px 6px;
+}
+.split .session-location {
+  flex: 1 1 46px;
+}
+.split .session-foot .task-status {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+#dirOffline {
+  margin: 10px 16px;
+  color: #96451a;
+  font-size: 13px;
+}
+.split #threadBar {
+  padding-block: max(14px, env(safe-area-inset-top)) 13px;
+}
+.split #threadName {
+  font-size: 18px;
+}
+.split #composer {
+  padding-top: 15px;
+}
+.split #composer textarea {
+  min-height: 78px;
+}
+main:has(#inbox.split:not([hidden])) #message {
+  left: calc(50% + var(--rail) / 2);
+  max-width: calc(100% - var(--rail) - 32px);
+}

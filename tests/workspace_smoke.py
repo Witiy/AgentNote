@@ -1186,6 +1186,98 @@ def inbox_loopback(page, origin, tokens, http, output=None):
     assert not errors, errors
 
 
+def wide_loopback(page, origin, tokens, http):
+    """Real read receipts, two independent scrolling panes and a narrow split."""
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.set_default_timeout(7000)
+    for index in range(12):
+        title = f"校验报告 {index:02}"
+        text = title + "\n\n" + ("检查记录。\n\n" * (85 if index == 11 else 2))
+        mid = str(uuid4())
+        post_api(
+            http,
+            origin,
+            "messages",
+            tokens["agent"],
+            id=mid,
+            kind="notify",
+            category="stop",
+            source="实验室电脑",
+            project="数据校验",
+            session=f"{index:024}",
+            title="Codex 回合结束",
+            body=text[:120],
+            full_text=text,
+            can_reply=True,
+        )
+        post_api(
+            http, origin, "preferences", tokens["phone"], action="organize", id=mid, title=title
+        )
+
+    def resize(w, h, split):
+        page.set_viewport_size(dict(width=w, height=h))
+        page.wait_for_selector("#toggleDirectory", state="visible" if split else "hidden")
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        assert page.is_visible("#directory") == split
+        if split:
+            assert page.evaluate("""() => document.querySelector('#sidebar').getBoundingClientRect().right
+                  <= document.querySelector('#cards').getBoundingClientRect().left""")
+
+    page.goto(origin)
+    page.fill("#token", tokens["phone"])
+    page.click("#loginSubmit")
+    page.wait_for_selector("#cards .turn-title")
+    resize(1194, 834, True)
+    assert page.inner_text("#inboxCount") == "12"
+    page.locator("#recentRows .session-row", has_text="校验报告 11").click()
+    field = page.locator("#composer textarea")
+    field.wait_for()
+    page.locator("#inboxCount", has_text="11").wait_for()
+    active = "#directory .session-row[aria-current=page]"
+    assert "校验报告 11" in page.inner_text(active)
+    assert not page.locator(active + " .dir-count").count()
+    field.fill("第一份报告的草稿")
+    assert page.evaluate("document.documentElement.scrollHeight > innerHeight + 500")
+    page.evaluate("scrollTo(0, 410)")
+    page.click("#deviceRows .device-row")
+    page.click("#projectRows .project-row")
+    page.eval_on_selector("#directory", "el => el.scrollTop = el.scrollHeight")
+    assert page.eval_on_selector("#directory", "el => el.scrollTop") > 0
+    assert page.evaluate("scrollY") == 410
+    page.locator("#sessionRows .session-row", has_text="校验报告 00").click()
+    field.wait_for()
+    assert not field.input_value()
+    assert "校验报告 00" in page.inner_text("#threadName")
+    page.locator("#sessionRows .session-row", has_text="校验报告 11").click()
+    field.wait_for()
+    assert field.input_value() == "第一份报告的草稿"
+
+    page.route("**/api/inbox?catalog=1", lambda route: route.abort(), times=1)
+    page.click("#dirRefresh")
+    page.wait_for_selector("#dirOffline")
+    page.click("#dirRefresh")
+    page.wait_for_selector("#dirOffline", state="hidden")
+    assert field.input_value() == "第一份报告的草稿"
+    resize(834, 1194, True)
+    width = field.bounding_box()["width"]
+    page.click("#toggleDirectory")
+    assert page.get_attribute("#toggleDirectory", "aria-expanded") == "false"
+    assert page.is_hidden("#directory") and field.bounding_box()["width"] > width
+    page.click("#toggleDirectory")
+    for w, h in ((507, 834), (844, 390), (375, 812), (768, 1024), (1366, 1024)):
+        resize(w, h, w >= 740 and h >= 500)
+        assert field.input_value() == "第一份报告的草稿"
+    page.click("#settings")
+    page.click("#back")
+    assert field.input_value() == "第一份报告的草稿"
+    page.click("#openInbox")
+    page.wait_for_selector("#cards .turn-title")
+    assert page.is_visible("#directory") and page.is_hidden("#threadBar")
+    assert not page.locator(active).count()
+    assert not errors, errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screenshots", type=Path)
@@ -1218,9 +1310,11 @@ def main():
             browser.new_page(**phone),
             lambda *args_: approvals_loopback(*args_, output=args.screenshots),
         )
+        tablet = dict(phone, viewport=dict(width=1194, height=834), device_scale_factor=1)
+        loopback(browser.new_page(**tablet), wide_loopback)
         browser.close()
     print(
-        "PASS workspace, push routing, model choices, drafts, creation, Bridge status, "
+        "PASS workspace, tablet layout, push routing, model choices, drafts, creation, Bridge status, "
         "safe retry, imported conversation connection and single-use approval"
     )
 

@@ -1,5 +1,9 @@
 # 升级与回退
 
+## 从 v0.9.6 升至 v0.9.7
+
+本次只需更新云端，v0.9.6 电脑端可继续使用。等任务结束并核对备份，在云服务器上运行 `sudo /usr/local/bin/agentnote update --dry-run`，核对目标版本后运行 `sudo /usr/local/bin/agentnote update`。重新打开主屏幕应用或刷新网页，在设置里核对版本。已有设备无需重新配对，无数据库迁移。回退按下文执行，恢复上一版的单栏界面。
+
 ## 从 v0.9.5 升至 v0.9.6
 
 本次只需更新云端，v0.9.5 电脑端可继续使用。等正在处理的任务结束，核对备份后，运行 `sudo /usr/local/bin/agentnote update --dry-run`，核对目标版本后运行 `sudo /usr/local/bin/agentnote update`。重开手机主屏幕应用，确认版本号和[通知设置](iphone.md#通知摘要与删除范围)。无需重新配对或迁移数据库。已保存的摘要不重写。需要回退时按下文运行 `sudo /usr/local/bin/agentnote rollback`。
