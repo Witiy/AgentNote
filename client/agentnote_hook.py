@@ -37,7 +37,7 @@ PROMPT_LIMIT = 4000
 # Skip the entire prompt if it contains an AgentNote credential or a recognizable
 # API key. Pattern matching does not make arbitrary prompts safe to share.
 PRIVATE_VALUE = re.compile(
-    r"(?:anp_[a-z0-9_-]{24}|an_(?:agent|phone|pair|invite)_[a-z0-9_-]{22,}"
+    r"(?:anf_[0-9a-f]{96}|anp_[a-z0-9_-]{24}|an_(?:agent|phone|pair|invite)_[a-z0-9_-]{22,}"
     r"|sk-[a-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|Bearer\s+\S{12,})",
     re.I,
 )
@@ -654,6 +654,106 @@ def media_links(text):
     return refs
 
 
+# Parse only the synchronized final answer. Paths here are hints, not grants.
+_ARTIFACT_EXT = r"\.(?:png|jpe?g|webp|pdf|xlsx|csv|tsv|md|txt|log|out|err|json|ya?ml|py|r|sh)"
+_ARTIFACT_PATH = re.compile(
+    r"""(?<![\w./:@%~?=+\\-])(?:[./]?[\w%+@()~-]+/|/|\./)?[\w%+@~./-]{1,1024}"""
+    + _ARTIFACT_EXT
+    + r"""(?=$|[\s，。、：;；,！!？)\]】」}"'<>]|\.(?:$|\s))""",
+    re.I,
+)
+_ARTIFACT_QUOTED = re.compile(r"""([`"'])([^`"'\r\n]{1,1024})\1""")
+_CMD_LINE = re.compile(
+    r"^(?:\$ |>>> |(?:python[0-9.]*|bash|sh|ls|cat|cp|mv|rm|touch|cd|find|Rscript|curl|wget|open|echo|git|sudo|chmod|convert)\s)",
+    re.I,
+)
+
+
+def answer_paths(text, cwd):
+    from urllib.parse import unquote
+
+    # Keep order even for mixed Markdown, inline code, and ordinary paths.
+    found = {}
+    fence = ""
+    for line in text[:100000].splitlines():
+        part = line.strip()
+        if fence:
+            if part.startswith(fence) and not part.strip(fence[0]):
+                fence = ""
+            continue
+        marker = re.match(r"(`{3,}|~{3,})", part)
+        if marker:
+            fence = marker[1]
+            continue
+        if line.startswith(("    ", "\t")) or _CMD_LINE.match(part):
+            continue
+        hints = []
+
+        # A URL, command or an ambiguous quoted span must never yield a
+        # suffix that happens to be a readable local filename.
+        def take_link(m):
+            hints.append((m.start(), m[1] or m[2]))
+            return " " * len(m[0])
+
+        def take_span(m):
+            if not _CMD_LINE.match(m[2]):
+                hints.append((m.start(), m[2]))
+            return " " * len(m[0])
+
+        plain = _ARTIFACT_QUOTED.sub(take_span, MEDIA_LINK.sub(take_link, line))
+        plain = re.sub(
+            r"(?:[a-zA-Z][a-zA-Z0-9+.-]{0,20}://|data:|sandbox:|www\.)\S+", " ", plain, flags=re.I
+        )
+        hints.extend((m.start(), m[0]) for m in _ARTIFACT_PATH.finditer(plain))
+        for _, hint in sorted(hints):
+            try:
+                path = unquote(hint, errors="strict")
+            except UnicodeError:
+                continue
+            if (
+                not re.search(_ARTIFACT_EXT + "$", path, re.I)
+                or path.startswith("~")
+                or not path.isprintable()
+                or any(ch in path for ch in ("?", "#", ":", "\\", "*", "|", "<", ">", "$"))
+            ):
+                continue
+            if path.startswith("/"):
+                base = cwd.rstrip("/") + "/"
+                if not path.startswith(base):
+                    continue
+                path = path[len(base) :]
+            path = path.removeprefix("./")
+            if any(not p or p.startswith(".") for p in path.split("/")) or len(path) > 1024:
+                continue
+            found[path] = None
+            if len(found) >= 64:
+                return list(found)
+    return list(found)
+
+
+def stage_file_turn(project, session, mid, thread, turn, answer):
+    if not all(canonical_id(x) for x in (thread, turn, mid)):
+        return
+    now = time.time_ns()
+    with mobile_db() as db:
+        if db is None:
+            return
+        current = db.execute(
+            "SELECT epoch FROM file_grants WHERE scope=? AND node=?",
+            (project["scope"], listener_node()),
+        ).fetchone()
+        if not current:
+            return
+        paths = answer_paths(answer, project["cwd"])
+        db.execute("DELETE FROM file_turns WHERE stamp<?", (now - 30 * 86400 * 10**9,))
+        db.execute(
+            """INSERT OR IGNORE INTO file_turns
+            (epoch,mid,session,thread,turn,stamp,hints)
+            SELECT epoch,?,?,?,?,?,? FROM file_grants WHERE epoch=? AND scope=?""",
+            (mid, session, thread, turn, now, json.dumps(paths), current[0], project["scope"]),
+        )
+
+
 def media_epoch(scope):
     with mobile_db() as db:
         if db is None:
@@ -771,6 +871,12 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id, *, retry=False):
         save_refs()
     if retry and not active_notice(cfg, mid):
         return "stale"
+    if sync and not retry and (payload.get("full_text") or payload.get("chunks")):
+        try:
+            shared = payload.get("full_text") or text.strip()[: payload["chunks"] * 5000]
+            stage_file_turn(project, session, mid, thread, turn, shared)
+        except (sqlite3.Error, OSError, ValueError, AgentNoteError):
+            pass  # Never prevent normal delivery on a file indexing error.
     delivery = notify(cfg, payload)
     # A superseded Stop cannot replace a newer binding. A filtered phone
     # answer leaves its parent available for an explicit history recovery.
@@ -782,6 +888,7 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id, *, retry=False):
         thread,
         turn,
         replyable=payload["can_reply"] and delivery in ("push", "silent"),
+        confirm_files=sync and delivery in ("push", "silent"),
         job_id=job_id,
         retry=retry,
     )

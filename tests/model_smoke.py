@@ -36,7 +36,7 @@ def model_loopback(page, origin, tokens, http):
         dict(model="lab-long-" + "a" * 70, efforts=["low"]),
         dict(model="lab", efforts=["high"]),
         dict(model="basic", efforts=[]),
-    ]
+    ] + [dict(model=f"extra-{i}", efforts=["low", "high"]) for i in range(12)]
     send(action="claim", sessions=[], presence=dict(presence, models=models))
     page.evaluate("sync()")
     assert page.input_value("#composer textarea") == "请列出目录内的文件。"
@@ -48,6 +48,10 @@ def model_loopback(page, origin, tokens, http):
     assert page.evaluate("document.activeElement.matches('#composer textarea')")
     check_widths(page)
     page.click("#replyModelButton")
+    assert page.locator(".model-list").evaluate("e => e.scrollHeight > e.clientHeight")
+    assert page.locator(".effort-list").evaluate(
+        "e => e.offsetHeight > 0 && e.getBoundingClientRect().bottom <= innerHeight"
+    )
     page.click('.model-option[data-value="lab"]')
     assert "不适用" in page.inner_text(".model-menu .control-warning")
     page.keyboard.press("Escape")

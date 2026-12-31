@@ -1028,7 +1028,7 @@ async function loadPDF(file, state) {
   const pdfjs = await import(base + 'pdf.min.mjs');
   pdfjs.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.mjs';
   const data = new Uint8Array(await file.arrayBuffer());
-  if (reading !== state) return;
+  if (state.fileCurrent ? !state.fileCurrent() : reading !== state) return;
   const task = pdfjs.getDocument({
     data, isEvalSupported: false, useWasm: false, useWorkerFetch: false,
     disableFontFace: true, maxImageSize: 16000000, canvasMaxAreaInBytes: 24000000,
@@ -1040,9 +1040,9 @@ async function loadPDF(file, state) {
     state.dispose();
   };
   state.pdf = await task.promise;
-  if (reading !== state) return;
+  if (state.fileCurrent ? !state.fileCurrent() : reading !== state) return;
   const page = await state.pdf.getPage(1);
-  if (reading !== state) return;
+  if (state.fileCurrent ? !state.fileCurrent() : reading !== state) return;
   return pdfCanvas(page, 1100, 1500000);
 }
 async function pdfCanvas(page, width, maxPixels) {
@@ -1061,6 +1061,7 @@ async function pdfCanvas(page, width, maxPixels) {
 function attachmentCard(mid, ref, label, file) {
   const panel = element('span', 'media-panel attachment', '');
   const bar = element('span', 'media-bar', '');
+  panel.dataset.original = ref;
   const pdf = file.type === 'application/pdf';
   const name = mediaLabel(pdf ? 'file' : 'image', file.name);
   const status = element('span', 'media-note', '');
@@ -1784,6 +1785,255 @@ function hex(buffer) {
 async function fingerprint(bytes) {
   return hex(await crypto.subtle.digest('SHA-256', bytes));
 }
+
+// Encrypted project-file transport. The one-time code is entered out of band.
+// After pairing, only a non-exportable per-browser key lives in IndexedDB,
+// and only with a remembered phone login. No secrets in URLs, CacheStorage
+// or the server's project catalog. The web origin must serve trusted JS.
+let fileActions = false;
+const fileKeys = new Map(), fileCalls = new Set();
+const fileWaiters = [];
+let fileSlots = 0;
+const FILE_BLOCK_BYTES = 22 * 1024, FILE_WIRE_LIMIT = 12 * 1024 * 1024 + 28;
+
+function fileTransportError(message = '文件授权已失效，请在电脑端核对目录并重新配对。', status = 403) {
+  return Object.assign(new Error(message), {status});
+}
+
+async function fileClient(project) {
+  const auth = token;
+  if (!auth || !crypto.subtle || !window.isSecureContext)
+    throw fileTransportError('请登录并通过可信的 HTTPS 地址打开项目。');
+  const device = project.device || 'owner', source = project.source || '', name = project.project;
+  if (!name || !source) throw fileTransportError('请先选择设备和项目。');
+  const credential = await fingerprint(utf8.encode('agentnote:file:' + auth));
+  const keyId = 'files:' + await fingerprint(utf8.encode(JSON.stringify(
+    [credential, device, device === 'owner' ? source : '', name]
+  )));
+  if (token !== auth) throw fileTransportError();
+  return {auth, credential, keyId, device, source, project:name};
+}
+
+async function fileConnection(client) {
+  const {auth,keyId} = client;
+  if (fileKeys.has(keyId)) return fileKeys.get(keyId);
+  if (auth !== token || savedLogin('localStorage') !== auth) return;
+  const record = await keyTransaction(store => store.get(keyId));
+  if (record && token === auth && savedLogin('localStorage') === auth &&
+      record.key?.type === 'secret' && record.key.extractable === false &&
+      record.key.algorithm.name === 'HKDF' && /^[0-9a-f]{32}$/.test(record.peer)) {
+    fileKeys.set(keyId, record);
+    return record;
+  }
+}
+
+async function filesPaired(project) {
+  try { return !!await fileConnection(await fileClient(project)); }
+  catch { return false; }
+}
+
+async function fileNamespace(project) {
+  const client = await fileClient(project);
+  const record = await fileConnection(client);
+  return record ? await fingerprint(utf8.encode(client.keyId + record.peer)) : '';
+}
+
+function stopFileCalls(keyId) {
+  for (const call of fileCalls)
+    if (!keyId || call.keyId === keyId) call.control.abort();
+  if (keyId) fileKeys.delete(keyId);
+  else {
+    fileActions = false;
+    fileKeys.clear();
+  }
+}
+
+async function forgetFiles(project) {
+  const {keyId} = await fileClient(project);
+  stopFileCalls(keyId);
+  refreshTurnFiles();
+  await keyTransaction(store => store.delete(keyId));
+}
+
+function fileImport(bytes) {
+  return crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey']);
+}
+
+function fileHexBytes(value) {
+  return Uint8Array.from(value.match(/../g), part => parseInt(part, 16));
+}
+
+async function fileCipher(client, slot, id, direction) {
+  const aad = utf8.encode(JSON.stringify(['agentnote.files.v1',direction,id,
+    client.credential,client.device,client.project]));
+  const key = await crypto.subtle.deriveKey({
+    name:'HKDF', hash:'SHA-256', salt:fileHexBytes(slot.peer), info:aad,
+  }, slot.key, {name:'AES-GCM',length:256}, false, [direction==='request'?'encrypt':'decrypt']);
+  return {key, aad};
+}
+
+async function pairFiles(project, code, options = {}) {
+  const client = await fileClient(project);
+  code = code.trim();
+  if (!/^anf_[0-9a-f]{96}$/.test(code))
+    throw fileTransportError('请使用电脑端生成的 anf_ 文件配对码。', 422);
+  const peer = code.slice(4,36);
+  const bootstrap = {peer,key:await fileImport(fileHexBytes(code.slice(36)))};
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const session = {peer,key:await fileImport(bytes)};
+  const result = await runFileCall(client,bootstrap,{op:'status'},options,session,hex(bytes));
+  if (client.auth !== token || options.signal?.aborted) throw fileTransportError();
+  fileKeys.set(client.keyId, session);
+  if (savedLogin('localStorage') === client.auth) {
+    const saved = await keyTransaction(store => store.put(session,client.keyId));
+    if (saved !== client.keyId) return {...result,temporaryPair:true};
+  }
+  return result;
+}
+
+async function fileRPC(project, payload, options = {}) {
+  const client = await fileClient(project);
+  const session = await fileConnection(client);
+  if (!session) throw fileTransportError();
+  return runFileCall(client,session,payload,options);
+}
+
+async function fileLanes(total, action) {
+  let index = 0;
+  const count = Math.ceil(total / FILE_BLOCK_BYTES);
+  async function lane() {
+    while (index < count) {
+      const i = index++, start = i * FILE_BLOCK_BYTES;
+      await action(i,start,Math.min(total,start+FILE_BLOCK_BYTES));
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(count,3)},lane));
+}
+
+async function runFileCall(client, slot, payload, options, destination=slot, enroll) {
+  const {signal,onProgress} = options;
+  const id = crypto.randomUUID(), control = new AbortController();
+  const call = {control,keyId:client.keyId};
+  const cancel = () => control.abort();
+  const check = () => {
+    if (control.signal.aborted || token !== client.auth || signal?.aborted ||
+        (!enroll && fileKeys.get(client.keyId) !== slot))
+      throw new DOMException('文件请求已取消。','AbortError');
+  };
+  const send = async (action, extra={}) => {
+    check();
+    const deadline = setTimeout(() => control.abort(fileTransportError(
+      '分片传输超时，请检查网络并核对原目录。',408)), 20000);
+    try {
+      const response = await fetch('/api/preferences', {
+        method:'POST', cache:'no-store',redirect:'error',
+        signal:control.signal,
+        headers:{Authorization:'Bearer '+client.auth,'Content-Type':'application/json'},
+        body:JSON.stringify({action,id,...extra}),
+      });
+      const result = await response.json().catch(() => null);
+      if (control.signal.aborted) throw control.signal.reason;
+      check();
+      if (!response.ok || !result) {
+        if (response.status===403) throw fileTransportError();
+        throw fileTransportError(({401:'手机登录已失效，请重新登录。',404:'文件请求已过期，请重新发起。',
+          409:'文件传输已中断，请核对结果。',410:'电脑未响应，请核对桥接、配对码和项目授权。',
+          422:'请确认云端和电脑已升级并开启文件访问。',429:'传输较多，请稍后再试。'
+        })[response.status] || '文件请求失败，请检查网络。', response.status);
+      }
+      return result;
+    } finally { clearTimeout(deadline); }
+  };
+  const progress = (n,total) => {
+    if (total > FILE_BLOCK_BYTES) onProgress?.(n,total);
+  };
+  let opened = false, admitted = false;
+  fileCalls.add(call);
+  signal?.addEventListener('abort', cancel, {once:true});
+  try {
+    check();
+    if (fileSlots >= 2) {
+      await new Promise((resolve,reject) => {
+        const abort = () => {
+          const i = fileWaiters.indexOf(next);
+          if (i >= 0) fileWaiters.splice(i,1);
+          reject(control.signal.reason);
+        };
+        const next = () => {
+          control.signal.removeEventListener('abort',abort);
+          resolve();
+        };
+        control.signal.addEventListener('abort',abort,{once:true});
+        fileWaiters.push(next);
+      });
+    } else fileSlots++;
+    admitted = true;
+    check();
+    const plain = utf8.encode(JSON.stringify({time:Math.floor(Date.now()/1000),payload,enroll}));
+    if (plain.length+28 > FILE_WIRE_LIMIT) throw fileTransportError('传输内容超出上限。',413);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const request = await fileCipher(client,slot,id,'request');
+    const body = await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:request.aad},
+      request.key,plain);
+    const bytes = new Uint8Array(12 + body.byteLength);
+    bytes.set(iv); bytes.set(new Uint8Array(body),12);
+    opened = true;
+    await send('file_open',{device:client.device,source:client.source,project:client.project,
+      peer:slot.peer,size:bytes.length});
+    let done = 0;
+    await fileLanes(bytes.length,async (index,start,end) => {
+      const data = btoa(String.fromCharCode(...bytes.subarray(start,end)));
+      await send('file_put',{index,size:bytes.length,data});
+      progress(done += end-start,bytes.length);
+    });
+    let size, wait = 160;
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve,wait));
+      const state = await send('file_status');
+      if (state.state==='ready') { size = state.size; break; }
+      if (state.state==='outgoing')
+        progress(state.parts*FILE_BLOCK_BYTES,2*state.size);
+      wait = Math.min(wait+125,850);
+    }
+    if (!Number.isInteger(size) || size<29 || size>FILE_WIRE_LIMIT)
+      throw fileTransportError('文件响应长度异常。',422);
+    const wire = new Uint8Array(size);
+    done = 0;
+    await fileLanes(size, async(index,start,end) => {
+      const part = await send('file_get',{index});
+      const data = Uint8Array.from(atob(part.data),c => c.charCodeAt(0));
+      if (data.length!==end-start) throw fileTransportError('传输不完整，请重试。',422);
+      wire.set(data,start);
+      progress(size+(done+=data.length),2*size);
+    });
+    opened = false;
+    const response = await fileCipher(client,destination,id,'response');
+    let result;
+    try {
+      const data = await crypto.subtle.decrypt({
+        name:'AES-GCM',iv:wire.subarray(0,12),additionalData:response.aad,
+      },response.key,wire.subarray(12));
+      result = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data));
+    } catch { throw fileTransportError('文件响应未通过完整性验证，已丢弃。',422); }
+    check();
+    if (result.error) throw fileTransportError(result.error,409);
+    return result.value;
+  } finally {
+    cancel();
+    signal?.removeEventListener('abort', cancel);
+    fileCalls.delete(call);
+    // The transaction may have already committed. A cancellation discards
+    // pending bytes, it does not promise to roll back completed writes.
+    if (opened && token === client.auth) {
+      try { await api('preferences',{action:'file_cancel',id}); } catch {}
+    }
+    if (admitted) {
+      if (fileWaiters.length) fileWaiters.shift()();
+      else fileSlots--;
+    }
+  }
+}
+
 function projectVerifier(item, form, update, feedback = show, separate = false) {
   const auth = token;
   const cacheKey = JSON.stringify([auth, item.device, item.project, item.key_id]);
@@ -2065,7 +2315,10 @@ function fullControl(root, item, summary, tools) {
 // Match both the conversation and the exact target turn, including a failed one.
 function updateReply(item, key, accepted = null, hint = '') {
   if (accepted) {
-    if (drafts.get(key)?.trim() === accepted.text) drafts.delete(key);
+    if (fileText(key,drafts.get(key)?.trim()) === accepted.text) {
+      drafts.delete(key);
+      if (filesFor(key).length) setFileDraft(key,[]);
+    }
     retryIds.delete(key);
     modelChoices.delete(key);
     persistDraft(key);
@@ -2202,7 +2455,8 @@ function modelControls(prefix, models, commit) {
       }
       warning.textContent = choice === null ? model.value + ' 暂不可用，请重新选择。' :
         reset
-          ? '原推理强度不适用，已改为默认。点「完成」确认或取消更改。' : '';
+          ? '原推理强度不适用，已改为默认。点「完成」确认或取消更改。'
+          : !supported.length ? choice ? '此模型未提供可调整的推理强度。' : '推理强度沿用电脑设置，选择具体模型后可调整。' : '';
       warning.hidden = !warning.textContent;
       paint();
     }
@@ -2217,6 +2471,7 @@ function modelControls(prefix, models, commit) {
     }
     drawEfforts();
     dialog.replaceChildren(header, list, group, warning, hint);
+    list.tabIndex = -1;
     dialog.onkeydown = (e) => {
       if (!e.target.matches('.model-option,.effort-option')) return;
       const step = { ArrowUp: -1, ArrowLeft: -1, ArrowRight: 1, ArrowDown: 1 }[e.key];
@@ -2226,6 +2481,8 @@ function modelControls(prefix, models, commit) {
       options[(options.indexOf(e.target) + step + options.length) % options.length].focus();
     };
     openControlSheet(dialog, trigger);
+    const selected = list.querySelector('[aria-pressed="true"]');
+    if (selected) list.scrollTop = Math.max(0,selected.offsetTop-list.offsetTop-list.clientHeight/2);
     (list.querySelector('[aria-pressed="true"]') || list.firstChild).focus();
   }
   return { controls, model, effort, restore };
@@ -2260,6 +2517,354 @@ function followupPicker(item, key, row, update) {
   set(modelChoices.get(key));
   return { set, controls, invalid: () => reselect };
 }
+// Conversation file cards are local, encrypted lookups, never links made
+// from model text. Visible turns share one round trip to the original node.
+const fileCards = new WeakMap(), fileTurns = new Map();
+let fileCardTimer, fileCardGeneration = 0;
+function turnCard(row) {
+  const el = element('div','turn-files','');
+  el.hidden = true;
+  fileCards.set(el, row);
+  queueMicrotask(() => {
+    if (!el.isConnected || !fileActions) return;
+    // Virtualized cards have no layout when empty. Observe their containing turn.
+    const observer = new IntersectionObserver(([state]) => {
+      if (!state.isIntersecting && el.isConnected) return;
+      observer.disconnect();
+      if (el.isConnected) scheduleFiles(el);
+    }, {rootMargin:'280px'});
+    observer.observe(el.parentNode);
+    if (el.parentNode.getBoundingClientRect().top < innerHeight) scheduleFiles(el);
+  });
+  return el;
+}
+function scheduleFiles(el) {
+  if (!el.isConnected || !token || !fileActions || el.dataset.loading) return;
+  el.dataset.loading = 'queued';
+  clearTimeout(fileCardTimer);
+  fileCardTimer = setTimeout(fetchTurnFiles,65);
+}
+function refreshTurnFiles() {
+  fileCardGeneration++;
+  fileTurns.clear();
+  for (const el of document.querySelectorAll('.turn-files')) {
+    el.replaceChildren();
+    el.hidden = true;
+    delete el.dataset.loading;
+    if (el.isConnected) scheduleFiles(el);
+  }
+}
+async function fetchTurnFiles() {
+  const auth = token, generation = fileCardGeneration;
+  if (!auth || !fileActions) return;
+  const same = () => auth === token && generation === fileCardGeneration;
+  const nodes = Array.from(document.querySelectorAll('.turn-files[data-loading="queued"]'));
+  if (!nodes.length) return;
+  const row = fileCards.get(nodes[0]);
+  if (!row) return;
+  const batch = nodes.filter(el => sameProject(fileCards.get(el),row)).slice(-16);
+  for (const el of batch) el.dataset.loading='busy';
+  try {
+    if (!await filesPaired(row) || !same()) return;
+    const mids = batch.map(el => fileCards.get(el).id);
+    const key = id => JSON.stringify([deviceId(row), row.project,id]);
+    const missing = mids.filter(id => !(fileTurns.get(key(id))?.until > Date.now()));
+    if (missing.length) {
+      const {turns} = await fileRPC(row,{op:'turns',mids:missing});
+      if (!same()) return;
+      for (const id of missing) {
+        if (fileTurns.size >= 64) fileTurns.delete(fileTurns.keys().next().value);
+        const data = turns[id];
+        fileTurns.set(key(id),{data,until: Date.now() + (data && !data.pending ? 30000 : 0)});
+      }
+    }
+    for (const el of batch) {
+      const item = fileCards.get(el);
+      if (!el.isConnected || !same()) continue;
+      const data = fileTurns.get(key(item.id))?.data;
+      const tries = Number(el.dataset.tries || 0);
+      if (data?.pending || !data && Date.now()/1000-item.created_at < 45 && tries<2) {
+        el.replaceChildren(element('small','','正在核对本轮文件…'));
+        el.hidden=false;
+        el.dataset.tries=String(tries+1);
+        if (tries < 5) {
+          setTimeout(() => { if (same()) scheduleFiles(el); }, 1800 + tries*650);
+          continue;
+        }
+      }
+      if (data) drawTurnFiles(el,item,data);
+      else el.hidden=true;
+    }
+  } catch (err) {
+    if (!same()) return;
+    const el = batch.filter(el=>el.isConnected).at(-1);
+    if (el) {
+      el.hidden=false;
+      el.replaceChildren(button(err.status===403?'文件权限需要重新核对':'无法核对文件 · 重试','plain',
+        () => err.status===403 ? fileDesk.open(row) : scheduleFiles(el)));
+    }
+  } finally {
+    if (same()) {
+      batch.forEach(el => { delete el.dataset.loading; });
+      if (nodes.length > batch.length) setTimeout(fetchTurnFiles,0);
+    }
+  }
+}
+function drawTurnFiles(el,row,data) {
+  const entries = data.items || [];
+  el.replaceChildren();
+  el.hidden=false;
+  const block = el.closest('.turn,article') || el.parentNode;
+  for (const old of block.querySelectorAll('.agent-text .attachment')) {
+    if (!old.dataset.original) continue;
+    const name = old.dataset.original;
+    const current = entries.find(f=>f.path===name||name.endsWith('/'+f.path));
+    const inline = current ? button(current.name,'plain turn-ref',()=>fileDesk.open(row,{item:current,items:entries}))
+      : element('span','', name.split('/').pop());
+    old.replaceChildren(inline);
+    old.classList.add('encrypted-link');
+  }
+  for (const [kind, label] of [['new','本轮生成的文件'],['modified','已修改'],['reference','回答中引用']]) {
+    const subset = entries.filter(f=>f.relation===kind);
+    if (!subset.length) continue;
+    const group=element('details','turn-group','');
+    group.open=true;
+    const title=element('summary','',label);
+    title.append(element('span','',String(subset.length)));
+    group.append(title);
+    function append(f) {
+      const open=button('','turn-asset',()=>fileDesk.open(row,{item:f,items:entries}));
+      const pic=element('span','turn-picture '+f.kind,'');
+      pic.append(icon(f.kind==='image'?'image':f.kind==='table'?'table':'file'));
+      const caption=element('span','turn-label','');
+      caption.append(element('b','',f.name),element('small','',
+        (f.size<1024 ? f.size+' B' : f.size<1048576 ? Math.ceil(f.size/1024)+' KB' : (f.size/1048576).toFixed(1)+' MB') +
+        (entries.some(x=>x.name===f.name && x.id!==f.id) ? ' · '+f.path : '')));
+      open.append(pic,caption,element('span','turn-read',f.kind==='image'?'查看原图':'打开'));
+      group.append(open);
+      if (f.kind==='image') {
+        const img=element('img','','');
+        img.hidden=true;
+        img.alt='';
+        pic.append(img);
+        fileDesk.thumb(row,f,img).then(ok=>{ if(ok) pic.firstElementChild?.remove(); });
+      }
+    }
+    subset.slice(0,3).forEach(append);
+    if (subset.length>3) {
+      const more=button('展开其余 '+(subset.length-3)+' 项','plain',()=>{
+        more.remove();
+        subset.slice(3).forEach(append);
+      });
+      group.append(more);
+    }
+    el.append(group);
+  }
+  if (data.changed) el.append(element('small','','部分文件已变化或不可访问，请重新选择。'));
+  else if (!entries.length || !data.complete)
+    el.append(element('small','',data.complete ? '未检测到新增或修改。' :
+      entries.length?'仅列出能核实的文件。':'本轮文件记录不完整。'));
+  el.append(button('查看项目最近修改  ›','plain turn-more',()=>fileDesk.open(row,{recent:true})));
+}
+
+// Keep file labels only in this logged-in window. Persist only opaque handles
+// in session storage for reload recovery; every send is verified on the node.
+const draftFiles=new Map();
+const newFileKey=row=>'new:'+draftKey(row);
+const fileDraftStore=()=>workStore && 'agentnote.fileRefs.'+workStore+'.'+workTab;
+const compactRefs=items=>items.map(({id,version})=>({id,version}));
+const fileMarker='\n\n[AgentNote 文件引用 · ';
+function filesFor(key) {
+  if (!draftFiles.has(key) && fileDraftStore()) {
+    try {
+      const data=JSON.parse(sessionStorage.getItem(fileDraftStore()) || '[]');
+      const old=data.find(d=>d.key===key && Date.now()-d.at<draftTTL);
+      if (old && old.refs.length<=8 && old.refs.every(x=>typeof x.id==='string' && typeof x.version==='string'))
+        draftFiles.set(key,compactRefs(old.refs));
+    } catch {}
+  }
+  return draftFiles.get(key) || [];
+}
+function setFileDraft(key,list) {
+  if (list.length) draftFiles.set(key,list);
+  else draftFiles.delete(key);
+  try {
+    const store=fileDraftStore();
+    if (store) {
+      const saved=JSON.parse(sessionStorage.getItem(store)||'[]').filter(d=>d.key!==key && Date.now()-d.at<draftTTL).slice(-31);
+      if (list.length) saved.push({key,refs:compactRefs(list),at:Date.now()});
+      sessionStorage.setItem(store,JSON.stringify(saved));
+    }
+  } catch {}
+  document.querySelectorAll('.file-chips').forEach(el=>{ if(el.draftKey===key) el.draw(); });
+}
+function clearFileDrafts() {
+  fileCardGeneration++;
+  fileTurns.clear();
+  draftFiles.clear();
+  clearTimeout(fileCardTimer);
+  try {
+    for (const k of Object.keys(sessionStorage)) if (k.startsWith('agentnote.fileRefs.')) sessionStorage.removeItem(k);
+  } catch {}
+  document.querySelectorAll('dialog.file-review').forEach(el=>el.close());
+}
+function attachFiles(key,items) {
+  const byId=new Map(filesFor(key).map(f=>[f.id,f]));
+  for (const f of items) byId.set(f.id,f);
+  if (byId.size>8) { show('每份草稿最多引用 8 个文件。'); return false; }
+  setFileDraft(key,[...byId.values()]);
+  return true;
+}
+function reviewFiles(title,render) {
+  const dlg=controlSheet(title,'file-review');
+  document.body.append(dlg);
+  const header=element('div','control-title','');
+  const close=()=>dlg.close();
+  header.append(element('b','',title),button('取消','plain',close));
+  dlg.append(header);
+  render(dlg,close);
+  dlg.onclose=()=>dlg.remove();
+  openControlSheet(dlg,document.querySelector('.file-plus') || document.body);
+}
+async function addProjectFiles(row,files) {
+  const active=$('composer').querySelector('.file-chips');
+  if (active && thread?.info && sameChat(thread.info,row) && !active.locked()) {
+    const ok=attachFiles(active.draftKey,files);
+    if(ok) $('composer').querySelector('textarea')?.focus({preventScroll:true});
+    return ok;
+  }
+  const auth=token;
+  const available=(catalog||[]).filter(x=>sameProject(x,row) && x.session && !x.stub);
+  reviewFiles('引用到对话',(dlg,close)=>{
+    dlg.append(element('p','control-info',projectPath(row)+' · 仅加入草稿，不会自动发送'));
+    if (createGrant(row)) dlg.append(button('新建对话','plain file-target',()=>{
+      if (auth!==token || newDrafts.get(draftKey(row))?.id) return show('请先核对待创建的对话。');
+      if (attachFiles(newFileKey(row),files)) { close(); composeNew(row); }
+    }));
+    for (const target of available) dlg.append(button(topic(target),'plain file-target',()=>{
+      if (auth!==token) return;
+      close();
+      openThread(target,true);
+      const until=Date.now()+12000;
+      const check=()=>{
+        if (auth!==token || !thread?.info || !sameChat(thread.info,target)) return;
+        const el=$('composer').querySelector('.file-chips');
+        if (el && sameChat(el.row,target) && !el.locked()) {
+          if (attachFiles(el.draftKey,files)) show('已加入草稿，请核对后发送。');
+          return;
+        }
+        if (Date.now()<until && !el && !$('composer').querySelector('.chat-state')) setTimeout(check,250);
+        else show('当前对话暂不可引用文件，请等待任务结束并核对追问权限。');
+      };
+      setTimeout(check,100);
+    }));
+    if (!available.length && !createGrant(row)) dlg.append(element('p','control-info','没有已授权的对话，请在电脑端核对。'));
+  });
+  return false;
+}
+function fileComposer(row,key,form,input,toolbar) {
+  const chips=element('div','file-chips','');
+  chips.row=row;
+  chips.draftKey=key;
+  chips.locked=()=>input.disabled || sending.has(key);
+  const auth=token;
+  const plus=button('＋','plain file-plus',()=>{
+    if (chips.locked()) return;
+    const current=document.querySelectorAll('.turn-files');
+    const latest=Array.from(current).reverse().find(el=>fileCards.get(el) && sameChat(row,fileCards.get(el)));
+    const recent=latest && fileTurns.get(JSON.stringify([deviceId(row),row.project,fileCards.get(latest).id]))?.data?.items;
+    fileDesk.open(row,{items:recent||[],select: async list=>{
+      if (auth!==token || chips.locked()) return false;
+      return attachFiles(key,list);
+    }});
+  });
+  plus.title='引用项目文件';
+  plus.setAttribute('aria-label',plus.title);
+  chips.draw=()=>{
+    chips.replaceChildren();
+    const list=filesFor(key);
+    chips.hidden=!list.length;
+    for (const f of list) {
+      const remove=button((f.name||'待复核文件')+'  ×','file-chip',()=>{
+        if (!chips.locked()) setFileDraft(key,filesFor(key).filter(x=>x.id!==f.id));
+      });
+      remove.title='移除 '+(f.name||'引用');
+      chips.append(remove);
+    }
+    if(list.length) chips.append(element('small','','引用路径，Codex 按原权限读取'));
+  };
+  input.before(chips);
+  if(toolbar) toolbar.prepend(plus);
+  else input.after(plus);
+  chips.draw();
+  // Session storage only retains opaque references. Recover labels over
+  // the encrypted channel before allowing the restored draft to be sent.
+  const saved=filesFor(key);
+  if (saved.some(f=>!f.name)) {
+    (async()=>{
+      const refreshed=[];
+      for(const f of saved) {
+        if (auth!==token || filesFor(key)!==saved) return;
+        try {
+          const {item}=await fileRPC(row,{op:'stat',id:f.id});
+          refreshed.push(item?.version===f.version ? item : f);
+        } catch { refreshed.push(f); }
+      }
+      if(auth===token && filesFor(key)===saved) setFileDraft(key,refreshed);
+    })();
+  }
+  return plus;
+}
+function fileText(key,text) {
+  const selected=filesFor(key);
+  return selected.length ? text+fileMarker+selected.length+' 项]' : text;
+}
+function reviewChange(key,index,old,current) {
+  reviewFiles('复核引用文件',(dlg,close)=>{
+    const size = x=>x && Number.isFinite(x.size)?Math.ceil(x.size/1024)+' KB · '+new Date(x.mtime*1000).toLocaleString():'需重新确认';
+    dlg.append(element('b','',old.name||'已选文件'),element('p','control-warning',current?'引用后文件发生变化，发送已暂停。':'文件不存在、已移动或无权读取。'),
+      element('p','control-info','加入草稿时　'+size(old)));
+    function change(use) {
+      const list=filesFor(key).slice();
+      if(list[index]===old) {
+        list.splice(index,1,...(use?[current]:[]));
+        setFileDraft(key,list);
+      }
+      close();
+    }
+    if (current) dlg.append(element('p','control-info','当前版本　'+size(current)),
+      button('使用当前版本','solid file-target',()=>change(true)));
+    dlg.append(button('移除此文件','plain file-target',()=>change(false)));
+  });
+}
+async function prepareFiles(row,key,request,parent) {
+  const list=filesFor(key);
+  if (!list.length) return true;
+  if(request.text.length>4000) {show('请缩短消息，为文件引用预留 32 个字符。');return false;}
+  const body=await fingerprint(utf8.encode(request.text));
+  const auth=token;
+  try {
+    const reply=await fileRPC(row,{op:'prepare',body,id:request.id,parent,refs:compactRefs(list)});
+    if(auth!==token || list!==filesFor(key)) return false;
+    if(Number.isInteger(reply.changed)) {
+      reviewChange(key,reply.changed,list[reply.changed],reply.current);
+      return false;
+    }
+    if(reply.ready) {
+      if (list.some(f=>!f.name)) {
+        show('请先核对恢复的引用。若文件名未显示，请移除后重新选择。');
+        return false;
+      }
+      return true;
+    }
+  } catch (err) {
+    if(auth===token) show(err.message || '无法核对文件，请在原电脑重新授权。');
+    return false;
+  }
+  show('文件未确认，请稍后重试。');
+  return false;
+}
+
 function conversationInput(item, tools, root, steering) {
   const label = steering ? '补充说明' : '回复';
   const after = !steering && canContinue(item) ? item.followup : null;
@@ -2350,10 +2955,12 @@ function conversationInput(item, tools, root, steering) {
   }
   form.append(row);
   root.append(form);
+  const fileAdd = !steering && docked && fileActions ? fileComposer(item,key,form,input,row) : null;
   const defaultCaution = caution.textContent;
   let submitted = false;
   function update() {
     input.disabled = submitted || sending.has(key);
+    if (fileAdd) fileAdd.disabled = input.disabled;
     if (edit) edit.disabled = input.disabled || !!input.value;
     if (picker) picker.controls.disabled = input.disabled;
     if (inherit) {
@@ -2370,7 +2977,7 @@ function conversationInput(item, tools, root, steering) {
       if (caution.textContent !== defaultCaution && $('message').textContent === caution.textContent)
         $('message').hidden = true;
       caution.textContent = defaultCaution;
-      if (input.value.trim() === detail.accepted.text) {
+      if (input.value.trim() === detail.accepted.text.split(fileMarker)[0]) {
         input.value = '';
         if (docked) input.style.height = 'auto';
       }
@@ -2394,7 +3001,7 @@ function conversationInput(item, tools, root, steering) {
     e.preventDefault();
     const text = input.value.trim();
     if (!form.isConnected || !text || send.disabled || sending.has(key)) return;
-    if (/anp_[A-Za-z0-9_-]{24}/.test(text)) {
+    if (containsSecret(text) || text.includes(fileMarker)) {
       show('回复中包含项目验证码，未发送。请只在「验证此项目」中填写。');
       input.focus();
       return;
@@ -2408,11 +3015,13 @@ function conversationInput(item, tools, root, steering) {
       await sync();
       return;
     }
-    const retry = previous?.text === text && !previous.retry_of && sameChoice(previous, choice);
+    if(!fileAdd && filesFor(key).length) return show('当前无法验证草稿文件，请恢复文件连接后再发送。');
+    const outgoing = fileText(key,text);
+    const retry = previous?.text === outgoing && !previous.retry_of && sameChoice(previous, choice);
     const request = {
       action: steering ? 'steer' : 'continue',
       id: retry ? previous.id : crypto.randomUUID(),
-      text,
+      text:outgoing,
       ...choice,
       ...(inherit ? { permission_mode: 'inherit' } : {}),
       ...(steering ? { running_id: item.followup.id } : {}),
@@ -2422,6 +3031,7 @@ function conversationInput(item, tools, root, steering) {
     update();
     let posted = false;
     try {
+      if (fileAdd && !(await prepareFiles(item,key,request,item.id))) return;
       if (inherit && !(await verifier.sign(request))) return;
       if (!form.isConnected || auth !== token) return;
       retryIds.set(key, request);
@@ -4535,7 +5145,7 @@ let createProjects = [],
 const newDrafts = new Map();
 const draftTTL = 24 * 60 * 60 * 1000;
 const draftKey = (row) => JSON.stringify([deviceId(row), row.project]);
-const containsSecret = (text) => /anp_|an_(phone|invite|pair|agent|owner)_/.test(text);
+const containsSecret = (text) => /anp_|anf_|an_(phone|invite|pair|agent|owner)_/.test(text);
 // Restore only after authenticating the same account. Local storage follows the
 // private-device login choice. No answers, approvals or signing data go here.
 let workStore = '', cacheStore = '', preview = null;
@@ -4694,6 +5304,7 @@ function composeNew(row) {
   }
   const discard = button('清除草稿', 'plain', () => {
     newDrafts.delete(key);
+    setFileDraft(newFileKey(row),[]);
     saveNewDrafts();
     composeNew(row);
   });
@@ -4741,6 +5352,7 @@ function composeNew(row) {
   const hint = element('div', 'start-hint', '');
   hint.setAttribute('role', 'status');
   form.append(info, input, controls);
+  const newFiles=fileActions ? fileComposer(row,newFileKey(row),form,input,null) : null;
   if (write) form.append(note('Codex 可修改项目文件并执行命令。请核对项目和任务。', 'desktop'));
   else if (inherit) form.append(note('新对话仅允许只读访问。此项目仍需验证，不能写入项目文件。'));
   const verifier = inherit ? projectVerifier({ ...grant, id: 'new' }, form, update, fail, true) : null;
@@ -4752,10 +5364,11 @@ function composeNew(row) {
   let busy = false;
   function update() {
     input.disabled = busy;
+    if (newFiles) newFiles.disabled = busy;
     if (inherit) send.hidden = !verifier.action.hidden;
     send.disabled = busy || !!reselect || !input.value.trim() || (inherit && !verifier.ready());
     discard.disabled = busy;
-    discard.hidden = !newDrafts.has(key);
+    discard.hidden = !newDrafts.has(key) && !filesFor(newFileKey(row)).length;
   }
   function save(id) {
     const text = input.value;
@@ -4789,8 +5402,9 @@ function composeNew(row) {
   verifier?.open();
   async function submit() {
     if (busy || !current() || send.disabled || newDrafts.get(key)?.id) return;
+    if (!newFiles && filesFor(newFileKey(row)).length) return fail('请恢复文件连接后再发送。');
     const text = input.value.trim();
-    if (containsSecret(text)) return fail('请将验证码或令牌从消息中移除。');
+    if (containsSecret(text) || text.includes(fileMarker)) return fail('请将验证码或令牌从消息中移除。');
     if (!crypto.randomUUID) return fail('请使用 HTTPS 安全连接后重试。');
     $('historyError').hidden = true;
     busy = true;
@@ -4802,11 +5416,12 @@ function composeNew(row) {
       id: crypto.randomUUID(),
       epoch: grant.epoch,
       access: grant.access,
-      text,
+      text:fileText(newFileKey(row),text),
       model: model.value || null,
       effort: effort.value || null,
     };
     try {
+      if (newFiles && !(await prepareFiles(row,newFileKey(row),request,'new'))) return;
       if (inherit && !(await verifier.sign(request))) return;
       if (!current()) return;
       const latest = createGrant(row);
@@ -4855,6 +5470,7 @@ function composeNew(row) {
           if (result.id !== draft.id) throw new Error();
           if (result.status === 'bound' && result.session) {
             newDrafts.delete(key);
+            setFileDraft(newFileKey(row),[]);
             saveNewDrafts();
             closeHistory();
             navigate(deviceId(row), row.project);
@@ -5139,6 +5755,8 @@ function drawDirectory() {
   $('recent').hidden = $('pinned').hidden = $('running').hidden = $('devices').hidden = true;
   $('dirEmpty').hidden = true;
   const local = deviceRows.find((r) => r.project === projectKey);
+  $('projectFiles').hidden = !local?.project || !!query;
+  $('projectFiles').onclick = () => fileDesk.open({...local,session:null,id:null});
   $('newChat').hidden = !local?.project || !!query;
   const saved = local && newDrafts.get(draftKey(local));
   $('newLabel').textContent = saved?.id ? '查看新建进度' : saved ? '继续新建 · 草稿' : '新建对话';
@@ -5544,7 +6162,9 @@ function conversationURL(row, turn) {
   return scope ? '/#chat/' + scope + (opaqueID(turn) ? '/' + turn : '') : '';
 }
 function routeFromHash() {
-  const [prefix, key, turn, extra] = location.hash.split('/');
+  const [prefix, key, turn, extra, version, ...rest] = location.hash.split('/');
+  if (prefix === '#chat' && opaqueID(key) && turn === 'file' && opaqueID(extra) &&
+      opaqueID(version) && !rest.length) return {key, file:{id:extra,version}};
   if (prefix === '#chat' && opaqueID(key) && (!turn || opaqueID(turn)) && !extra)
     return { key, turn };
 }
@@ -5581,6 +6201,7 @@ async function followChatRoute(route) {
   }
   if (route.turn) await locateText({ ...row, id: route.turn, kind: 'message' }, '', true);
   else await openThread(row, true, true, true);
+  if (route.file && activeChat(row)) fileDesk.open(row,{route:route.file});
   return true;
 }
 
@@ -5678,6 +6299,7 @@ window.addEventListener('storage', e => {
       savedLogin('sessionStorage') !== token) clearLogin(false);
 });
 function clearWorkspace(announce) {
+  fileDesk.reset();
   if (announce && workStore) logoutBus?.postMessage(workStore);
   releaseTab?.();
   workTab = '';
@@ -6201,6 +6823,8 @@ function layout() {
   $('threadMeta').hidden = !chat;
   $('threadMore').hidden = !chat || !thread.info?.id || !Object.hasOwn(thread.info, 'pinned');
   $('chatRefresh').hidden = !chat;
+  $('threadFiles').hidden = !chat || !thread.info?.project;
+  fileDesk.update();
 
   document.title = 'AgentNote · ' + (thread ? '对话' : browsing ? '对话目录' : tasksOnly ? '任务' : '通知中心');
   workspaceTitle();
@@ -6251,6 +6875,8 @@ function chatTurn(item, previousText) {
       block.append(element('div', 'model-hint', '已选 ' + modelLabel(item.selected_model, item.selected_effort)));
     if (item.progress?.length) block.append(progressPanel(item.progress, false));
     block.append(text);
+    if (item.category==='stop' && !item.history && item.full_text && item.session && item.project && fileActions)
+      block.append(turnCard(item));
     const copy = copyControl(content, '复制回答');
     copy.prepend(icon('copy'));
     block.append(copy);
@@ -6819,6 +7445,7 @@ function clearLogin(announce = true) {
   closeExtras();
   searchEnabled = false;
   $('openFavorites').hidden = $('searchText').hidden = true;
+  stopFileCalls();
   projectKeys.clear();
   keyTransaction((store) => store.clear());
   token = '';
@@ -6831,6 +7458,7 @@ function clearLogin(announce = true) {
   items = [];
   nodes.clear();
   expanded.clear();
+  clearFileDrafts();
   drafts.clear();
   retryIds.clear();
   modelChoices.clear();
@@ -7024,6 +7652,7 @@ async function sync(onConnected, automatic = false) {
     searchEnabled = result.supports_search === true;
     $('openFavorites').hidden = $('searchText').hidden = !searchEnabled;
     mediaActions = result.media_actions === true;
+    fileActions = result.file_actions === true;
     historyConnect = result.history_connect === true;
     if (thread?.chat) {
       thread.fromCache = false;
@@ -7902,6 +8531,12 @@ action('deviceFocus', async () => {
 
 // Phone-only preferences. Server time anchors pauses even if this phone travels.
 const icons = {
+  table: 'M4 4h16v16H4z M4 9h16M4 14h16M10 9v11',
+  grid: 'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',
+  transfer: 'M7 3v15M3 14l4 4 4-4M17 21V6m-4 4 4-4 4 4',
+  upload: 'M12 15V3M7 8l5-5 5 5M4 15v5h16v-5',
+  star: 'm12 3 2.9 5.8 6.4.9-4.65 4.55 1.1 6.4L12 17.6l-5.75 3.05 1.1-6.4L2.7 9.7l6.4-.9z',
+  clip: 'M21 11 12 20a6 6 0 0 1-8-8L14 2a4 4 0 0 1 5.7 5.7L9.3 18.1a2.1 2.1 0 0 1-3-3l9-9',
   bookmark: 'M6 3h12v18l-6-4-6 4z',
   sidebar: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M9 4v16',
   expand: 'M8 4H4v4M16 4h4v4M20 16v4h-4M8 20H4v-4',
@@ -7958,6 +8593,1473 @@ function icon(name) {
   return svg;
 }
 for (const node of document.querySelectorAll('[data-icon]')) node.append(icon(node.dataset.icon));
+// File browser start
+// Encrypted project browser. A single active pane owns the plaintext; tabs
+// keep only entry metadata and a reading position. Never put paths in URLs.
+const fileDesk = (() => {
+  const desk = $('appFiles');
+  const make = (tag, css, ...children) => {
+    const el = element(tag, css, '');
+    el.append(...children.filter(v => v != null));
+    return el;
+  };
+  const box = (css, ...children) => make('div', 'fd-' + css, ...children);
+  const bar = (...kids) => box('bar', ...kids);
+  const small = text => element('small', '', text);
+  const label = text => element('strong', '', text);
+  const current = (el, on) => {
+    el.setAttribute('aria-pressed', String(!!on));
+    return el;
+  };
+  const act = (text, glyph, run, css = 'plain') => {
+    const el = button('', 'fd-act ' + css, run);
+    if (glyph) el.append(icon(glyph));
+    if (text) el.append(element('span', '', text));
+    return el;
+  };
+  const tool = (name, glyph, fn) => {
+    const b = act('', glyph, fn, 'plain fd-tool');
+    b.title = name;
+    b.setAttribute('aria-label', name);
+    return b;
+  };
+  const metadata = (name, text) => box('meta', small(name), label(text));
+  const types = {dir:'目录',image:'图片',pdf:'PDF',table:'数据表',text:'文档和代码',log:'日志',other:'其他'};
+  const glyph = f => ({dir:'project',image:'image',table:'table',log:'shell',text:'file',pdf:'file'})[f.kind] || 'file';
+  const badge = f => box('badge ' + (Object.hasOwn(types, f.kind) ? f.kind : 'other'), icon(glyph(f)));
+  const reference = f => ({id:f.id, version:f.version});
+  const time = t => t ? new Date(t*1000).toLocaleString('zh-CN', {
+    month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit',
+  }) : '';
+  const header = (title, detail = '') => box('title', label(title), detail ? small(detail) : null);
+  const safeMessage = e => e?.message || '未能连接到原电脑，请稍后重试。';
+  const kinds = new Set(['image/png','image/jpeg','image/webp']);
+  const sessions = new Map();
+  let active, gate, running = 0, thumbQueue = [], thumbEpoch = 0;
+  const observers = new Map(), thumbnailReads = new Set();
+
+  // Lazy observers never hold detached cards indefinitely. Limit decryption
+  // concurrency before submitting requests, even when a whole grid is visible.
+  function drain() {
+    while (running < 2 && thumbQueue.length) {
+      const {img,row,item,auth,epoch,done} = thumbQueue.shift();
+      if (!img.isConnected || token !== auth || epoch !== thumbEpoch) { done(false); continue; }
+      const controller = new AbortController();
+      thumbnailReads.add(controller);
+      running++;
+      fileRPC(row, {op:'thumb', ...reference(item)}, {signal:controller.signal}).then(result => {
+        if (token !== auth || !img.isConnected || epoch !== thumbEpoch ||
+            !kinds.has(result.mime) || !result.data || controller.signal.aborted) return done(false);
+        img.src = 'data:' + result.mime + ';base64,' + result.data;
+        img.hidden = false;
+        img.classList.add('fd-thumb');
+        done(true);
+      }).catch(() => done(false)).finally(() => {
+        thumbnailReads.delete(controller);
+        running--;
+        drain();
+      });
+    }
+  }
+  const observer = new IntersectionObserver(entries => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      const req = observers.get(e.target);
+      observer.unobserve(e.target);
+      observers.delete(e.target);
+      if (req) thumbQueue.push(req);
+    }
+    drain();
+  }, {rootMargin:'100px'});
+  function cleanObservers() {
+    for (const [node, req] of observers) {
+      if (node.isConnected) continue;
+      observer.unobserve(node);
+      observers.delete(node);
+      req.done(false);
+    }
+  }
+  function thumb(row, item, img) {
+    if (!row?.project || item.kind !== 'image' || !token) return Promise.resolve(false);
+    return new Promise(done => {
+      const target = img.hidden ? img.parentElement : img;
+      if (!target) return done(false);
+      if (observers.has(target)) observers.get(target).done(false);
+      observers.set(target, {row,item,img,auth:token,epoch:thumbEpoch,done});
+      observer.observe(target);
+      setTimeout(cleanObservers, 1000);
+    });
+  }
+  function clearThumbnails() {
+    thumbEpoch++;
+    thumbnailReads.forEach(c => c.abort());
+    observer.disconnect();
+    observers.forEach(o => o.done(false));
+    observers.clear();
+    thumbQueue.forEach(o => o.done(false));
+    thumbQueue = [];
+    document.querySelectorAll('img.fd-thumb').forEach(img => {
+      img.removeAttribute('src');
+      img.hidden = true;
+    });
+  }
+
+  function currentDesk(s) { return s === active && token === s.auth && desk.open; }
+  function stopPage(s) {
+    if (s.screen === 'list' && s.scroller) s.memo.scroll = s.scroller.scrollTop;
+    if (s.file && s.scroller) s.offsets.set(s.file.id, [s.scroller.scrollTop, s.scroller.scrollLeft]);
+    s.request?.abort();
+    clearTimeout(s.logTimer);
+    clearTimeout(s.searchTimer);
+    s.scroller = null;
+    s.dispose?.();
+    s.dispose = null;
+    s.file = null;
+    if (s.transfer?.pending) {
+      s.transfer.pending = false;
+      s.transfer.status = '已取消，请核对电脑端状态';
+    }
+    s.transfer = null;
+    s.page++;
+    cleanObservers();
+  }
+  function sideLayout() {
+    const s = active;
+    const together = !!s && !s.parent && !!thread?.chat && !!thread.info &&
+      sameProject(s.row,thread.info) && !s.options.select &&
+      (pairWidth.matches || (!!s.side && matchMedia('(min-width: 800px)').matches));
+    const panel = !!s && !together;
+    const before = document.body.classList.contains('fd-beside');
+    const stayAtEnd = thread?.chat && $('jumpLatest').hidden;
+    const anchor = !stayAtEnd && before !== together && [...$('cards').children]
+      .find(el => el.getBoundingClientRect().bottom > $('threadBar').offsetHeight);
+    const anchorY = anchor?.getBoundingClientRect?.().top;
+    document.body.classList.toggle('fd-beside', together);
+    document.body.classList.toggle('fd-alone', panel);
+    $('inbox').inert = panel;
+    if (before !== together) {
+      if (stayAtEnd) jumpToEnd();
+      else if (anchor) window.scrollBy(0, anchor.getBoundingClientRect().top - anchorY);
+    }
+  }
+  function close() {
+    const s = active;
+    if (!s) return;
+    stopPage(s);
+    s.lifetime.abort();
+    gate?.close();
+    gate?.remove();
+    gate = null;
+    active = null;
+    if (desk.open) desk.close();
+    desk.replaceChildren();
+    sideLayout();
+    cleanObservers();
+    if (s.returnTo?.isConnected) s.returnTo.focus({preventScroll:true});
+  }
+  function reset() {
+    close();
+    clearThumbnails();
+    sessions.clear();
+  }
+  function frame(s, screen, title, sub, back, ...actions) {
+    stopPage(s);
+    s.screen = screen;
+    s.request = new AbortController();
+    const page = s.page;
+    const signal = s.request.signal;
+    const valid = () => currentDesk(s) && page === s.page && !signal.aborted;
+    const body = box('body');
+    const foot = box('foot');
+    const status = box('status');
+    status.setAttribute('role','status');
+    const progress = (done,total) => {
+      if (!valid() || !total) return;
+      status.textContent = '加密传输中　' + Math.min(100,Math.round(done*100/total)) + '%';
+      const meter = element('progress','','');
+      meter.max = total;
+      meter.value = done;
+      status.append(meter);
+    };
+    async function rpc(payload, reporting=false) {
+      if (!valid()) throw new DOMException('请求已取消','AbortError');
+      const result = await fileRPC(s.row,payload,{signal,onProgress:reporting ? progress : undefined});
+      if (!valid()) throw new DOMException('请求已取消','AbortError');
+      return result;
+    }
+    const fail = (e, retry) => {
+      if (!valid()) return;
+      if (e.status === 403 && screen !== 'pair') {
+        sessions.delete(s.namespace);
+        clearThumbnails();
+        s.memo = fresh();
+        s.rail.replaceChildren();
+        s.options = {};
+        pairing(s, safeMessage(e), true);
+        return;
+      }
+      status.classList.add('fd-warn');
+      status.replaceChildren(small(safeMessage(e)));
+      if (retry) status.append(act('重试','refresh',retry));
+    };
+    const head = box('head', tool(back ? '返回' : '关闭文件', 'prev', back || close),
+      header(title, sub), ...actions);
+    if (back) head.append(tool('关闭文件', 'close',close));
+    s.head = head;
+    s.tabs = box('tabs');
+    s.back = back || close;
+    s.scroller = body;
+    s.center.replaceChildren(s.tabs, head, status, body, foot);
+    if (s.screen !== 'list') requestAnimationFrame(()=> {
+      if (valid() && (!document.activeElement || document.activeElement===document.body ||
+          document.activeElement===desk)) head.querySelector('button')?.focus({preventScroll:true});
+    });
+    renderTabs(s);
+    return {valid,body,foot,status,signal,rpc,fail,head};
+  }
+
+  function fresh() {
+    return {id:'',scroll:0,sort:'name',desc:false,mode:'list',q:'',kind:'',dates:'',subtree:false,
+      branch:new Map(),tabs:[],entries:[],transfers:[],favorites:new Map()};
+  }
+  function pairing(s, message = '', already = false) {
+    s.namespace = '';
+    s.rail.hidden = true;
+    const view = frame(s,'pair','文件权限',projectPath(s.row),null);
+    const {body,status,valid,signal} = view;
+    body.classList.add('fd-center');
+    const card = box('card');
+    const detail = '文件内容在原电脑和本机之间端到端加密。对话正文、文件引用的文字仍按原设置同步。';
+    card.append(bar(badge({kind:'dir'}),header(s.row.project,deviceTitle(s.row)),
+      box('pill',icon('lock'),already ? '待核对' : '未配对')),
+      label('在原电脑取得配对码'), small('已有授权时运行以下命令。配对码一次有效，10 分钟内完成。'),
+      element('code','','~/.local/bin/agentnote-client mobile files pair'),
+      small('首次授权时，请在项目目录运行以下命令。把 results 换成允许查看的子目录。更改授权会撤销旧配对。'),
+      element('code','','~/.local/bin/agentnote-client mobile files readonly --allow results'),
+      small('还需要上传时，请指定单独的接收目录。'),
+      element('code','','~/.local/bin/agentnote-client mobile files upload --allow results --inbox uploads'));
+    const field = element('input','','');
+    field.type = 'password';
+    field.autocomplete = 'off';
+    field.spellcheck = false;
+    field.placeholder = '粘贴文件配对码';
+    field.setAttribute('aria-label', '文件配对码');
+    field.maxLength = 4096;
+    const connect = act('配对并打开文件','lock',async () => {
+      let code = field.value.trim();
+      field.value = '';
+      if (!code.startsWith('anf_')) { status.textContent='请粘贴原电脑生成的文件配对码。'; return; }
+      connect.disabled = true;
+      status.textContent = '正在与原电脑核验…';
+      try {
+        const pairing = pairFiles(s.row,code,{signal});
+        code = '';
+        const grant = await pairing;
+        if (!valid()) return;
+        const namespace = await fileNamespace(s.row);
+        if (!valid()) return;
+        if (!namespace) throw new Error('未能保存配对，请检查当前浏览器的存储权限。');
+        authorized(s,namespace,grant);
+        if (grant.temporaryPair) show('未能保存配对，关闭页面后需重新配对。');
+        if (typeof refreshTurnFiles==='function') refreshTurnFiles();
+      } catch (e) {
+        if (valid()) { status.textContent = safeMessage(e); connect.disabled = false; }
+      }
+    },'solid');
+    field.onkeydown = e => {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); connect.click(); }
+    };
+    if (message) card.append(box('tip',message));
+    card.append(label('在当前设备配对'), small(detail),field, connect,
+      small('配对码仅在这里使用。请勿发给 Codex 或粘贴到对话。未保持登录时，配对仅在当前页面有效。'));
+    if (already) card.append(act('重新检查','refresh',() => open(s.row,s.options)),
+      act('移除此设备的文件配对','lock',() => forget(s)));
+    body.append(card);
+  }
+
+  function authorized(s, namespace, grant) {
+    s.namespace = namespace;
+    s.grant = grant;
+    s.memo = sessions.get(namespace) || fresh();
+    if (!sessions.has(namespace)) {
+      if (sessions.size >= 8) sessions.delete(sessions.keys().next().value);
+      sessions.set(namespace,s.memo);
+    }
+    try {
+      const saved = localStorage.getItem('agentnote.files.stars.' + namespace);
+      if (saved) s.memo.favorites = new Map(JSON.parse(saved).slice(0,64));
+    } catch {}
+    s.rail.hidden = false;
+    s.memo.branch.clear();
+    s.selecting = !!s.options.select;
+    const {items,item,recent,upload} = s.options;
+    if (s.options.select) Object.assign(s.memo,{q:'',kind:'',dates:'',mode:'list',scroll:0});
+    if (items?.length && !item) s.memo.mode = 'turn';
+    else if (s.memo.mode === 'turn' && !items?.length) s.memo.mode = 'list';
+    if (recent) setMode(s,'recent');
+    else if (item && item.kind !== 'dir') preview(s,item);
+    else if (upload) uploadForm(s);
+    else if (item) toDir(s,item.id);
+    else listing(s);
+    if (!s.memo.branch.has('') && (s.screen!=='list' || s.memo.mode!=='list' || s.memo.id)) loadBranch(s,'');
+  }
+  async function open(row, options = {}) {
+    if (!token || !row?.project) return show('请先打开一个已授权的项目。');
+    close();
+    const center = box('main'), rail = element('aside','fd-rail','');
+    const s = active = {
+      auth:token, row:{...row}, options, center, rail, memo:fresh(), page:0, selected:new Map(),
+      offsets:new Map(), lifetime:new AbortController(),returnTo:document.activeElement,
+      parent:!!document.querySelector('dialog[open]'),
+    };
+    desk.replaceChildren(rail,center);
+    desk.classList.toggle('fd-picker',!!options.select);
+    if (s.parent) desk.showModal();
+    else desk.show();
+    sideLayout();
+    const view = frame(s,'pair','文件权限',projectPath(row));
+    rail.hidden = true;
+    view.status.textContent='正在核对设备与文件权限…';
+    try {
+      const namespace = await fileNamespace(row);
+      if (!view.valid()) return;
+      if (!namespace) return pairing(s);
+      const grant = await view.rpc({op:'status'});
+      if (options.route && view.valid()) {
+        const {item} = await view.rpc({op:'stat',...options.route});
+        options.item = item;
+      }
+      if (!view.valid()) return;
+      authorized(s,namespace,grant);
+    } catch (e) {
+      if (view.valid()) {
+        if (options.route && e.status===409) {
+          close();
+          show('文件已变化或当前账号没有访问权限。');
+          return;
+        }
+        pairing(s,safeMessage(e),true);
+      }
+    }
+  }
+
+  function sheetFor(s, title, draw) {
+    if (!currentDesk(s)) return;
+    gate?.close();
+    gate?.remove();
+    const modal = gate = element('dialog','fd-sheet','');
+    modal.setAttribute('aria-label',title);
+    const done = () => {
+      modal.close();
+      modal.remove();
+      if (gate === modal) gate = null;
+    };
+    const body = box('details');
+    modal.append(bar(label(title), tool('关闭','close',done)),body);
+    modal.oncancel = e => { e.preventDefault(); done(); };
+    modal.onclick = e => {
+      if (e.target !== modal) return;
+      const r = modal.getBoundingClientRect();
+      if (e.clientY < r.top || e.clientY > r.bottom || e.clientX < r.left || e.clientX > r.right) done();
+    };
+    document.body.append(modal);
+    modal.showModal();
+    draw(body,done);
+  }
+  function forget(s) {
+    sheetFor(s,'移除文件配对', (body,done) => {
+      body.append(small('此浏览器将失去项目文件访问权限。要撤销其他设备的权限，请在原电脑操作。'),
+        act('确认移除','lock',async event => {
+          const btn = event.currentTarget;
+          btn.disabled = true;
+          try {
+            await forgetFiles(s.row);
+            if (!currentDesk(s)) return;
+            done();
+            reset();
+            if (typeof refreshTurnFiles==='function') refreshTurnFiles();
+            show('已移除此浏览器的文件配对。');
+          } catch (e) { body.append(small(safeMessage(e))); btn.disabled = false; }
+        }, 'solid'));
+    });
+  }
+  function menu(s) {
+    sheetFor(s,'项目文件',(body,done) => {
+      const item = (name, glyph, fn) => body.append(act(name, glyph, () => { done(); fn(); }));
+      item('项目根目录','project',() => toDir(s,''));
+      item('最近修改','history',() => setMode(s,'recent'));
+      item('文件收藏','star',() => setMode(s,'favorites'));
+      item('传输记录','transfer',() => historyView(s,false));
+      if (s.grant.upload || s.memo.uploadDir) item('上传文件','upload',() => uploadForm(s));
+      item('文件权限','lock',() => permissions(s));
+      if (s.file) item('文件详情','file',() => details(s,s.file));
+    });
+  }
+  function permissions(s) {
+    const {body} = frame(s,'access','文件权限',projectPath(s.row),() => listing(s));
+    const {roots,upload,node} = s.grant;
+    const card = box('card',
+      bar(badge({kind:'dir'}),header(s.row.project,deviceTitle(s.row)),
+        box('pill',icon('lock'),upload ? '只读与上传':'只读')),
+      metadata('节点', String(node || '原电脑').slice(0,16)),
+      metadata('本机配对编号',String(s.grant.peer || '').slice(0,8)),
+      metadata('可见目录', Array.isArray(roots) ? roots.map(r => r.name || r).join('、') : '按电脑授权'),
+      metadata('上传到', s.memo.uploadDir?.path || (typeof upload === 'string' && upload) || '未开启'),
+      label('文件端到端加密'),
+      small('原电脑逐次核验目录和文件版本。对话中的文件名和引用文字按原同步设置处理，下载到本机的原件无法远程撤回。'),
+      act('重新检查','refresh',() => open(s.row)),
+      act('查看访问记录','history',() => historyView(s,true)),
+      act('移除此设备的文件配对','lock',() => forget(s)));
+    body.classList.add('fd-center');
+    body.append(card);
+  }
+  async function historyView(s, audit) {
+    const title = audit ? '文件访问记录' : '传输记录';
+    const {body,status,rpc,valid,fail} = frame(s,'records',title,projectPath(s.row),() => listing(s));
+    const names = {upload:'上传',download:'下载',preview:'预览',stat:'核验',list:'目录',
+      search:'搜索',recent:'最近修改',thumb:'缩略图',turn:'回合文件',prepare:'引用',status:'授权',origin:'来源'};
+    const dates = audit ? '记录来自原电脑，仅显示最近操作。' : '本窗口的近期传输，退出登录时清空。';
+    body.append(small(dates));
+    try {
+      if (audit) status.textContent = '正在向原电脑请求记录…';
+      const entries = audit ? (await rpc({op:'audit'})).items : s.memo.transfers;
+      if (!valid()) return;
+      status.textContent = '';
+      if (!entries?.length) body.append(blank('暂无记录','history'));
+      for (const record of entries) {
+        const text = audit ? record.ok ? '成功':'已拒绝' : record.status;
+        body.append(box('record', icon(record.op==='upload' ? 'upload' : 'file'),
+          header(record.name || names[record.op] || '文件操作',
+            [(names[record.op] || '操作'),time(record.time),record.destination,record.peer?.slice(0,8)].filter(Boolean).join(' · ')),
+          box('tag', text)));
+      }
+    } catch (e) { fail(e,() => historyView(s,audit)); }
+  }
+  function renderTabs(s) {
+    s.tabs.replaceChildren();
+    if (!s.namespace || s.options.select || s.screen==='pair') return;
+    const tabs = s.memo.tabs;
+    const top = current(act('文件','project',() => listing(s)),s.screen === 'list');
+    s.tabs.append(top);
+    for (const f of tabs) {
+      const activeTab = s.file?.id === f.id;
+      const choose = act(f.name,glyph(f),() => { if (!activeTab) preview(s,f); });
+      choose.title = f.path;
+      const tab = box('tab',choose,tool('关闭标签 ' + f.name,'close',() => {
+        s.memo.tabs = tabs.filter(t => t.id !== f.id);
+        if (activeTab) listing(s);
+        else renderTabs(s);
+      }));
+      if (activeTab) tab.classList.add('fd-picked');
+      s.tabs.append(tab);
+      if (activeTab) requestAnimationFrame(() => {
+        if (tab.isConnected) s.tabs.scrollLeft = Math.max(0,tab.offsetLeft - s.tabs.clientWidth + tab.offsetWidth);
+      });
+    }
+  }
+  function drawRail(s) {
+    if (!currentDesk(s) || !s.namespace) return;
+    const {rail,row,memo:m} = s;
+    const scroll = rail.querySelector('.fd-tree')?.scrollTop || 0;
+    const logo = element('img','','');
+    logo.src='/icon.svg';
+    logo.alt='';
+    const shortcuts = box('shortcuts',
+      act('最近修改','history',() => setMode(s,'recent')),
+      act('收藏','star',() => setMode(s,'favorites')),
+      act('传输记录','transfer',() => historyView(s,false)));
+    const tree = box('tree');
+    function branch(dir, depth) {
+      const nested = dir.kind === 'dir';
+      const open = nested && m.branch.has(dir.id);
+      const toggle = nested ? tool((open?'收起 ':'展开 ') + dir.name,open ? 'down' : 'next',() => {
+        if (open) { m.branch.delete(dir.id); drawRail(s); }
+        else loadBranch(s,dir.id);
+      }) : box('indent');
+      if (nested) toggle.setAttribute('aria-expanded',String(open));
+      const go = act(dir.name,glyph(dir),() => nested ? toDir(s,dir.id) : preview(s,dir));
+      go.title = dir.path || dir.name;
+      const node = box('branch',toggle,go);
+      if (dir.id === (s.file?.id || m.id)) node.classList.add('fd-picked');
+      node.style.paddingLeft = Math.min(6,depth)*12 + 'px';
+      tree.append(node);
+      if (open && depth < 12) {
+        const list = m.branch.get(dir.id);
+        if (!list) tree.append(small('正在打开…'));
+        else {
+          for (const child of list.slice(0,32)) branch(child,depth+1);
+          if (list.length >= 32) tree.append(act('查看整个目录','next',()=>toDir(s,dir.id)));
+        }
+      }
+    }
+    branch({id:'',name:row.project,kind:'dir'},0);
+    const chats = act('对话','',close);
+    const pages = bar(chats,current(act('文件','',() => listing(s)),true));
+    pages.classList.add('fd-segment');
+    const connect = box('device',icon('desktop'),label(deviceTitle(row)),small('已配对'));
+    const tools = bar(small('项目目录'), tool('刷新目录树','refresh',() => {
+      m.branch.clear();
+      loadBranch(s,'');
+    }));
+    const compact = tool('收起侧栏','sidebar',() => desk.classList.add('fd-fold'));
+    rail.replaceChildren(bar(logo,label('AgentNote'),compact),connect,pages,
+      act('搜索项目文件','search',() => {
+        if (s.screen !== 'list') listing(s);
+        s.center.querySelector('input[type=search]')?.focus();
+      },'plain fd-find'),
+      shortcuts,tools,tree,
+      act(s.grant.upload ? '只读与上传' : '文件只读','lock',() => permissions(s),'plain fd-shield'));
+    tree.scrollTop = scroll;
+    if (!s.head.querySelector('.fd-unfold')) {
+      const unfold = tool('展开侧栏','sidebar',() => desk.classList.remove('fd-fold'));
+      unfold.classList.add('fd-unfold');
+      s.head.prepend(unfold);
+    }
+  }
+  async function loadBranch(s, id) {
+    if (!currentDesk(s) || !wideView.matches) return;
+    const m = s.memo;
+    m.branch.set(id,null);
+    drawRail(s);
+    try {
+      const result = await fileRPC(s.row,{op:'list',id},{signal:s.lifetime.signal});
+      if (!currentDesk(s) || m !== s.memo || m.branch.get(id) !== null) return;
+      m.branch.set(id,result.items);
+      m.uploadDir = result.uploadDir;
+      drawRail(s);
+    } catch (e) {
+      if (!currentDesk(s) || m !== s.memo) return;
+      m.branch.delete(id);
+      drawRail(s);
+    }
+  }
+  function toDir(s, id) {
+    Object.assign(s.memo,{id,scroll:0,mode:'list',q:'',kind:'',dates:'',subtree:false});
+    listing(s);
+  }
+  function setMode(s, mode) {
+    Object.assign(s.memo,{mode,q:'',kind:'',dates:'',scroll:0});
+    listing(s);
+  }
+  function blank(text, image='project') {
+    return box('empty',icon(image),small(text));
+  }
+  function selectMenu(title, opts, value, fn) {
+    const el = element('select','fd-select','');
+    el.setAttribute('aria-label',title);
+    for (const [v,text] of Object.entries(opts)) el.append(new Option(text,v));
+    el.value = value;
+    el.onchange = () => fn(el.value);
+    return el;
+  }
+  function crumb(s, result) {
+    const path = box('path',act(s.row.project,'',() => toDir(s,'')));
+    const seen = new Set(['']);
+    for (const f of [...(result?.parents || []),result?.dir]) {
+      if (!f?.id || seen.has(f.id)) continue;
+      seen.add(f.id);
+      path.append(icon('next'),act(f.name,'',() => toDir(s,f.id)));
+    }
+    requestAnimationFrame(() => { path.scrollLeft = path.scrollWidth; });
+    return path;
+  }
+  function filtering(s, run) {
+    const m = s.memo;
+    const values = {...m};
+    sheetFor(s,'排序与筛选',(body,done) => {
+      const order = selectMenu('排序',{name:'名称',time:'修改时间',size:'文件大小'},m.sort,v => values.sort=v);
+      const dir = selectMenu('顺序',{asc:'升序',desc:'降序'},m.desc?'desc':'asc',v => values.desc=v==='desc');
+      const kind = selectMenu('类型',{'':'全部类型',...types},m.kind,v => values.kind=v);
+      const dates = selectMenu('修改时间',{'':'不限时间',today:'今天',week:'近 7 天',month:'近 30 天',custom:'自定义日期'},
+        m.dates,v => {values.dates=v; custom.hidden = v !== 'custom';});
+      const start = element('input','',''), end = element('input','','');
+      start.type=end.type='date';
+      start.setAttribute('aria-label','起始日期');
+      end.setAttribute('aria-label','结束日期');
+      start.value=m.start || '';
+      end.value=m.end || '';
+      const custom = box('details',small('起始日期（本地时间）'),start,small('结束日期（含当天）'),end);
+      custom.hidden=m.dates!=='custom';
+      const area = selectMenu('搜索范围',{all:'整个项目',folder:'当前目录及其子目录'},m.subtree?'folder':'all',
+        v => values.subtree=v==='folder');
+      body.append(small('排序'),bar(order,dir),small('文件类型'),kind,
+        small('修改时间 · ' + Intl.DateTimeFormat().resolvedOptions().timeZone),dates,custom,
+        small('搜索范围'),area,
+        bar(act('重置','',() => {done(); Object.assign(m,{sort:'name',desc:false,kind:'',dates:'',subtree:false});run();}),
+        act('应用筛选','check',() => {
+          if (values.dates === 'custom' && start.value && end.value && start.value > end.value) {
+            start.setCustomValidity('请检查日期范围。');
+            start.reportValidity();
+            start.setCustomValidity('');
+            return;
+          }
+          done();
+          for (const k of ['sort','desc','kind','dates','subtree']) m[k]=values[k];
+          m.start=start.value;
+          m.end=end.value;
+          run();
+        },'solid')));
+    });
+  }
+  function timeRange(m) {
+    const d = new Date();
+    d.setHours(0,0,0,0);
+    if (m.dates==='custom') {
+      const end = m.end && new Date(m.end + 'T00:00');
+      if (end) end.setDate(end.getDate()+1);
+      return {since:m.start ? +new Date(m.start+'T00:00')/1000 : 0,...(end ? {until:+end/1000} : {})};
+    }
+    const days = {week:6,month:29,today:0}[m.dates];
+    if (days==null) return {};
+    d.setDate(d.getDate()-days);
+    return {since:d.getTime()/1000};
+  }
+
+  function star(s, f, action) {
+    const m = s.memo;
+    const chosen = m.favorites.has(f.id);
+    const toggle = current(tool((chosen ? '取消收藏 ' : '收藏 ') + f.name,'star',() => {
+      if (chosen) m.favorites.delete(f.id);
+      else if (m.favorites.size >= 64) return show('本项目最多收藏 64 项。');
+      else m.favorites.set(f.id,f.version);
+      try {
+        localStorage.setItem('agentnote.files.stars.'+s.namespace,JSON.stringify([...m.favorites]));
+      } catch { show('浏览器暂时无法保存，收藏仅本窗口可见。'); }
+      toggle.replaceWith(star(s,f,action));
+      action?.();
+    }),chosen);
+    if (chosen) toggle.classList.add('fd-starred');
+    return toggle;
+  }
+  async function cite(s, entries) {
+    if (!entries.length || !currentDesk(s)) return;
+    const target = !s.options.select && thread?.info && sameProject(thread.info,s.row) ? thread.info : s.row;
+    const handler = s.options.select || (list => addProjectFiles(target,list));
+    const inline = !s.options.select && document.body.classList.contains('fd-beside') && activeChat(target);
+    if (!inline) close();
+    try {
+      if ((await handler(entries)) !== false && inline && currentDesk(s)) {
+        s.selected.clear();
+        s.selecting = false;
+        if (s.screen === 'list') listing(s);
+        show('已加入当前对话草稿，发送前可移除。');
+      }
+    } catch (e) { if (s.auth===token) show(safeMessage(e)); }
+  }
+  function choose(s, f) {
+    if (s.selected.has(f.id)) s.selected.delete(f.id);
+    else if (s.selected.size>=8) { s.center.querySelector('.fd-status').textContent='每份草稿最多 8 个文件。'; return; }
+    else s.selected.set(f.id,f);
+    for (const node of s.center.querySelectorAll('[data-pick]')) {
+      const chosen = s.selected.has(node.dataset.pick);
+      current(node,chosen);
+      node.closest('.fd-entry')?.classList.toggle('fd-picked',chosen);
+    }
+    listFooter(s);
+  }
+  function listFooter(s) {
+    const footer = s.center.querySelector('.fd-foot');
+    if (!s.selecting) {
+      const permission = act(s.grant.upload ? '只读与上传' : '文件只读','lock',() => permissions(s));
+      footer.replaceChildren(permission,act('选择文件','select',() => {
+        s.selecting=true;
+        listing(s);
+      },'fd-soft'));
+      return;
+    }
+    const chips = box('chips');
+    for (const f of s.selected.values()) {
+      const chip = act(f.name,'close',()=>choose(s,f),'fd-soft');
+      chip.title='移除 '+f.path;
+      chips.append(chip);
+    }
+    const add = act('加入草稿' + (s.selected.size ? ' · '+s.selected.size : ''),'check',
+      () => cite(s,[...s.selected.values()]),'solid');
+    add.disabled=!s.selected.size;
+    footer.replaceChildren(chips,bar(
+      act(s.options.select?'取消':'结束选择','',() => {
+        if (s.options.select) return close();
+        s.selecting=false;
+        s.selected.clear();
+        listing(s);
+      }),add));
+    footer.classList.add('fd-multi');
+  }
+  function fileRow(s, f, grid=false) {
+    const dir = f.kind === 'dir';
+    const select = s.selecting && !dir && !f.missing;
+    const row = box('entry');
+    const info = dir ? '文件夹' : byteSize(f.size);
+    const size = [info,(grid && f.mtime ? time(f.mtime).split(' ').at(-1) : time(f.mtime))].filter(Boolean).join('　');
+    const secondary = f.missing ? '引用不可用，可取消收藏' :
+      (s.memo.mode !== 'list'||s.memo.q) && f.path && f.path!==f.name ? f.path+' · '+size:size;
+    const entry = act('','',() => {
+      if (blocked) { blocked=false; return; }
+      if (select) return choose(s,f);
+      if (dir) toDir(s,f.id);
+      else preview(s,f);
+    },'plain fd-entry-main');
+    entry.disabled=!!f.missing;
+    let hold, blocked = false;
+    entry.onpointerdown = e => {
+      if (e.pointerType==='mouse') return;
+      blocked=false;
+      hold=setTimeout(() => {blocked=true;details(s,f);},600);
+    };
+    entry.onpointermove = entry.onpointerleave = entry.onpointercancel = entry.onpointerup = () => clearTimeout(hold);
+    entry.oncontextmenu = e => { e.preventDefault(); clearTimeout(hold); details(s,f); };
+    if (select) {
+      entry.dataset.pick=f.id;
+      const on = s.selected.has(f.id);
+      current(entry,on);
+      row.classList.toggle('fd-picked',on);
+      entry.append(box('tick',icon('check')));
+    }
+    const em = badge(f);
+    if (grid && f.kind === 'image') {
+      const img=element('img','','');
+      img.alt='';
+      img.hidden=true;
+      em.append(img);
+      thumb(s.row,f,img);
+    }
+    entry.append(em,header(f.name,secondary));
+    row.append(entry);
+    if (dir) entry.append(icon('next'));
+    if (s.memo.mode==='favorites' || s.memo.favorites.has(f.id))
+      row.append(star(s,f,() => {if (s.memo.mode==='favorites') row.remove();}));
+    if (!f.missing) row.append(tool('文件操作 '+f.name,'more',()=>details(s,f)));
+    return row;
+  }
+  function details(s,f) {
+    sheetFor(s,f.name,async (body,done) => {
+      const dir=f.kind==='dir';
+      const action = (text, icon, fn) => act(text,icon,() => {done(); fn();});
+      body.append(bar(badge(f),header(f.name,f.path),star(s,f)),
+        metadata('修改时间',time(f.mtime) || '未知'));
+      if (!dir) body.append(metadata('大小',byteSize(f.size)));
+      body.append(action(dir?'打开文件夹':'预览文件',glyph(f),() => dir ? toDir(s,f.id) : preview(s,f)));
+      if (!dir) {
+        if (f.download) body.append(action('下载原件','save',() => download(s,f)));
+        body.append(action('引用到对话','chat',() => cite(s,[f])));
+      }
+      body.append(action('在文件夹中显示','project',() => toDir(s,f.parent || '')));
+      if (dir) return;
+      const chat = s.row.session ? s.row : catalog?.find(c=>c.session && sameProject(c,s.row));
+      const link = chat && conversationURL(chat);
+      if (link && opaqueID(f.id) && opaqueID(f.version)) {
+        body.append(action('在新窗口预览','expand',() => {
+          const url=link+'/file/'+f.id+'/'+f.version;
+          const win=matchMedia('(display-mode: standalone)').matches ? null : window.open(url,'_blank');
+          if (win) win.opener=null;
+          else preview(s,f);
+        }));
+      }
+      try {
+        const {mid} = await fileRPC(s.row,{op:'origin', ...reference(f)},{signal:s.lifetime.signal});
+        if (mid && opaqueID(mid) && currentDesk(s) && body.isConnected)
+          body.append(action('回到原对话','reply',async () => {
+            try {
+              const msg = await api('inbox?id=' + encodeURIComponent(mid));
+              if (!currentDesk(s)) return;
+              if (!sameProject(s.row,msg) || msg.id!==mid || !msg.session) throw new Error();
+              close();
+              await locateText({...msg,kind:'message'});
+            } catch { if (s.auth === token) show('原对话不可用或已经清理。'); }
+          }));
+      } catch {} // Missing origin never blocks regular preview or download.
+    });
+  }
+  function listing(s) {
+    const m = s.memo;
+    const position = m.scroll;
+    const more = tool('文件选项','more',() => menu(s));
+    const upload = tool('上传文件','upload',() => uploadForm(s));
+    upload.hidden = !s.grant.upload && !m.uploadDir;
+    const v = frame(s,'list',s.options.select ? '选择文件' : s.row.project,deviceTitle(s.row),null,upload,more);
+    const {body,status,valid,rpc,fail} = v;
+    drawRail(s);
+    const field = element('input','','');
+    field.type = 'search';
+    field.placeholder = '搜索项目内的文件和目录';
+    field.setAttribute('aria-label',field.placeholder);
+    field.autocomplete = 'off';
+    field.value=m.q;
+    const find = box('search',icon('search'),field);
+    const grid = current(tool(m.grid?'列表视图':'网格视图',m.grid?'list':'grid',()=>{
+      m.grid=!m.grid;
+      listing(s);
+    }),m.grid);
+    const filters = tool('排序与筛选','sliders',()=>{
+      filtering(s,() => {m.scroll=0; run();});
+    });
+    const modes=box('modes');
+    if (s.options.items?.length) modes.append(current(act('本轮文件','',()=>setMode(s,'turn')),m.mode==='turn'));
+    for (const [mode,title] of [['list','全部'],['recent','最近修改'],['favorites','收藏']])
+      modes.append(current(act(title,'',() => setMode(s,mode)),m.mode===mode));
+    const tools = bar(modes,filters,grid);
+    const list = box('list');
+    const heading = box('list-heading');
+    const end = box('end');
+    const summary = box('summary');
+    const pages = box('pages',list,end);
+    body.append(find,tools,heading,summary,pages);
+    body.classList.add('fd-listing');
+    list.classList.toggle('fd-grid',!!m.grid);
+    listFooter(s);
+    let generation=0;
+    let controller;
+    function missing(id) { return {id,name:'暂时无法访问',kind:'other',missing:true}; }
+    async function run(append=false, offset=0, scan=0, restore=0) {
+      const id = ++generation;
+      controller?.abort();
+      controller = new AbortController();
+      const here = () => valid() && generation === id;
+      status.classList.remove('fd-warn');
+      status.replaceChildren();
+      if (!append) {
+        body.scrollTop=0;
+        heading.replaceChildren();
+        summary.replaceChildren();
+        list.replaceChildren();
+        m.entries = [];
+      }
+      end.replaceChildren(small('正在向电脑请求文件…'));
+      const range=timeRange(m);
+      let op = m.q ? 'search' : m.mode;
+      const at = op==='list' || m.subtree ? m.id : '';
+      const params = {op,id:at,offset,kind:m.kind,sort:m.sort,desc:m.desc,...range};
+      if (op==='recent') Object.assign(params,{sort:'time',desc:true});
+      if (op==='search') params.q=m.q;
+      if (scan) params.scan=scan;
+      let result;
+      try {
+        if (op==='turn') {
+          const entries=s.options.items || [];
+          result={items:entries.slice(offset,offset+50),more:entries.length>offset+50};
+        } else if (op==='favorites') {
+          const entries=[...m.favorites].map(([id,version]) => ({id,version}));
+          const rows=[];
+          for (const f of entries.slice(offset,offset+8)) {
+            if (!here()) return;
+            try {
+              rows.push((await rpc({op:'stat',...reference(f)})).item);
+            } catch (e) {
+              if (e.status===403) throw e;
+              rows.push(missing(f.id));
+            }
+          }
+          result={items:rows,more:entries.length>offset+8};
+        } else {
+          const resultPromise = fileRPC(s.row,params,{signal:controller.signal});
+          result=await resultPromise;
+        }
+        if (!here()) return;
+        const entries=result.items;
+        m.entries.push(...entries);
+        if (op==='list') {
+          m.uploadDir=result.uploadDir;
+          upload.hidden=!result.uploadDir;
+          if (!m.kind && !m.dates && !offset && !scan) {
+            m.branch.set(m.id,entries);
+            drawRail(s);
+          }
+        }
+        if (!append) {
+          if (op==='list') heading.replaceChildren(crumb(s,result),tool('刷新文件列表','refresh',()=>run()));
+          else {
+            const msg={favorites:'本机文件收藏',turn:'本轮文件',recent:'按电脑修改时间 · 未确认回合来源',search:'文件和目录搜索'};
+            heading.replaceChildren(label(msg[op]),tool('刷新文件列表','refresh',()=>run()));
+          }
+          if (result.uploadDir && result.dir?.id === result.uploadDir.id) {
+            const drop = act('将文件拖到这里，或点按选择','upload',() => uploadForm(s),'fd-drop');
+            summary.append(drop);
+          }
+          if (m.kind || m.dates || (m.subtree && op==='search')) summary.append(small(
+            [types[m.kind],m.dates && '按时间筛选',m.subtree && '当前目录及其子目录'].filter(Boolean).join(' · ')));
+        }
+        let previous = null;
+        for (const f of entries) {
+          const group = f.kind==='dir' ? '目录' : '文件';
+          if (op==='list' && !m.grid && !append && previous!==group) {
+            list.append(box('group',label(group),small((m.sort==='name'?'按名称':m.sort==='time'?'按修改时间':'按大小') +
+              (m.desc?' ↓':' ↑'))));
+            previous=group;
+          }
+          list.append(fileRow(s,f,!!m.grid));
+        }
+        end.replaceChildren();
+        if (!m.entries.length) end.append(blank(op==='favorites' ? '暂无收藏。点文件旁的更多按钮即可收藏。' :
+          result.partial ? '仅搜索了部分目录，当前范围内没有匹配结果。' :
+          op==='list'&&!m.kind&&!m.dates?'此目录内没有可见文件。':'未找到匹配的文件。'));
+        if (result.partial) end.append(small('仅部分结果。可继续查找或缩小范围。'));
+        if (result.more) end.append(act('加载更多','down',()=>run(true,offset+entries.length,scan)));
+        else if (result.partial && result.scan) end.append(act('继续查找','next',()=>run(true,0,result.scan)));
+        if (restore) body.scrollTop=restore;
+
+      } catch (e) {
+        if (!here()) return;
+        end.replaceChildren();
+        fail(e,()=>run(append,offset,scan));
+        if (m.id) end.append(act('返回项目根目录','project',()=>toDir(s,'')));
+      }
+    }
+    v.signal.addEventListener('abort',()=>{ controller?.abort(); },{once:true});
+    field.oninput = () => {
+      generation++;
+      controller?.abort();
+      clearTimeout(s.searchTimer);
+      m.q=field.value.trim().slice(0,120);
+      s.searchTimer=setTimeout(()=>run(),350);
+    };
+    field.onkeydown = e => {
+      if (e.key==='Enter' && !e.isComposing) { e.preventDefault(); clearTimeout(s.searchTimer); run(); }
+    };
+    run(false,0,0,position);
+  }
+
+  function asFile(result) {
+    const raw = atob(result.data);
+    if (raw.length !== result.item.size || raw.length > attachmentLimit)
+      throw new Error('未能取得完整原件，请刷新后重试。');
+    return new File([Uint8Array.from(raw,c=>c.charCodeAt(0))],result.item.name,{type:result.mime});
+  }
+  function transfer(s,op,name,destination) {
+    const record = {op, time:Date.now()/1000, name,destination,status:'传输中',pending:true};
+    s.memo.transfers.unshift(record);
+    s.memo.transfers.length = Math.min(s.memo.transfers.length,24);
+    s.transfer=record;
+    return record;
+  }
+  function saveOriginal(file, status) {
+    return act('保存'+(file.type.startsWith('image/')?'原图':'原件'),'save',async () => {
+      status.textContent = '已交给浏览器，请在系统中确认保存。';
+      await saveFile(file,false,status);
+    },'fd-soft');
+  }
+  async function download(s,f) {
+    const v=frame(s,'download','下载文件',projectPath(s.row),()=>listing(s));
+    drawRail(s);
+    const t=transfer(s,'download',f.name,'本机');
+    const card = box('card',bar(badge(f),header(f.name,byteSize(f.size))),
+      metadata('来自',f.path), small('完成传输后请点击保存原件。'));
+    v.body.classList.add('fd-center');
+    v.body.append(card);
+    v.foot.append(act('取消','close',s.back));
+    v.status.textContent='等待原电脑读取…';
+    try {
+      const result=await v.rpc({op:'download',...reference(f)},true);
+      if (!v.valid()) return;
+      const file=asFile(result);
+      t.status='已取回';
+      t.pending=false;
+      v.status.textContent='完整性已核对。';
+      v.foot.replaceChildren(act('返回目录','project',s.back),saveOriginal(file,v.status));
+    } catch(e) {
+      if (!v.valid()) return;
+      t.status='下载失败';
+      t.pending=false;
+      v.fail(e,()=>download(s,f));
+    }
+  }
+  const accept = '.png,.jpeg,.jpg,.webp,.pdf,.csv,.tsv,.xlsx,.md,.markdown,.txt';
+  function chooseFile(s) {
+    const picker = element('input','','');
+    picker.type='file';
+    picker.accept=accept;
+    picker.onchange=()=> {
+      if (picker.files[0] && currentDesk(s)) uploadForm(s,picker.files[0]);
+    };
+    picker.click();
+  }
+  async function uploadForm(s,file) {
+    const v = frame(s,'upload','上传文件',projectPath(s.row),()=>listing(s));
+    drawRail(s);
+    v.body.classList.add('fd-center');
+    v.status.textContent='核实上传目录…';
+    try {
+      const target = (await v.rpc({op:'list',id:''})).uploadDir;
+      if (!v.valid()) return;
+      if (!target?.upload) throw new Error('此项目未开启上传，或目标目录不满足安全条件。请在原电脑检查。');
+      v.status.textContent='';
+      const location=projectPath(s.row)+' / '+target.path;
+      const card=box('card',metadata('上传到',location));
+      v.body.append(card);
+      if (!file) {
+        card.append(act('拖放单个文件或选择本机文件','upload',()=>chooseFile(s),'fd-drop'),
+          small('仅向指定目录新增文件，重名时另存。每个文件最多 8 MiB。'),
+          small('PNG、JPEG、WebP、PDF、CSV、TSV、XLSX、TXT、Markdown'));
+        return;
+      }
+      card.prepend(bar(badge({kind:'other'}),header(file.name,byteSize(file.size)),act('重选','',()=>chooseFile(s))));
+      if (!(file.size>0 && file.size<=attachmentLimit && /\.(png|jpe?g|webp|pdf|csv|tsv|xlsx|txt|md|markdown)$/i.test(file.name)))
+        throw new Error('此文件为空、格式不支持或超过 8 MiB 上限。');
+      const name = element('input','','');
+      name.type='text';
+      name.value=file.name;
+      name.autocomplete='off';
+      name.setAttribute('aria-label','保存文件名');
+      const notice = box('tip');
+      let requestId,requestName;
+      const submit = act('确认上传','upload',async () => {
+        const chosen=name.value.trim();
+        const ext=f=>f.slice(f.lastIndexOf('.')).toLowerCase();
+        if (!chosen || chosen.startsWith('.') || /[\\/\x00-\x1f]/.test(chosen) || ext(chosen)!==ext(file.name)) {
+          notice.textContent='请保留文件扩展名，名称中不能含路径。';
+          return;
+        }
+        if (requestName!==chosen) {
+          requestId=tabID();
+          requestName=chosen;
+        }
+        name.disabled=submit.disabled=true;
+        notice.textContent='';
+        const t=transfer(s,'upload',chosen,target.path);
+        v.status.textContent='准备加密…';
+        try {
+          const bytes=new Uint8Array(await file.arrayBuffer());
+          if (!v.valid()) return;
+          let raw='';
+          for (let i=0;i<bytes.length;i+=16384) raw+=String.fromCharCode(...bytes.subarray(i,i+16384));
+          const result=await v.rpc({op:'upload',id:target.id,name:chosen,requestId,data:btoa(raw)},true);
+          if (!v.valid()) return;
+          t.status='已写入';
+          t.pending=false;
+          const item=result.item;
+          s.memo.branch.delete(target.id);
+          v.status.textContent='上传完成';
+          card.replaceChildren(bar(badge(item),header(item.name,byteSize(item.size)),icon('check')),
+            metadata('已写入',item.path),small('未发送给 Codex。选中后可以在草稿里继续编辑。'));
+          v.foot.replaceChildren(act('打开目录','project',()=>toDir(s,target.id),'fd-soft'),
+            act('加入草稿','chat',()=>cite(s,[item]),'solid'));
+        } catch(e) {
+          if (!v.valid()) return;
+          t.status='未确认';
+          t.pending=false;
+          name.disabled=submit.disabled=false;
+          v.status.textContent='';
+          if (e.status===403) { v.fail(e); return; }
+          if (/同名/.test(e.message || '')) {
+            const suffix=ext(chosen);
+            const stem=chosen.slice(0,-suffix.length);
+            const count=Number(stem.match(/ \((\d+)\)$/)?.[1]||0)+1;
+            name.value=stem.replace(/ \(\d+\)$/,'')+' ('+count+')'+suffix;
+            notice.textContent='该目录已有同名文件，原件会保留。请核对新名称。';
+            submit.querySelector('span').textContent='确认另存';
+          } else notice.textContent=safeMessage(e)+' 请先核对接收目录，原名重试会复用请求。';
+        }
+      },'solid');
+      card.append(label('保存文件名'),name,notice,small('确认后文件将写入原电脑，不覆盖同名文件，也不会自动发送。'));
+      v.foot.append(act('取消','',s.back),submit);
+    } catch (e) { v.fail(e); }
+  }
+  function preview(s, file, state = {}) {
+    const m=s.memo;
+    const v = frame(s,'preview',file.name,projectPath(s.row),()=>listing(s),
+      star(s,file),tool('文件详情','more',()=>details(s,file)));
+    s.file=file;
+    const existing=m.tabs.findIndex(f=>f.id===file.id);
+    if (existing===-1) m.tabs.push(file);
+    else m.tabs[existing]=file;
+    if (m.tabs.length>8) m.tabs.shift();
+    renderTabs(s);
+    drawRail(s);
+    const f=file;
+    const {body,foot,status,rpc,valid,fail} = v;
+    const path = act(f.path || f.name,'project',()=>toDir(s,f.parent||''),'plain fd-location');
+    path.title='在文件夹中显示';
+    const title = bar(path,small(byteSize(f.size)+' · '+time(f.mtime)));
+    title.classList.add('fd-subtitle');
+    body.classList.add('fd-preview');
+    if (thread?.info && sameProject(s.row,thread.info) && !s.options.select && !s.parent) {
+      const side=current(tool('与对话并排','sidebar',()=>{ s.side=!s.side; current(side,s.side); sideLayout(); }),s.side);
+      side.classList.add('fd-toggle-side');
+      title.append(side);
+    }
+    body.before(title);
+    const citeFile = act('引用到对话','clip',()=>cite(s,[s.file]),'solid');
+    const save = act('下载','save',()=>download(s,s.file),'fd-soft');
+    if (f.download) foot.append(save);
+    foot.append(citeFile);
+    const visual=f.kind==='image' || f.kind==='pdf';
+    const run = async () => {
+      status.textContent='正在从原电脑读取…';
+      try {
+        const log=f.kind==='log';
+        const params={op:f.kind==='other'?'stat':'preview',...reference(f)};
+        if (log) delete params.version;
+        if (state.offset!=null) params.offset=state.offset;
+        if (state.sheet) params.sheet=state.sheet;
+        if (state.column) params.column=state.column;
+        const data=await rpc(params,true);
+        if (!valid()) return;
+        status.replaceChildren();
+        s.file=data.item;
+        if (f.kind==='other') {
+          body.append(blank('此格式暂不支持预览或下载。','file'),metadata('文件名',f.name),
+            metadata('所在位置',f.path),metadata('修改时间',time(f.mtime)));
+        } else if (visual) {
+          const file=asFile(data);
+          save.replaceWith(saveOriginal(file,status));
+          await visualPane(s,v,file);
+        } else if (log) logPane(s,v,data);
+        else if (Array.isArray(data.rows)) tablePane(s,v,data,state);
+        else textPane(s,v,data,state);
+        if (!valid()) return;
+        if (!state.page && !log && s.offsets.has(f.id)) {
+          const [y,x]=s.offsets.get(f.id);
+          body.scrollTop=y;
+          body.scrollLeft=x;
+        }
+      } catch (e) {
+        if (!valid()) return;
+        if (/变化|已移走|不再存在/.test(e.message || '')) {
+          status.textContent = '文件已变化或无法访问。旧版未保存，请先复核当前文件。';
+          foot.replaceChildren();
+          body.append(act('检查当前版本','refresh',async () => {
+            try {
+              const {item}=await rpc({op:'stat',id:f.id});
+              if (!valid()) return;
+              body.replaceChildren(metadata('文件名',item.name),metadata('更新时间',time(item.mtime)),
+                metadata('大小',byteSize(item.size)),act('查看当前版本','file',()=>preview(s,item),'solid'));
+            } catch (err) { fail(err); }
+          }));
+        } else fail(e,()=>preview(s,f,state));
+      }
+    };
+    run();
+  }
+  async function visualPane(s,v,file) {
+    const f=s.file, pdf=f.kind==='pdf';
+    const {body,status,valid}=v;
+    if (!pdf && !kinds.has(file.type) || pdf && file.type!=='application/pdf')
+      throw new Error('文件类型不匹配，请核对原件。');
+    const state={file,actions:mediaActions,owner:body,title:f.name,auth:s.auth,fileCurrent:valid};
+    s.dispose = () => {
+      if (fullscreen?.owner===body) fullscreen.close();
+      state.dispose?.();
+    };
+    status.textContent=pdf?'正在排版 PDF…':'正在打开原图…';
+    try {
+      state.graphic=pdf ? await loadPDF(file,state) : await readPicture(file);
+      if (!valid()) return;
+    } catch {
+      throw new Error('预览失败，请检查文件格式或保存后在本机查看。');
+    }
+    status.textContent='';
+    const graphic=state.graphic;
+    state.info=pdf ? 'PDF · '+state.pdf.numPages+' 页':
+      graphic.naturalWidth+' × '+graphic.naturalHeight+' px';
+    const art = act('','',()=>openViewer(state),'plain fd-visual');
+    art.setAttribute('aria-label','全屏查看 '+f.name);
+    art.append(graphic);
+    const zoom=act('全屏查看','expand',()=>openViewer(state));
+    body.classList.add('fd-art');
+    body.append(art);
+    if (!pdf) {
+      let images=s.options.items?.some(x=>x.id===f.id)?s.options.items:s.memo.entries;
+      images=images.filter(x=>x.kind==='image' && !x.missing);
+      const pos=images.findIndex(x=>x.id===f.id);
+      if (images.length>1 && pos>=0) {
+        const step=dx=>{
+          if (images[pos+dx] && valid()) preview(s,images[pos+dx]);
+        };
+        let finger;
+        art.ontouchstart = e=>{ finger=e.touches.length===1 ? e.touches[0] : null; };
+        art.ontouchend = e=>{
+          const end=e.changedTouches[0];
+          if (!finger || !end || e.touches.length) return;
+          const x=end.clientX-finger.clientX, y=end.clientY-finger.clientY;
+          if (Math.abs(x)>55 && Math.abs(x)>Math.abs(y)*2) step(x<0?1:-1);
+        };
+        const prev=tool('上一张','prev',()=>step(-1));
+        const next=tool('下一张','next',()=>step(1));
+        prev.disabled=pos===0;
+        next.disabled=pos===images.length-1;
+        const thumbs=box('strips');
+        const start=Math.max(0,Math.min(pos-2,images.length-5));
+        for (const x of images.slice(start,start+5)) {
+          const item=current(act('','',()=>preview(s,x),'plain fd-strip'),x.id===f.id);
+          item.setAttribute('aria-label','查看 '+x.name);
+          const img=element('img','','');
+          img.alt=x.name;
+          img.hidden=true;
+          item.append(icon('image'),img);
+          thumbs.append(item);
+          thumb(s.row,x,img);
+        }
+        const controls=bar(prev,thumbs,next);
+        controls.classList.add('fd-carousel');
+        body.append(controls);
+        state.info+=' · '+(pos+1)+' / '+images.length;
+      }
+    }
+    body.append(bar(small(state.info),zoom),act('在文件夹中显示','project',()=>toDir(s,f.parent||'')));
+  }
+
+  function textSearch(placeholder, run) {
+    const input=element('input','','');
+    input.type='search';
+    input.placeholder=placeholder;
+    input.setAttribute('aria-label',placeholder);
+    input.autocomplete='off';
+    input.oninput=()=>run(input.value.trim().toLowerCase());
+    return box('search',icon('search'),input);
+  }
+  function paging(s,v,data,state) {
+    const page=state.page||1;
+    const stack=state.stack||[];
+    const previous=act('上一页','prev',()=>preview(s,s.file,{...state,offset:stack.at(-1),page:page-1,stack:stack.slice(0,-1)}));
+    const next=act('下一页','next',()=>preview(s,s.file,{...state,offset:data.next,page:page+1,stack:[...stack,state.offset||0]}));
+    previous.disabled=!stack.length;
+    next.disabled=!data.more;
+    const pages=bar(previous,small('第 '+page+' 页'),next);
+    pages.classList.add('fd-pagination');
+    if (data.more || stack.length) v.body.after(pages);
+  }
+  function tablePane(s,v,data,state) {
+    const table=element('table','fd-table','');
+    const head=table.createTHead(), rows=table.createTBody();
+    data.rows.forEach((row,index)=>{
+      const tr=(index ? rows:head).insertRow();
+      const no=element('th','',index ? String(index) : '#');
+      no.scope=index?'row':'col';
+      tr.append(no);
+      for (const value of row) {
+        const cell=element(index?'td':'th','',String(value??''));
+        if (!index) cell.scope='col';
+        tr.append(cell);
+      }
+    });
+    table.tabIndex=0;
+    table.title='点按单元格可查看或复制内容';
+    table.onclick=e=>{
+      if (e.target.tagName!=='TD' || !getSelection().isCollapsed) return;
+      const text=e.target.textContent;
+      sheetFor(s,'单元格内容',(body,done)=>body.append(element('pre','',text),copyControl(text,'复制内容'),
+        act('完成','check',done)));
+    };
+    const count=small('');
+    const filter=text=>{
+      let n=0;
+      for (const tr of rows.rows) {
+        tr.hidden=!!text && !tr.textContent.toLowerCase().includes(text);
+        if (!tr.hidden) n++;
+      }
+      count.textContent=n+' 行'+(data.more?' · 部分结果':'');
+    };
+    filter('');
+    const tools=bar(textSearch('筛选当前页',filter),count);
+    tools.classList.add('fd-data-tools');
+    if (data.sheets?.length) tools.prepend(selectMenu('工作表',data.sheets,data.sheet,
+      sheet=>preview(s,s.file,{sheet:Number(sheet)})));
+    if (data.column || data.columns>50) {
+      const opts={};
+      for (let i=0;i<Math.min(data.columns,16384);i+=50)
+        opts[i]='列 '+(i+1)+'–'+Math.min(i+50,data.columns);
+      tools.append(selectMenu('列范围',opts,data.column,c=>preview(s,s.file,{...state,column:Number(c)})));
+    }
+    if (data.truncated) v.status.textContent='部分单元格已截断，原始数据请下载后核对。';
+    v.body.before(tools);
+    v.body.append(table);
+    paging(s,v,data,state);
+  }
+  function codeLines(text) {
+    const block=element('pre','fd-code','');
+    const lines=text.split('\n');
+    if (lines.length>5000 || text.length>100000) {
+      block.textContent=text;
+      return block;
+    }
+    let budget=6000;
+    for (const line of lines) {
+      const row=element('span','fd-code-line','');
+      let start=0;
+      if (budget>0 && line.length<2000)
+        for (const m of line.matchAll(/(#.*$|\/\/.*$)|("[^\n"]*"|'[^\n']*')|\b(import|from|export|def|class|fn|function|return|in|if|elif|else|for|do|done|while|let|const|true|false|TRUE|FALSE|null|None|\d+)\b/g)) {
+          row.append(line.slice(start,m.index),element('span',m[1]?'fd-comment':m[2]?'fd-string':'fd-word',m[0]));
+          start=m.index+m[0].length;
+          if (--budget<=0) break;
+        }
+      row.append(line.slice(start),'\n');
+      block.append(row);
+    }
+    return block;
+  }
+  function textPane(s,v,data,state) {
+    const isMarkdown=/\.(md|markdown)$/i.test(s.file.name);
+    let rendered=isMarkdown;
+    const render=()=>{
+      v.body.replaceChildren(rendered ? markdown(data.text) : codeLines(data.text));
+    };
+    const tools=bar(small('从 '+byteSize(data.offset)+' 起 · '+byteSize(data.next-data.offset)),copyControl(data.text,'复制此页'));
+    if (isMarkdown) {
+      const toggle=act('查看源码','file',()=>{
+        rendered=!rendered;
+        toggle.querySelector('span').textContent=rendered?'查看源码':'阅读';
+        render();
+      });
+      tools.prepend(toggle);
+    }
+    v.body.before(tools);
+    render();
+    paging(s,v,data,state);
+  }
+  function logPane(s,v,data) {
+    let follow=false, loading=false, pos=-1, matches=[], query='', raw=data.text, deferred=0;
+    const log=element('pre','fd-log','');
+    const next=tool('下一个匹配','down',()=>jump(1));
+    const prev=tool('上一个匹配','prev',()=>jump(-1));
+    const info=small('');
+    function jump(n) {
+      if (!matches.length) return;
+      matches[pos]?.classList.remove('fd-match');
+      pos=(pos+n+matches.length)%matches.length;
+      matches[pos].classList.add('fd-match');
+      matches[pos].scrollIntoView({block:'center'});
+      info.textContent=(pos+1)+' / '+matches.length;
+    }
+    function render() {
+      const lines=raw.split('\n').slice(-2000);
+      matches=[];
+      pos=-1;
+      log.replaceChildren();
+      lines.forEach(line=>{
+        const item=element('span',/\b(WARN|WARNING|ERROR|FATAL)\b/i.test(line)?'fd-alert':'',line+'\n');
+        if (query && line.toLowerCase().includes(query)) {item.classList.add('fd-found');matches.push(item);}
+        log.append(item);
+      });
+      next.disabled=prev.disabled=!matches.length;
+      info.textContent=query?matches.length+' 处':(data.offset && lines.length<=201?'最近 '+(lines.length-Number(!lines.at(-1)))+' 行':'已加载 '+lines.length+' 行');
+      if (query && matches.length) jump(1);
+    }
+    const start=act('跟随','down',()=>setFollow(!follow),'fd-soft');
+    const update=act('刷新','refresh',()=>append(false));
+    const find=textSearch('查找已加载的行',text=>{ query=text; setFollow(false); render(); });
+    const toolbar=bar(info,copyControl(raw,'复制本段'),update,start);
+    function setFollow(on) {
+      clearTimeout(s.logTimer);
+      follow=on;
+      current(start,on);
+      start.querySelector('span').textContent=follow?'暂停':deferred?deferred+' 行新内容':'跟随';
+      if (on) {
+        deferred=0;
+        query='';
+        find.querySelector('input').value='';
+        render();
+        v.body.scrollTop=v.body.scrollHeight;
+        append(true);
+      }
+    }
+    async function append(auto) {
+      if (!v.valid() || loading || document.hidden) return;
+      loading=true;
+      update.disabled=true;
+      try {
+        const response=await v.rpc({op:'preview',id:s.file.id,offset:data.next,cursor:data.cursor});
+        if (!v.valid()) return;
+        data=response;
+        s.file=data.item;
+        if (data.text) {
+          raw=(raw+data.text).slice(-262144);
+          const y=v.body.scrollTop;
+          render();
+          toolbar.children[1].replaceWith(copyControl(raw,'复制本段'));
+          if (follow || !auto) v.body.scrollTop=v.body.scrollHeight;
+          else {
+            v.body.scrollTop=y;
+            deferred+=Math.max(1,data.text.split('\n').length-1);
+            setFollow(false);
+          }
+        }
+      } catch (e) {
+        if (!v.valid()) return;
+        setFollow(false);
+        v.fail(e,()=>preview(s,{...s.file,version:undefined}));
+      } finally {
+        loading=false;
+        update.disabled=false;
+        if (follow && v.valid()) s.logTimer=setTimeout(()=>append(true),3000);
+      }
+    }
+    v.body.classList.add('fd-log-area');
+    v.body.before(bar(find,prev,next),toolbar);
+    v.body.append(log);
+    render();
+    v.body.scrollTop=v.body.scrollHeight;
+    v.body.onscroll=()=> {
+      if (follow && v.body.scrollHeight-v.body.scrollTop-v.body.clientHeight>42) setFollow(false);
+    };
+    document.addEventListener('visibilitychange',()=>{
+      clearTimeout(s.logTimer);
+      if (!document.hidden && follow) append(true);
+    },{signal:v.signal});
+  }
+  function update() {
+    if (!active) return;
+    if (document.body.classList.contains('fd-beside') &&
+        (!thread?.info || !sameProject(thread.info,active.row))) close();
+    else sideLayout();
+  }
+  desk.addEventListener('cancel',event=>{
+    event.preventDefault();
+    if (active) active.back();
+  });
+  window.addEventListener('keydown',e=>{
+    if (!active || gate || fullscreen || e.isComposing || e.defaultPrevented ||
+        document.querySelector('dialog[open]:not(#appFiles):modal') && !active.parent) return;
+    if (e.key==='Escape' && !e.target.closest('input,textarea,select,[contenteditable]')) {
+      e.preventDefault();
+      active.back();
+    } else if (!active.parent && (e.ctrlKey || e.metaKey) && e.key.toLowerCase()==='k' &&
+        switchKeys!=='off' && e.shiftKey===(switchKeys==='shift-k')) {
+      e.preventDefault();
+      close();
+      switcher(true);
+    }
+  });
+  desk.ondragover=e=>{
+    if (e.dataTransfer.types.includes('Files')) {
+      e.preventDefault();
+      desk.classList.add('fd-drag');
+    }
+  };
+  desk.ondragleave=e=>{ if (!desk.contains(e.relatedTarget)) desk.classList.remove('fd-drag'); };
+  desk.ondrop=e=>{
+    e.preventDefault();
+    desk.classList.remove('fd-drag');
+    if (!active?.namespace || active.transfer?.pending) return;
+    if (e.dataTransfer.files.length!==1) {
+      active.center.querySelector('.fd-status').textContent='每次只能上传一个文件。';
+      return;
+    }
+    uploadForm(active,e.dataTransfer.files[0]);
+  };
+  // Drop visible previews and file listings on a fresh denial after resuming.
+  document.addEventListener('visibilitychange',async () => {
+    const s = active;
+    if (!s?.namespace || document.hidden || s.transfer?.pending) return;
+    try {
+      const status = await fileRPC(s.row,{op:'status'},{signal:s.lifetime.signal});
+      if (!currentDesk(s)) return;
+      if (status.epoch!==s.grant.epoch || status.peer!==s.grant.peer) throw new Error('文件授权已改变。');
+    } catch (e) {
+      if (!currentDesk(s)) return;
+      reset();
+      if (typeof refreshTurnFiles==='function') refreshTurnFiles();
+      show('暂时无法核对文件权限，已关闭预览。请重新连接。');
+    }
+  });
+  window.addEventListener('resize',update);
+  window.addEventListener('hashchange',close);
+  $('threadFiles').onclick=()=> {
+    if (active) close();
+    else if (thread?.info) open(thread.info);
+  };
+  return {open,close,reset,update,thumb};
+})();
+
+// File browser end
 const types = {
   stop: ['回合结束', 'Codex 完成一轮回复'],
   permission: ['权限申请', '关闭提醒后仍可在已授权的对话中审批'],
@@ -8043,9 +10145,9 @@ async function versions(check) {
         'v' + version + (version === data.version ? ' · 与云端一致' : ' · 与云端版本不同');
       rows.append(deviceRow(item.source + ' · ' + item.node, (item.online ? '在线 · ' : '上次上报 · ') + status));
     }
-    if (versionOrder(data.version, '0.10.0') >= 0 &&
-        nodes.some(item => !item.version || versionOrder(item.version,'0.10.0') < 0))
-      rows.append(note('检测到旧版或未报告版本的电脑。请先升级电脑端到 v0.10.0，以免重启时无法连接。'));
+    if (versionOrder(data.version, '0.11.0') >= 0 &&
+        nodes.some(item => !item.version || versionOrder(item.version,'0.11.0') < 0))
+      rows.append(note('检测到旧版或未报告版本的电脑。请先升级电脑端到 v0.11.0，以免重启时无法连接。'));
     const command = (label, cmd) => {
       const row = deviceRow(label, cmd);
       row.append(copyControl(cmd));

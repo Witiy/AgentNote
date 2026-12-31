@@ -20,7 +20,7 @@ ALLOWED = re.compile(
 
 # Only summarize public replies. Never use a prompt, command or progress event.
 PRIVATE = re.compile(
-    r"anp_|an_(?:agent|phone|pair|invite)_|sk-[a-z0-9_-]{12,}|PRIVATE KEY|Bearer\s+"
+    r"anf_|anp_|an_(?:agent|phone|pair|invite)_|sk-[a-z0-9_-]{12,}|PRIVATE KEY|Bearer\s+"
     r"|(?:password|token|api[_ -]?key|secret|密码|验证码|令牌)\s*[:=：]|\b\d{6}\b",
     re.I,
 )

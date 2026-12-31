@@ -1,5 +1,23 @@
 # 升级与回退
 
+## 从 v0.10.0 升至 v0.11.0
+
+等正在执行的任务、审批和传输结束，退出交互式 Codex 并核对备份。**先升级每台运行 Codex 的电脑。** v0.10.0 电脑端拒绝连接 0.11.x，新版电脑可先连接旧云端。
+
+1. 在原计算节点用普通账户运行 `anc update --dry-run` 和 `anc update`，确认目标版本。手动启动的前台桥接需先退出。已有配对、项目授权和 Hook 沿用，无需重新注册。
+2. 新安装向导已包含文件组件。在线升级保留原有 Python 环境。要使用加密文件，在原客户端虚拟环境确认依赖。按[客户端位置](mobile-client.md)选择 `PY` 后执行以下命令。缺少 cryptography 无法配对。缺少 Pillow 时图片上传和部分缩略图不可用，其他功能仍可使用。
+
+   ```bash
+   "$PY" -IB -m pip install --only-binary=:all: 'cryptography==51.0.1'
+   "$PY" -IB -m pip install --only-binary=:all: 'Pillow==13.0.0'
+   "$PY" -IB -m pip check
+   ```
+
+3. 在云服务器运行 `sudo /usr/local/bin/agentnote update --dry-run` 和 `sudo /usr/local/bin/agentnote update`。核对服务版本。重新打开网页或主屏幕应用，检查每个原节点的 Bridge 已恢复在线。需要时用 `~/.local/bin/agentnote-client bridge --start` 启动。
+4. 文件权限默认关闭。在原电脑[按项目授权并配对](file-formats.md)。配对码请在 10 分钟内粘贴到目标浏览器的「文件」页面，后续浏览器分别配对。原有 MEDIA 不会转成文件权限。授权加密文件会关闭同项目旧版明文附件，关闭加密功能也不会自动恢复旧授权。
+
+**回退前**先在各原节点执行 `~/.local/bin/agentnote-client mobile files off`，清理已配对浏览器的本机数据，等待在途请求结束。先回退云端再回退电脑，避免旧电脑拒绝连接。云端文件中转仅用进程内存，新增的本机 SQLite 表由新版自动创建，旧版不处理这些表。恢复授权前的备份可能恢复旧权限，请重新核对。已经下载或上传的原件不会随版本回退。
+
 ## 从 v0.9.9 升至 v0.10.0
 
 **每台运行 Codex 的电脑先升级。** v0.9.9 的版本校验不接受 0.10.x。v0.10.0 电脑端可以先连接 v0.9.9 云端。保留配对、项目授权和 Hook，等任务、审批和附件传输结束再操作。在升级前核对备份，保存未发送的草稿。

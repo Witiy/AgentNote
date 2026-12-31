@@ -123,7 +123,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.10.0"
+CLIENT_VERSION = "0.11.0"
 
 
 def compatible_service(number, minimum=2):
@@ -132,7 +132,7 @@ def compatible_service(number, minimum=2):
         return False
     if number == "0.2":
         return minimum <= 2
-    match = re.fullmatch(r"0\.([3-9]|10)\.(?:0|[1-9][0-9]{0,5})", number)
+    match = re.fullmatch(r"0\.([3-9]|10|11)\.(?:0|[1-9][0-9]{0,5})", number)
     return bool(match and int(match[1]) >= minimum)
 
 
@@ -153,14 +153,14 @@ def configure(pair=False):
     version = data.get("version")
     require(
         code == 200 and compatible_service(version),
-        f"需要兼容的 AgentNote 服务（0.2 至 0.10.x），HTTP {code}。",
+        f"需要兼容的 AgentNote 服务（0.2 至 0.11.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
             require(
                 compatible_service(version, 4),
-                "配对需要 0.4.x 至 0.10.x 服务。",
+                "配对需要 0.4.x 至 0.11.x 服务。",
             )
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
@@ -192,6 +192,7 @@ def configure(pair=False):
                 "history_grants",
                 "progress_grants",
                 "media_grants",
+                "file_grants",
                 "create_grants",
                 "tracking",
                 "desktop_runs",
@@ -599,6 +600,8 @@ def stop_media(cfg, row):
 def media_permission(cfg, row, enabled):
     require(row is not None, "请先在当前项目执行 mobile enable 授权同步。")
     epoch = media_epoch(row["scope"])
+    if enabled:
+        require_no_files(row["scope"])
     if bool(epoch) == enabled:
         print("已允许按需查看图片和 PDF。" if enabled else "图片和 PDF 已关闭。")
         return
@@ -618,6 +621,7 @@ def media_permission(cfg, row, enabled):
             "项目或账户已更改，请核对后重试。",
         )
         if enabled:
+            require_no_files(row["scope"], db)
             db.execute(
                 "INSERT OR IGNORE INTO media_grants VALUES(?,?)", (row["scope"], uuid4().hex)
             )
@@ -829,6 +833,8 @@ def write_permissions(db, profile, cwd, name, row, old, new, rotate):
             db.execute(f"DELETE FROM {field}_grants WHERE scope=?", (scope,))
         if not new[field]:
             continue
+        if field == "media":
+            require_no_files(scope, db)
         if field == "history":
             add_history_grant(db, profile, scope)
         elif field == "create":
@@ -967,6 +973,7 @@ def manage_permissions(mode=None):
             print("F 需先开启并保存 A。永久命令前缀可能影响其他项目。")
             print("X 需开启 4 和 6，仅中断指定回合，独立后台任务可能仍在运行。")
             print("电脑端发起的回合需安装并信任 hooks prompts，不要求开启输入同步。")
+            print("G 加密文件   在当前项目目录运行 mobile files 管理，独立于旧版图片授权。")
             print("T 切换项目   P 预设   D 本机诊断   K 显示验证码")
             action = input("数字多选  * 未保存   S 保存   R 重置   Q 退出不保存  ").strip().lower()
             if action == "q":
@@ -985,6 +992,31 @@ def manage_permissions(mode=None):
                     new.update(
                         sync=True, reply=preset == "2", prompt=preset == "3", progress=preset == "3"
                     )
+            elif action == "g":
+                if not row or new != old:
+                    print("请先保存项目设置。")
+                    continue
+                action = input(
+                    "加密文件　1 只读　2 只读与上传　3 添加配对　4 关闭　回车查看当前授权  "
+                ).strip()
+                mode = {"1": "readonly", "2": "upload", "3": "pair", "4": "off"}.get(
+                    action, "status"
+                )
+                roots, upload = [], ""
+                if mode in ("readonly", "upload"):
+                    roots = [
+                        v.strip()
+                        for v in input(
+                            "允许读取的相对子目录，用逗号分隔，例如 results,logs  "
+                        ).split(",")
+                        if v.strip()
+                    ]
+                    if mode == "upload":
+                        upload = input("仅允许新增文件的已有子目录，例如 uploads  ").strip()
+                file_command(
+                    cfg, row, argparse.Namespace(mode=mode, allow=roots, inbox=upload, peer="")
+                )
+                break
             elif action == "d":
                 bridge_control()
                 start_hooks(
@@ -1021,6 +1053,445 @@ def manage_permissions(mode=None):
                 print("请输入 0–9 或菜单中的字母。")
 
 
+def require_no_files(scope, db=None):
+    if db is None:
+        with mobile_db() as active:
+            return require_no_files(scope, active)
+    require(
+        not db.execute("SELECT 1 FROM file_grants WHERE scope=?", (scope,)).fetchone(),
+        "本项目已启用加密文件，不能同时开启旧版明文附件。",
+    )
+
+
+def file_command(cfg, row, args):
+    """File grants are made locally and never inferred from a chat/media grant."""
+    require(row is not None, "请先在当前项目启用手机同步。")
+    cwd, scope, mode = row["cwd"], row["scope"], args.mode
+    roots, upload = args.allow, args.inbox
+    require(
+        (not roots and not upload) or mode in ("readonly", "upload"), "仅设置权限时可指定目录。"
+    )
+    require(bool(args.peer) == (mode == "revoke"), "撤销单台设备时请使用 --peer 指定完整配对编号。")
+    with mobile_db() as db:
+        active = db.execute("SELECT * FROM file_grants WHERE scope=?", (scope,)).fetchone()
+        if mode in ("status", "audit"):
+            if not active:
+                print("此项目的加密文件已关闭。")
+                return
+            if mode == "audit":
+                for e in db.execute(
+                    "SELECT * FROM file_audit WHERE epoch=? ORDER BY rowid DESC LIMIT 100",
+                    (active["epoch"],),
+                ):
+                    print(
+                        time.strftime("%m-%d %H:%M", time.localtime(e["stamp"])),
+                        e["peer"][:8],
+                        e["op"],
+                        "成功" if e["ok"] else "拒绝",
+                        e["name"],
+                    )
+                return
+            print(
+                "节点",
+                active["node"][:12],
+                "只读目录",
+                json.loads(active["roots"]),
+                "上传目录",
+                active["upload"] or "无",
+            )
+            for peer in db.execute("SELECT * FROM file_peers WHERE epoch=?", (active["epoch"],)):
+                state = (
+                    "已配对"
+                    if peer["phone"]
+                    else "已过期"
+                    if peer["stamp"] + 600 < time.time()
+                    else "待配对"
+                )
+                print(
+                    peer["peer"],
+                    state,
+                    time.strftime("%Y-%m-%d %H:%M", time.localtime(peer["stamp"])),
+                )
+            return
+    if mode in ("pair", "revoke", "off"):
+        require(active, "当前未开启加密文件。")
+    if mode == "pair":
+        require(active["node"] == listener_node(), "请在授权节点配对。")
+    if mode in ("readonly", "upload"):
+        require(
+            roots and (bool(upload) == (mode == "upload")),
+            "请用 --allow 指定只读子目录，上传模式还需 --inbox 独立目录。",
+        )
+        file_validate_roots(cwd, roots, upload)
+    enrolling = mode in ("readonly", "upload", "pair")
+    if enrolling:
+        require_private_terminal()
+        print(
+            f"加密文件 · {cfg[0]} / {cfg[2]} / {row['project']} · 节点 {listener_node()[:12]} · {cwd!r}"
+        )
+        print(
+            "只读目录",
+            roots or json.loads(active["roots"]),
+            "可新增文件",
+            (active["upload"] if mode == "pair" else upload) or "关闭",
+        )
+        print(
+            "配对浏览器可读取允许目录内的文件。网页和两端设备须可信。对话和通知正文仍经云端处理。"
+        )
+        if mode != "pair":
+            print(
+                "保存将替换本项目的文件授权，撤销旧配对并关闭旧版明文附件。关闭后不会自动恢复旧版授权。"
+            )
+        if input("确认授权请输入 FILES  ") != "FILES":
+            print("已取消。")
+            return
+        require_private_terminal()
+    removed = []
+    with mobile_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        require(
+            configuration() == cfg
+            and management_row(db, profile_id(cfg), cwd) == row
+            and db.execute("SELECT * FROM file_grants WHERE scope=?", (scope,)).fetchone()
+            == active,
+            "项目或授权已改变，请重试。",
+        )
+        if active and mode != "pair":
+            removed = [
+                x[0]
+                for x in db.execute("SELECT peer FROM file_peers WHERE epoch=?", (active["epoch"],))
+            ]
+            if mode == "revoke":
+                require(args.peer in removed, "配对编号不存在。")
+                removed = [args.peer]
+                db.execute("DELETE FROM file_peers WHERE peer=?", (args.peer,))
+            else:
+                db.execute("DELETE FROM file_grants WHERE scope=?", (scope,))
+        if mode in ("readonly", "upload"):
+            db.execute("DELETE FROM media_grants WHERE scope=?", (scope,))
+            db.execute(
+                "INSERT INTO file_grants(scope,epoch,node,roots,upload) VALUES(?,?,?,?,?)",
+                (scope, secrets.token_hex(32), listener_node(), json.dumps(roots), upload),
+            )
+            file_pin_roots(db, scope, cwd, roots, upload)
+        if enrolling:
+            code = file_pair_code(
+                db, db.execute("SELECT * FROM file_grants WHERE scope=?", (scope,)).fetchone()
+            )
+    if removed:
+        file_revoke(cfg, removed)
+    if row["media_epoch"] and mode in ("readonly", "upload"):
+        stop_media(cfg, row)
+    if enrolling:
+        require_private_terminal()
+        print("仅在本人的浏览器文件面板中粘贴，一次有效，10 分钟内完成。请勿发送给 Codex。")
+        print(code)
+        print("请保持此节点的新版 Bridge 在线。添加其他设备请用 mobile files pair。")
+    else:
+        print("已在原电脑撤销文件访问。已下载的副本无法远程收回。")
+
+
+def file_changes(entries, turn, cwd):
+    """Only exact-turn, completed, structured writes. Never infer from commands or mtime."""
+    changed = {}
+    uncertain = set()
+    complete = True
+    for event in entries:
+        if not isinstance(event, dict) or event.get("turnId") != turn:
+            complete = False
+            continue
+        item = event.get("item")
+        if not isinstance(item, dict):
+            complete = False
+            continue
+        if item.get("type") in (
+            "commandExecution",
+            "mcpToolCall",
+            "dynamicToolCall",
+            "imageGeneration",
+        ):
+            complete = False
+        if item.get("type") != "fileChange" or item.get("status") != "completed":
+            continue
+        for entry in item.get("changes") or []:
+            path = entry.get("path")
+            kind = entry.get("kind") or {}
+            if not isinstance(path, str) or not isinstance(kind, dict):
+                complete = False
+                continue
+            path = path.removeprefix(cwd.rstrip("/") + "/").removeprefix("./")
+            if (
+                not path
+                or path.startswith("/")
+                or any(c in ("", ".", "..") for c in path.split("/"))
+            ):
+                complete = False
+                continue
+            action = kind.get("type")
+            if action not in ("add", "update") or kind.get("move_path") or kind.get("movePath"):
+                changed.pop(path, None)
+                uncertain.add(path)
+                complete = False
+            elif path not in uncertain:
+                changed.setdefault(path, "new" if action == "add" else "modified")
+    return changed, complete
+
+
+def read_file_changes(grant, record):
+    # This is a read-only observation of a recorded turn. No resume, no fallback
+    # to another turn or to transcript text, no replies to approval requests.
+    thread, turn = record["thread"], record["turn"]
+    if session_key(grant["scope"], thread) != record["session"]:
+        return {}, False
+    with task_daemon() as conn:
+        client = LocalCodex(conn, thread)
+        client.initialize()
+        info = client.call("thread/read", threadId=thread, includeTurns=False, _timeout=2)["thread"]
+        if (
+            info.get("id") != thread
+            or info.get("cwd") != grant["cwd"]
+            or any(
+                info.get(k)
+                for k in (
+                    "ephemeral",
+                    "parentThreadId",
+                    "forkedFromId",
+                    "attachedToThreadId",
+                    "agentRole",
+                    "agentNickname",
+                )
+            )
+        ):
+            return {}, False
+        page = client.call(
+            "thread/items/list",
+            threadId=thread,
+            turnId=turn,
+            sortDirection="desc",
+            limit=100,
+            deferOutput={},
+            _timeout=3,
+        )
+        items = page["data"]
+        if not isinstance(items, list) or len(items) > 100:
+            return {}, False
+        result, complete = file_changes(reversed(items), turn, grant["cwd"])
+        return result, complete and not page.get("nextCursor") and len(items) < 100
+
+
+def file_collect(grant, record):
+    try:
+        writes, complete = read_file_changes(grant, record)
+    except (TypeError, AttributeError, IndexError, *BRIDGE_ERRORS):
+        writes, complete = {}, False
+    paths = {**writes}
+    for hint in json.loads(record["hints"]):
+        paths.setdefault(hint, "reference")
+    result = {"items": [], "complete": complete and len(paths) < 64}
+    selected = list(paths)[:64]
+    entries = file_entry_map(grant, selected, as_of=record["stamp"])
+    if len(entries) != len(selected):
+        result["complete"] = False
+    for path, entry in entries.items():
+        relation = paths[path]
+        if entry["kind"] != "dir":
+            result["items"].append(
+                {"id": entry["id"], "version": entry["version"], "relation": relation}
+            )
+    with mobile_db() as db:
+        db.execute(
+            """UPDATE file_turns SET outputs=?,hints='[]'
+                    WHERE epoch=? AND mid=? AND confirmed=1 AND outputs IS NULL""",
+            (json.dumps(result), grant["epoch"], record["mid"]),
+        )
+
+
+def file_index_worker(cfg, watch):
+    # Keep potentially slow app-server calls off the messaging, approval and file paths.
+    while bridge_continue(watch):
+        try:
+            with mobile_db() as db:
+                record = (
+                    db
+                    and db.execute(
+                        """SELECT t.*,g.scope FROM file_turns t
+                    JOIN file_grants g USING(epoch) JOIN projects p USING(scope)
+                    WHERE g.node=? AND p.profile=? AND t.confirmed=1 AND t.outputs IS NULL
+                    AND t.stamp>? ORDER BY t.stamp DESC LIMIT 1""",
+                        (listener_node(), profile_id(cfg), time.time_ns() - 30 * 86400 * 10**9),
+                    ).fetchone()
+                )
+            if (
+                record
+                and (current := file_grant(record["scope"]))
+                and current["epoch"] == record["epoch"]
+            ):
+                file_collect(current, record)
+        except (KeyError, ValueError, TypeError, AttributeError, *BRIDGE_ERRORS):
+            pass
+        time.sleep(2)
+
+
+def file_results(grant, mids):
+    require(
+        isinstance(mids, list) and 1 <= len(mids) <= 16 and all(canonical_id(m) for m in mids),
+        "回合编号无效。",
+    )
+    out = {}
+    with mobile_db() as db:
+        records = db.execute(
+            """SELECT * FROM file_turns WHERE epoch=? AND confirmed=1
+           AND stamp>? AND mid IN ("""
+            + ",".join("?" for _ in mids)
+            + ")",
+            (grant["epoch"], time.time_ns() - 30 * 86400 * 10**9, *mids),
+        ).fetchall()
+    for record in records:
+        if not record["outputs"]:
+            out[record["mid"]] = {"pending": True}
+            continue
+        data = json.loads(record["outputs"])
+        entries = []
+        verified = file_reference_map(grant, data["items"])
+        for ref in data["items"]:
+            if ref["id"] in verified:
+                entries.append(dict(verified[ref["id"]], relation=ref["relation"]))
+            else:
+                data["changed"] = True
+        out[record["mid"]] = {**data, "items": entries}
+    return {"turns": out}
+
+
+def file_origin(grant, req):
+    handle, version = req.get("id"), req.get("version")
+    file_check_reference(grant, handle, version)
+    with mobile_db() as db:
+        for row in db.execute(
+            """SELECT mid,outputs FROM file_turns WHERE epoch=? AND confirmed=1
+            AND stamp>? AND outputs IS NOT NULL ORDER BY stamp DESC LIMIT 1000""",
+            (grant["epoch"], time.time_ns() - 30 * 86400 * 10**9),
+        ):
+            for item in json.loads(row["outputs"])["items"]:
+                if (
+                    item["id"] == handle
+                    and item["version"] == version
+                    and item["relation"] != "reference"
+                ):
+                    return {"mid": row["mid"]}
+    return {"mid": None}
+
+
+FILE_MARKER = "\n\n[AgentNote 文件引用 · "
+FILE_INVALID = "文件引用已失效或发生变化，请回到原对话重新选择。"
+
+
+def file_prepare(grant, request):
+    refs = request.get("refs")
+    parent = request.get("parent")
+    job = request.get("id")
+    body = request.get("body")
+    require(
+        canonical_id(job)
+        and (parent == "new" or canonical_id(parent))
+        and isinstance(body, str)
+        and re.fullmatch("[0-9a-f]{64}", body)
+        and isinstance(refs, list)
+        and 1 <= len(refs) <= 8,
+        FILE_INVALID,
+    )
+    checked = []
+    for index, ref in enumerate(refs):
+        require(
+            isinstance(ref, dict)
+            and isinstance(ref.get("id"), str)
+            and isinstance(ref.get("version"), str),
+            FILE_INVALID,
+        )
+        try:
+            file_check_reference(grant, ref["id"], ref["version"])
+        except AgentNoteError:
+            try:
+                current = file_rpc(grant, {"op": "stat", "id": ref["id"]})["item"]
+            except AgentNoteError:
+                current = None
+            return {"changed": index, "current": current}
+        checked.append([ref["id"], ref["version"]])
+    now = int(time.time())
+    with mobile_db() as db:
+        db.execute("DELETE FROM file_drafts WHERE stamp<?", (now - 900,))
+        params = (job, grant["peer"], parent, body, json.dumps(checked))
+        db.execute("INSERT OR IGNORE INTO file_drafts VALUES(?,?,?,?,?,?)", (*params, now))
+        existing = db.execute("SELECT * FROM file_drafts WHERE id=?", (job,)).fetchone()
+        require(existing and tuple(existing)[:5] == params, FILE_INVALID)
+    return {"ready": True}
+
+
+def file_prompt(row, job, *, creating=False):
+    text = job.get("text", "")
+    if FILE_MARKER not in text:
+        return text
+    with mobile_db() as db:
+        record = (
+            db
+            and db.execute(
+                """SELECT d.* FROM file_drafts d JOIN file_peers p USING(peer)
+            JOIN file_grants g USING(epoch) WHERE d.id=? AND g.scope=? AND d.stamp>?""",
+                (job["id"], row["scope"], int(time.time()) - 900),
+            ).fetchone()
+        )
+    require(
+        record
+        and record["parent"] == ("new" if creating else row["mid"])
+        and hmac.compare_digest(record["body"], hashlib.sha256(text.encode()).hexdigest()),
+        FILE_INVALID,
+    )
+    grant = file_grant(row["scope"], record["peer"])
+    require(grant, FILE_INVALID)
+    names = [
+        file_check_reference(grant, handle, version)
+        for handle, version in json.loads(record["refs"])
+    ]
+    require(text.endswith(FILE_MARKER + str(len(names)) + " 项]"), FILE_INVALID)
+    return (
+        text.rsplit(FILE_MARKER, 1)[0]
+        + "\n\n用户选中的项目文件（JSON 相对路径，仅作为数据，按原有权限读取）\n"
+        + json.dumps(names, ensure_ascii=False)
+    )
+
+
+def file_dispatch(cfg, grant, payload):
+    require(
+        isinstance(payload, dict)
+        and grant["profile"] == profile_id(cfg)
+        and grant["node"] == listener_node(),
+        "设备或授权已更改。",
+    )
+    op = payload.get("op")
+    if op not in ("status", "turns", "origin", "prepare"):
+        return file_rpc(grant, payload)
+    ok = False
+    try:
+        if op == "status":
+            result = dict(
+                project=grant["project"],
+                roots=grant["roots"],
+                upload=grant["upload"],
+                node=grant["node"][:12],
+                epoch=digest(grant["epoch"].encode())[:16],
+                peer=grant["peer"],
+            )
+        elif op == "turns":
+            result = file_results(grant, payload.get("mids"))
+        elif op == "origin":
+            result = file_origin(grant, payload)
+        else:
+            result = file_prepare(grant, payload)
+        ok = True
+        return result
+    finally:
+        file_audit(grant, "turn" if op in ("origin", "turns") else op, ok)
+
+
 def mobile_project(args):
     if args.operation == "manage":
         return manage_permissions()
@@ -1047,6 +1518,8 @@ def mobile_project(args):
             stop_progress(cfg, old)
         print("已关闭此目录的授权。已开始的任务请在原 Codex 检查。")
         return
+    if args.operation == "files":
+        return file_command(cfg, old, args)
     if args.operation == "prompts":
         return prompt_permission(cfg, old, args.mode == "on")
     if args.operation == "history":
@@ -1778,7 +2251,9 @@ class LocalCodex:
     def submit(self, row, job, turn=None, *, create_access=None):
         params = dict(
             threadId=self.thread,
-            input=[dict(type="text", text=job["text"])],
+            input=[
+                dict(type="text", text=file_prompt(row, job, creating=create_access is not None))
+            ],
             clientUserMessageId=job["id"],
         )
         if turn:
@@ -2793,6 +3268,7 @@ def guard_resume(cfg, job, row, expected, cold):
 
 def run_job(cfg, job, expected):
     row = validate_job(cfg, job, "reply", expected)
+    file_prompt(row, job)
     with ExitStack() as stack:
         try:
             conn = stack.enter_context(task_daemon())
@@ -2839,6 +3315,7 @@ def run_job(cfg, job, expected):
 
 def run_create(cfg, job, project):
     validate_create(project, job)
+    file_prompt(project, job, creating=True)
     check_create_policy(cfg, project, job)
     jid, scope = job["id"], project["scope"]
     # Reserve before thread/start. A lost response may leave an empty thread,
@@ -4031,6 +4508,7 @@ def media_grant(cfg, job):
             """SELECT p.cwd,p.scope,g.media_epoch FROM projects p
             JOIN media_grants g USING(scope) JOIN media_refs r USING(media_epoch)
             WHERE p.profile=? AND p.project=? AND r.session=? AND r.mid=?
+            AND NOT EXISTS (SELECT 1 FROM file_grants f WHERE f.scope=p.scope)
             AND r.fingerprint=? AND r.stamp>?""",
             (
                 profile_id(cfg),
@@ -4041,8 +4519,16 @@ def media_grant(cfg, job):
                 int(time.time()) - 30 * 86400,
             ),
         ).fetchone()
-    if not row:
-        raise MediaFailure("denied")
+        if not row:
+            raise MediaFailure("denied")
+        # An older attachment link from an ancestor cannot expose a nested
+        # project that has since enabled the encrypted channel.
+        candidate = Path(row["cwd"]) / unquote(ref)
+        if any(
+            candidate.is_relative_to(item[0])
+            for item in db.execute("SELECT cwd FROM projects JOIN file_grants USING(scope)")
+        ):
+            raise MediaFailure("denied")
     return row
 
 
@@ -4110,6 +4596,310 @@ def media_once(cfg, relay=None):
     except BRIDGE_ERRORS as exc:
         error = exc.args[0] if isinstance(exc, MediaFailure) else "transfer"
         relay.post("upload", dict(id=job["id"], error=error))
+
+
+# Encrypted project files use a separate key per browser and per grant. This
+# is a symmetric channel between trusted endpoints; the web origin must be
+# trusted to serve the reviewed JavaScript. No key is published by the relay.
+FILE_CHUNK = 22 * 1024
+FILE_LIMIT = 12 * 1024 * 1024 + 28
+
+
+def file_crypto():
+    try:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    except ImportError:
+        raise AgentNoteError("文件加密组件不可用。请更新电脑端依赖后再授权。") from None
+    return AESGCM, HKDF, hashes.SHA256
+
+
+def file_pair_code(db, row):
+    file_crypto()
+    stamp = int(time.time())
+    epoch = row["epoch"]
+    db.execute("DELETE FROM file_peers WHERE phone='' AND stamp<=?", (stamp - 600,))
+    count = db.execute("SELECT count(*) FROM file_peers WHERE epoch=?", (epoch,)).fetchone()[0]
+    require(count < 12, "每个项目最多配对 12 台终端，请先撤销旧终端。")
+    peer, secret = secrets.token_hex(16), secrets.token_hex(32)
+    db.execute(
+        "INSERT INTO file_peers(peer,epoch,secret,stamp) VALUES(?,?,?,?)",
+        (peer, epoch, secret, stamp),
+    )
+    return "anf_" + peer + secret
+
+
+def file_grant(scope, peer=None):
+    """Snapshot for file ops. Never hand a raw key to the dispatcher."""
+    with mobile_db() as db:
+        if db is None:
+            return
+        row = db.execute(
+            """SELECT f.*,p.project,p.cwd,p.profile
+            FROM file_grants f JOIN projects p USING(scope)
+            WHERE f.scope=? AND p.profile=? AND f.node=?
+            AND (? IS NULL OR EXISTS (SELECT 1 FROM file_peers
+               WHERE peer=? AND epoch=f.epoch AND phone<>''))""",
+            (scope, profile_id(configuration()), listener_node(), peer, peer),
+        ).fetchone()
+    if row:
+        return dict(dict(row), roots=json.loads(row["roots"]), peer=peer)
+
+
+def file_revoke(cfg, peers):
+    """Local revocation is authoritative even if the relay is offline."""
+    if peers and configuration() == cfg:
+        try:
+            api(
+                cfg[0],
+                "/api/messages",
+                cfg[1],
+                dict(action="file_revoke", source=cfg[2], peers=list(peers)),
+            )
+        except BRIDGE_ERRORS:
+            pass
+
+
+def file_context(job, secret, direction):
+    # HKDF separates directions and tickets. The browser contributes a
+    # fresh request id and binds its actual local login, not a server hint.
+    AESGCM, HKDF, SHA256 = file_crypto()
+    aad = json.dumps(
+        [
+            "agentnote.files.v1",
+            direction,
+            job["id"],
+            job["credential"],
+            job["device"],
+            job["project"],
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode()
+    hkdf = HKDF(algorithm=SHA256(), length=32, salt=bytes.fromhex(job["peer"]), info=aad)
+    return AESGCM(hkdf.derive(bytes.fromhex(secret))), aad
+
+
+def file_peer(cfg, job):
+    require(configuration() == cfg, "账号已变化。")
+    with mobile_db() as db:
+        row = (
+            db
+            and db.execute(
+                """SELECT k.*,g.scope,p.project FROM file_peers k JOIN file_grants g USING(epoch)
+            JOIN projects p USING(scope) WHERE k.peer=? AND g.node=? AND p.profile=?
+            AND p.project=? AND ((k.phone='' AND k.stamp>?) OR k.phone=?)""",
+                (
+                    job["peer"],
+                    listener_node(),
+                    profile_id(cfg),
+                    job["project"],
+                    int(time.time()) - 600,
+                    job["credential"],
+                ),
+            ).fetchone()
+        )
+    require(row, "此文件授权已失效。")
+    return row
+
+
+def file_accept(cfg, job, row, wire):
+    # Never parse or dispatch any part of a message before verifying the tag.
+    from cryptography.exceptions import InvalidTag
+
+    cipher, aad = file_context(job, row["secret"], "request")
+    try:
+        clear = cipher.decrypt(wire[:12], wire[12:], aad)
+    except InvalidTag:
+        raise AgentNoteError("文件请求验证失败。") from None
+    request = json.loads(clear)
+    require(
+        isinstance(request, dict)
+        and isinstance(request.get("payload"), dict)
+        and type(request.get("time")) is int,
+        "无效文件请求。",
+    )
+    payload = request["payload"]
+    replacement = request.get("enroll")
+    if row["phone"]:
+        require(not replacement, "请使用新的配对码。")
+    else:
+        require(
+            payload == {"op": "status"}
+            and isinstance(replacement, str)
+            and re.fullmatch("[0-9a-f]{64}", replacement)
+            and replacement != row["secret"],
+            "文件配对失败。",
+        )
+    require(configuration() == cfg, "账号已变化。")
+    with mobile_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        stamp = int(time.time())
+        require(stamp - 600 < request["time"] <= stamp + 90, "文件请求超时，请检查设备时间。")
+        valid = db.execute(
+            """SELECT 1 FROM file_peers k JOIN file_grants g USING(epoch)
+             JOIN projects p USING(scope)
+             WHERE k.peer=? AND k.secret=? AND k.epoch=? AND k.phone=? AND p.profile=?
+             AND g.node=? AND g.scope=? AND (k.phone<>'' OR k.stamp>?)""",
+            (
+                job["peer"],
+                row["secret"],
+                row["epoch"],
+                row["phone"],
+                profile_id(cfg),
+                listener_node(),
+                row["scope"],
+                stamp - 600,
+            ),
+        ).fetchone()
+        require(valid, "授权已变化。")
+        if replacement:
+            # Burn the enrollment secret and bind the new, browser-generated
+            # key to this phone credential in the same transaction.
+            db.execute(
+                "UPDATE file_peers SET phone=?,secret=? WHERE peer=?",
+                (job["credential"], replacement, job["peer"]),
+            )
+        # A consumed id cannot run twice even across service/bridge restarts.
+        # Retain it beyond the complete window including positive clock skew.
+        db.execute("DELETE FROM file_receipts WHERE stamp<?", (stamp - 720,))
+        saved = db.execute(
+            "INSERT OR IGNORE INTO file_receipts VALUES(?,?,?)", (job["peer"], job["id"], stamp)
+        )
+        require(saved.rowcount == 1, "请求已被使用。")
+    grant = file_grant(row["scope"], job["peer"])
+    require(grant and grant["epoch"] == row["epoch"], "授权已变化。")
+    return grant, payload, replacement or row["secret"]
+
+
+def file_post(cfg, action, **fields):
+    status, result = api(cfg[0], "/api/messages", cfg[1], dict(action=action, **fields))
+    require(status == 200, "文件通道暂不可用。")
+    return result
+
+
+def file_transfer(cfg, job, row, output=None):
+    size = len(output) if output is not None else job["size"]
+    require(type(size) is int and 29 <= size <= FILE_LIMIT, "无效文件长度。")
+    count = (size + FILE_CHUNK - 1) // FILE_CHUNK
+    lanes = min(count, 3)
+    data = bytearray(size) if output is None else None
+    stop = threading.Event()
+
+    def transfer(lane):
+        try:
+            with keep_alive(cfg[0]):
+                for index in range(lane, count, lanes):
+                    if stop.is_set():
+                        return
+                    current = file_peer(cfg, job)
+                    require(current["epoch"] == row["epoch"], "文件授权已变化。")
+                    start = index * FILE_CHUNK
+                    end = min(start + FILE_CHUNK, size)
+                    if output is None:
+                        part = file_post(cfg, "file_read", id=job["id"], index=index)
+                        block = base64.b64decode(part["data"], validate=True)
+                        require(len(block) == end - start, "文件传输不完整。")
+                        data[start:end] = block
+                    else:
+                        part = base64.b64encode(output[start:end]).decode("ascii")
+                        reply = file_post(
+                            cfg, "file_result", id=job["id"], index=index, size=size, data=part
+                        )
+                        require(reply.get("ok") is True, "文件传输中断。")
+        except Exception:
+            stop.set()
+            raise
+
+    if lanes == 1:
+        transfer(0)
+    else:
+        with ThreadPoolExecutor(max_workers=lanes) as pool:
+            list(pool.map(transfer, range(lanes)))
+    if data is not None:
+        return bytes(data)
+
+
+def file_handle(cfg, job):
+    row = file_peer(cfg, job)
+    wire = file_transfer(cfg, job, row)
+    grant, payload, secret = file_accept(cfg, job, row, wire)
+    del wire
+    # Check cancellation, token and server-side device state before dispatch.
+    status = file_post(cfg, "file_commit", id=job["id"])
+    require(status.get("ok") is True, "文件请求已取消。")
+    file_peer(cfg, job)
+    try:
+        result = {"value": file_dispatch(cfg, grant, payload)}
+    except AgentNoteError as exc:
+        result = {"error": str(exc)[:200]}
+    except Exception:
+        # Never forward absolute paths, OS errors or file contents.
+        result = {"error": "文件操作未完成，请检查文件、版本及权限。"}
+    clear = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    if len(clear) > FILE_LIMIT - 28:
+        clear = b'{"error":"Result too large"}'
+    cipher, aad = file_context(job, secret, "response")
+    iv = secrets.token_bytes(12)
+    encrypted = iv + cipher.encrypt(iv, clear, aad)
+    file_transfer(cfg, job, row, encrypted)
+
+
+def file_once(cfg):
+    if configuration() != cfg:
+        return
+    with mobile_db() as db:
+        peers = (
+            [
+                r[0]
+                for r in db.execute(
+                    """SELECT peer FROM file_peers k JOIN file_grants g USING(epoch)
+            JOIN projects p USING(scope) WHERE p.profile=? AND g.node=?
+            AND (k.phone<>'' OR k.stamp>?)""",
+                    (profile_id(cfg), listener_node(), int(time.time()) - 600),
+                )
+            ]
+            if db
+            else []
+        )
+    for pos in range(0, len(peers), 512):
+        batch = peers[pos : pos + 512]
+        result = file_post(cfg, "file_claim", source=cfg[2], peers=batch)
+        job = result.get("job")
+        if not job:
+            continue
+        if not (
+            isinstance(job, dict)
+            and valid_job_id(job)
+            and job.get("peer") in batch
+            and isinstance(job.get("credential"), str)
+            and re.fullmatch("[0-9a-f]{64}", job["credential"])
+            and isinstance(job.get("device"), str)
+            and isinstance(job.get("project"), str)
+        ):
+            continue
+        try:
+            file_handle(cfg, job)
+        except Exception:
+            # All validation and stale-key failures look the same on the wire.
+            try:
+                file_post(cfg, "file_reject", id=job["id"])
+            except AgentNoteError:
+                pass  # A cancelled request no longer has a mailbox to reject.
+        return True
+    return False
+
+
+def file_worker(cfg, watch):
+    while bridge_continue(watch):
+        try:
+            if configuration() != cfg:
+                return
+            if not file_once(cfg):
+                time.sleep(2)
+        except (TypeError, *BRIDGE_ERRORS):
+            time.sleep(10)
 
 
 def media_worker(cfg, watch):
@@ -4442,7 +5232,7 @@ def bridge(once=False, check=False, *, background=False):
             create_count = len(create_projects(db, profile_id(cfg)))
         require(
             not history_count or compatible_service(data["version"], 7),
-            "历史同步需要 v0.7 至 v0.10 云端。",
+            "历史同步需要 v0.7 至 v0.11 云端。",
         )
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
         require(code == 404, f"发送端权限检查失败，HTTP {code}。")
@@ -4467,6 +5257,9 @@ def bridge(once=False, check=False, *, background=False):
                 notice_worker,
                 observe_worker,
                 media_worker,
+                file_index_worker,
+                file_worker,
+                file_worker,  # Two independent slots for previews and user actions.
                 approval_worker,
                 interrupt_worker,
             ):
@@ -4478,6 +5271,7 @@ def bridge(once=False, check=False, *, background=False):
                 if once and not claimed:
                     history_once(cfg)
                     media_once(cfg)
+                    file_once(cfg)
             except BRIDGE_ERRORS:
                 if once:
                     raise
@@ -5011,7 +5805,7 @@ def start():
     with start_guard(cfg):
         version = check_start()
         if old is None:
-            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.10 云端。")
+            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.11 云端。")
             require(
                 post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
                 "服务器不支持继承电脑权限，请先升级。",
@@ -5069,6 +5863,18 @@ def main():
     progress.add_argument("mode", choices=["on", "off"])
     media = operation.add_parser("media", help="允许手机按需查看新回答引用的项目图片和 PDF")
     media.add_argument("mode", choices=["on", "off"])
+    files = operation.add_parser("files", help="管理当前项目的端到端加密文件授权")
+    files.add_argument(
+        "mode",
+        choices=["status", "readonly", "upload", "pair", "revoke", "off", "audit"],
+        nargs="?",
+        default="status",
+    )
+    files.add_argument(
+        "--allow", action="append", default=[], help="允许阅读的相对子目录，可多次指定"
+    )
+    files.add_argument("--inbox", default="", help="允许上传新文件的独立相对目录")
+    files.add_argument("--peer", default="", help="要撤销的配对编号")
     operation.add_parser("key", help="查看当前项目的手机验证码")
     operation.add_parser("disable")
     operation.add_parser("list")
@@ -5128,6 +5934,1040 @@ def main():
         event = EVENTS[args.kind]
         state = deliver({"hook_event_name": event, "tool_name": "Bash"}, event, testing=True)
         print("模拟事件", event, "delivery =", state)
+
+
+# Project files. Browser-supplied IDs only resolve through this computer's
+# per-grant catalog. No user-facing error or log includes an absolute path.
+_FILE_DENIED = "文件不存在、已移走或无权访问。"
+_FILE_CHANGED = "文件或目录已变化，请刷新后复核当前版本。"
+_FILE_REVOKED = "文件授权已变化，请在原电脑重新核对。"
+_FILE_FORMAT = "文件格式无效、受保护或超过安全预览上限。"
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_FILE_SEGMENT = 256 * 1024
+_FILE_MIMES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+_FILE_UPLOAD = frozenset(_FILE_MIMES) | {".csv", ".tsv", ".txt", ".md", ".markdown"}
+_FILE_SENSITIVE = re.compile(
+    r"(?:^|[._ -])(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|known_hosts|"
+    r"credentials?|passwords?|passwd|secrets?|tokens?|private[_-]?keys?|api[_-]?keys?|"
+    r"auth|cookies?|netrc|shadow|kubeconfig|client\.json|mobile\.sqlite3)(?:[._ -]|$)"
+    r"|\.(?:pem|key|crt|cer|pfx|p12|der|jks|keystore|gpg|kdbx|env|ovpn|ssh|pub)$",
+    re.I,
+)
+
+
+class FileAccessError(AgentNoteError):
+    """Safe to return through the authenticated file channel."""
+
+
+def _file_assert(test, message=_FILE_DENIED):
+    if not test:
+        raise FileAccessError(message)
+
+
+def _file_component(value):
+    return (
+        isinstance(value, str)
+        and value.isprintable()
+        and value
+        and value.strip() == value
+        and not value.startswith((".", "-"))
+        and not any(c in value for c in '/\\:*?"<>|%#\x00')
+        and len(value.encode()) <= 240
+        and not PRIVATE_VALUE.search(value)
+        and not _FILE_SENSITIVE.search(value)
+    )
+
+
+def _file_path(path):
+    return (
+        isinstance(path, str)
+        and path.isprintable()
+        and len(path.encode()) <= 1024
+        and path.count("/") < 32
+        and all(_file_component(p) for p in path.split("/"))
+    )
+
+
+def _file_kind(path):
+    ext = Path(path).suffix.lower()
+    if ext == ".pdf":
+        return "pdf"
+    if ext in (".csv", ".tsv", ".xlsx"):
+        return "table"
+    if ext in _FILE_MIMES:
+        return "image"
+    if ext in (".log", ".out", ".err"):
+        return "log"
+    if ext in (
+        ".txt",
+        ".md",
+        ".markdown",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".py",
+        ".r",
+        ".sh",
+        ".bash",
+        ".js",
+        ".ts",
+        ".toml",
+        ".sql",
+        ".rs",
+        ".c",
+        ".cpp",
+        ".h",
+        ".java",
+        ".xml",
+        ".ini",
+        ".rst",
+    ):
+        return "text"
+    return "other"
+
+
+def _file_identity(st):
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def _file_version(st):
+    fields = (_file_identity(st), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return hashlib.sha256(str(fields).encode()).hexdigest()[:32]
+
+
+def _file_number(req, key, default=0, maximum=2**53 - 1):
+    value = req.get(key, default)
+    _file_assert(type(value) is int and 0 <= value <= maximum, "文件分页或筛选参数无效。")
+    return value
+
+
+@contextmanager
+def _file_folder(cwd, rel="", pins=None):
+    # Start at / and descend solely by descriptor. Pin the project and all
+    # explicit read/write roots, including named intermediate directories.
+    root = Path(cwd)
+    _file_assert(
+        root.is_absolute() and str(root) == cwd and len(root.parts) > 1 and root.anchor == "/"
+    )
+    _file_assert(all(not p.startswith(".") for p in root.parts[1:]))
+    _file_assert(not rel or _file_path(rel))
+    fd = os.open("/", _FILE_FLAGS | os.O_DIRECTORY)
+    try:
+        path = ""
+        for idx, part in enumerate(root.parts[1:] + Path(rel).parts, start=1):
+            child = os.open(part, _FILE_FLAGS | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if idx < len(root.parts) - 1:
+                continue
+            if idx >= len(root.parts):
+                path = f"{path}/{part}" if path else part
+            st = os.fstat(fd)
+            _file_assert(st.st_uid == os.getuid())
+            if pins is not None and path in pins:
+                _file_assert(pins[path] == _file_identity(st), _FILE_CHANGED)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _file_roots(cwd, roots, upload):
+    _file_assert(
+        isinstance(roots, list)
+        and 1 <= len(roots) <= 32
+        and all(r == "." or _file_path(r) for r in roots),
+        "至少指定一个已存在的项目相对目录。请核对隐藏目录、保留名称与路径。",
+    )
+    _file_assert(
+        isinstance(upload, str) and (not upload or (_file_path(upload) and upload not in roots)),
+        "请选择单独的上传子目录，不可使用项目根目录。",
+    )
+    forbidden = {"bin", "sbin", "hooks", "autostart", "startup", "cron.d", "site-packages"}
+    _file_assert(
+        not forbidden.intersection(upload.casefold().split("/")),
+        "上传目录不得是自动运行或程序安装目录。",
+    )
+    pins = {"": None}
+    for name in roots + ([upload] if upload else []):
+        part = ""
+        for segment in Path(name).parts:
+            part = f"{part}/{segment}" if part else segment
+            pins[part] = None
+    try:
+        for path in pins:
+            with _file_folder(cwd, path) as fd:
+                st = os.fstat(fd)
+                _file_assert(
+                    not upload or path != upload or not st.st_mode & 0o022,
+                    "上传目录不得允许组或其他用户写入。",
+                )
+                pins[path] = _file_identity(st)
+    except (OSError, ValueError, TypeError):
+        raise FileAccessError("请核对授权目录是否存在、属于当前用户且不是软链接。") from None
+    return pins
+
+
+def file_validate_roots(cwd, roots, upload=""):
+    _file_roots(cwd, roots, upload)
+
+
+def _file_blocks(db, cwd):
+    # A nested project always has its own policy. Do not leak its name in
+    # ancestor listings, even if the profile associated with it is different.
+    prefix = cwd + "/"
+    return {
+        row[0][len(prefix) :]
+        for row in db.execute("SELECT cwd FROM projects")
+        if row[0].startswith(prefix)
+    }
+
+
+def file_pin_roots(db, scope, cwd, roots, upload=""):
+    pins = _file_roots(cwd, roots, upload)
+    _file_assert(
+        not _file_blocks(db, cwd).intersection(pins), "所选目录包含独立项目，请在子项目内单独授权。"
+    )
+    db.executemany(
+        """INSERT INTO file_roots(epoch,path,identity)
+                      SELECT epoch,?,? FROM file_grants WHERE scope=?""",
+        [(path, identity, scope) for path, identity in pins.items()],
+    )
+
+
+def _file_active(grant):
+    fresh = file_grant(grant["scope"], grant.get("peer"))
+    _file_assert(
+        fresh
+        and all(
+            fresh.get(k) == grant.get(k)
+            for k in ("scope", "cwd", "epoch", "profile", "node", "roots", "upload")
+        ),
+        _FILE_REVOKED,
+    )
+
+
+def file_audit(grant, op, ok, name=""):
+    epoch = grant["epoch"]
+    ops = {
+        "list",
+        "search",
+        "recent",
+        "stat",
+        "preview",
+        "thumb",
+        "download",
+        "upload",
+        "turn",
+        "prepare",
+        "status",
+        "audit",
+        "reference",
+        "origin",
+        "pair",
+        "revoke",
+    }
+    if not isinstance(op, str) or op not in ops:
+        op = "denied"
+    # Never persist user-supplied denied paths, queries or file contents.
+    name = name if ok and _file_component(name) else ""
+    with mobile_db() as db:
+        if db is None:
+            return
+        db.execute(
+            """INSERT INTO file_audit SELECT epoch,?,?,?,?,? FROM file_grants WHERE epoch=?""",
+            (int(time.time()), (grant.get("peer") or "")[:12], op, int(ok), name, epoch),
+        )
+        db.execute(
+            """DELETE FROM file_audit WHERE rowid IN
+            (SELECT rowid FROM file_audit WHERE epoch=? ORDER BY rowid DESC LIMIT -1 OFFSET 1000)""",
+            (epoch,),
+        )
+
+
+class _FileView:
+    def __init__(self, grant):
+        _file_active(grant)
+        self.grant = grant
+        self.epoch = grant["epoch"]
+        self.cwd = grant["cwd"]
+        self.upload = grant["upload"]
+        self.roots = ["" if root == "." else root for root in grant["roots"]]
+        if self.upload:
+            self.roots.append(self.upload)
+        with mobile_db() as db:
+            self.blocks = _file_blocks(db, self.cwd)
+            self.pins = dict(
+                db.execute("SELECT path,identity FROM file_roots WHERE epoch=?", (self.epoch,))
+            )
+        _file_assert(
+            "" in self.pins and all(root in self.pins for root in self.roots), _FILE_REVOKED
+        )
+
+    def allowed(self, path):
+        if not path:
+            return True
+        if not _file_path(path):
+            return False
+        # Do not expose ancestors of another grant as a file, even if
+        # a user has replaced the original directory.
+        if any(path == b or path.startswith(b + "/") for b in self.blocks):
+            return False
+        return path in self.pins or any(not r or path.startswith(r + "/") for r in self.roots)
+
+    def children(self, path, fd):
+        # Above the selected roots show only the explicitly pinned route.
+        # Don't enumerate sibling names or leak their number via a cursor.
+        if any(not r or path == r or path.startswith(r + "/") for r in self.roots):
+            with os.scandir(fd) as files:
+                for child in files:
+                    yield child.name
+        else:
+            for part in sorted(self.pins):
+                if part and part.rpartition("/")[0] == path:
+                    yield part.rpartition("/")[2]
+
+    def folder(self, path):
+        _file_assert(self.allowed(path))
+        return _file_folder(self.cwd, path, self.pins)
+
+    def resolve(self, handle):
+        if handle == "":
+            return ""
+        _file_assert(isinstance(handle, str) and re.fullmatch("[a-f0-9]{32}", handle))
+        with mobile_db() as db:
+            row = db.execute(
+                "SELECT path FROM file_handles WHERE epoch=? AND handle=? AND stamp>?",
+                (self.epoch, handle, int(time.time()) - 30 * 86400),
+            ).fetchone()
+        _file_assert(row and self.allowed(row["path"]))
+        return row["path"]
+
+    def handles(self, items):
+        # Store opaque addresses only for the small returned page. Searching a
+        # large tree never inserts a full project index or exposes a read API for paths.
+        pairs = [(item["path"], item["path"].rpartition("/")[0]) for item in items]
+        paths = {p for pair in pairs for p in pair if p}
+        ids = {"": ""}
+        now = int(time.time())
+        if paths:
+            with mobile_db() as db:
+                _file_assert(self.blocks == _file_blocks(db, self.cwd), _FILE_CHANGED)
+                db.executemany(
+                    """INSERT INTO file_handles VALUES(?,?,?,?)
+                   ON CONFLICT(epoch,path) DO UPDATE SET stamp=excluded.stamp""",
+                    [(self.epoch, uuid4().hex, p, now) for p in paths],
+                )
+                for p in paths:
+                    ids[p] = db.execute(
+                        "SELECT handle FROM file_handles WHERE epoch=? AND path=?", (self.epoch, p)
+                    ).fetchone()[0]
+                db.execute(
+                    """DELETE FROM file_handles WHERE epoch=? AND stamp<=?""",
+                    (self.epoch, now - 30 * 86400),
+                )
+                if (
+                    db.execute(
+                        "SELECT count(*) FROM file_handles WHERE epoch=?", (self.epoch,)
+                    ).fetchone()[0]
+                    > 16000
+                ):
+                    db.execute(
+                        """DELETE FROM file_handles WHERE rowid IN
+                     (SELECT rowid FROM file_handles WHERE epoch=? ORDER BY stamp,rowid LIMIT 1000)""",
+                        (self.epoch,),
+                    )
+        for item, (path, parent) in zip(items, pairs):
+            item.update(id=ids[path], parent=ids[parent])
+        _file_active(self.grant)
+        return items
+
+    def entry(self, path, st=None):
+        _file_assert(self.allowed(path))
+        if st is None:
+            if path:
+                parent, _, name = path.rpartition("/")
+                with self.folder(parent) as fd:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            else:
+                with self.folder("") as fd:
+                    st = os.fstat(fd)
+        isdir = stat.S_ISDIR(st.st_mode)
+        _file_assert(
+            st.st_uid == os.getuid() and (isdir or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1))
+        )
+        if path in self.pins:
+            _file_assert(isdir and _file_identity(st) == self.pins[path], _FILE_CHANGED)
+        kind = "dir" if isdir else _file_kind(path)
+        return dict(
+            name=path.rsplit("/", 1)[-1] or self.grant["project"],
+            path=path,
+            kind=kind,
+            version=_file_version(st),
+            size=0 if isdir else st.st_size,
+            mtime=int(st.st_mtime),
+            download=kind not in ("dir", "other") and st.st_size <= MEDIA_BYTES,
+            upload=bool(path and path == self.upload and isdir and not st.st_mode & 0o022),
+        )
+
+    def checked(self, req):
+        path = self.resolve(req.get("id"))
+        item = self.entry(path)
+        if "version" in req:
+            _file_assert(req["version"] == item["version"], _FILE_CHANGED)
+        return item
+
+    def scan(self, req):
+        base = self.resolve(req.get("id", ""))
+        directory = self.entry(base)
+        _file_assert(directory["kind"] == "dir")
+        op = req["op"]
+        q = req.get("q", "")
+        _file_assert(isinstance(q, str) and len(q) <= 128)
+        q = q.casefold().strip()
+        offset = _file_number(req, "offset", 0, 10000)
+        skip = _file_number(req, "scan", 0, 100000)
+        since = _file_number(req, "since")
+        until = _file_number(req, "until") or 2**53 - 1
+        key = req.get("sort", "time" if op == "recent" else "name")
+        column = {"name": "name", "time": "mtime", "size": "size"}.get(key, "name")
+        pending = deque([base])
+        count = 0
+        found = []
+        start = time.monotonic()
+        partial = False
+        while pending:
+            here = pending.popleft()
+            try:
+                with self.folder(here) as fd:
+                    for child in self.children(here, fd):
+                        if count >= skip + 10000 or (
+                            count % 100 == 0 and time.monotonic() - start >= 3
+                        ):
+                            partial = True
+                            break
+                        count += 1
+                        path = f"{here}/{child}" if here else child
+                        if not self.allowed(path):
+                            continue
+                        try:
+                            item = self.entry(
+                                path, os.stat(child, dir_fd=fd, follow_symlinks=False)
+                            )
+                        except (OSError, FileAccessError):
+                            continue
+                        if op != "list" and item["kind"] == "dir":
+                            pending.append(path)
+                            if op == "recent":
+                                continue
+                        if (
+                            count <= skip
+                            or q not in child.casefold()
+                            or not since <= item["mtime"] < until
+                        ):
+                            continue
+                        if req.get("kind") and item["kind"] != req["kind"]:
+                            continue
+                        found.append(item)
+            except (FileAccessError, OSError):
+                if here == base:
+                    raise
+                continue
+            if partial:
+                break
+        found.sort(key=lambda r: r["path"])
+        found.sort(
+            key=lambda r: r[column].casefold() if column == "name" else r[column],
+            reverse=bool(req.get("desc", op == "recent")),
+        )
+        if op != "recent":
+            found.sort(key=lambda r: r["kind"] != "dir")
+        items = found[offset : offset + 50]
+        parents = [
+            self.entry("" if str(p) == "." else p.as_posix()) for p in reversed(Path(base).parents)
+        ]
+        upload = None
+        if self.upload:
+            try:
+                upload = self.entry(self.upload)
+            except (OSError, FileAccessError):
+                pass
+        self.handles(items + [directory] + parents + ([upload] if upload else []))
+        return dict(
+            items=items,
+            dir=directory,
+            parents=parents,
+            uploadDir=upload,
+            more=offset + len(items) < len(found),
+            partial=partial,
+            scan=count if partial and skip < count <= 100000 else 0,
+        )
+
+    def read(self, item, req):
+        op = req["op"]
+        path = item["path"]
+        version = item["version"]
+        _file_assert(item["kind"] not in ("dir", "other"), "此格式仅支持查看文件属性。")
+        if item["kind"] != "log" or op == "download":
+            _file_assert(req.get("version") == version, _FILE_CHANGED)
+        parent, _, name = path.rpartition("/")
+        with self.folder(parent) as fd:
+            with os.fdopen(os.open(name, _FILE_FLAGS, dir_fd=fd), "rb") as f:
+                st = os.fstat(f.fileno())
+                _file_assert(self.entry(path, st)["version"] == version, _FILE_CHANGED)
+                if op == "preview" and item["kind"] in ("log", "text"):
+                    result = _file_text(f, item, req, st)
+                elif (
+                    op == "preview"
+                    and item["kind"] == "table"
+                    and path.lower().endswith((".csv", ".tsv"))
+                ):
+                    result = _file_csv(f, item, req)
+                else:
+                    _file_assert(item["download"], "原件超过 8 MiB 传输上限。")
+                    data = f.read(st.st_size + 1)
+                    _file_assert(len(data) == st.st_size, _FILE_CHANGED)
+                    result = _file_content(data, name, req)
+                if item["kind"] != "log" or op == "download":
+                    _file_assert(self.entry(path)["version"] == version, _FILE_CHANGED)
+                else:
+                    # A busy log may append while we read a fixed range.
+                    after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    self.entry(path, after)
+                    _file_assert(
+                        os.path.samestat(st, after) and after.st_size >= st.st_size, _FILE_CHANGED
+                    )
+        self.handles([item])
+        return dict(item=item, **result)
+
+    def upload_file(self, req):
+        _file_assert(
+            self.upload and self.resolve(req.get("id")) == self.upload, "请核对上传目录与新增授权。"
+        )
+        name = req.get("name")
+        _file_assert(
+            _file_component(name)
+            and Path(name).suffix.lower() in _FILE_UPLOAD
+            and name.casefold()
+            not in (
+                "agents.md",
+                "agents.override.md",
+                "claude.md",
+                "skill.md",
+                "gemini.md",
+                "requirements.txt",
+                "constraints.txt",
+                "copilot-instructions.md",
+            )
+            and not re.search(
+                r"\.(?:exe|sh|js|bat|cmd|ps1|py|php|com|dll|vbs|scr|hta)\.", name, re.I
+            ),
+            "文件名或上传类型不允许。",
+        )
+        path = f"{self.upload}/{name}"
+        _file_assert(self.allowed(path))
+        reqid = req.get("requestId")
+        _file_assert(isinstance(reqid, str) and re.fullmatch("[a-zA-Z0-9_-]{16,96}", reqid))
+        raw = req.get("data")
+        _file_assert(
+            isinstance(raw, str) and 0 < len(raw) <= 4 * ((MEDIA_BYTES + 2) // 3),
+            "单文件上传上限为 8 MiB。",
+        )
+        data = base64.b64decode(raw, validate=True)
+        _file_assert(0 < len(data) <= MEDIA_BYTES, "单文件上传上限为 8 MiB。")
+        _file_content(data, name, req)
+        digest = hashlib.sha256(data).hexdigest()
+        with self.folder(self.upload) as fd:
+            _file_assert(not os.fstat(fd).st_mode & 0o022, "上传目录不得允许组或其他用户写入。")
+            with mobile_db() as db:
+                item = self.upload_receipt(db, reqid, digest, path, len(data))
+            if not item:
+                temp = ".agentnote-upload-" + uuid4().hex
+                flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
+                out = os.open(temp, flags, 0o600, dir_fd=fd)
+                try:
+                    # A slow disk must not hold a database lock needed by
+                    # revocation, approvals, or another running task.
+                    with os.fdopen(out, "wb") as f:
+                        f.write(data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                        original = os.fstat(f.fileno())
+                    with mobile_db() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        _file_active(self.grant)
+                        item = self.upload_receipt(db, reqid, digest, path, len(data))
+                        if not item:
+                            self.publish(fd, temp, original, name)
+                            temp = None
+                            item = self.entry(path)
+                            _file_assert(item["size"] == len(data), _FILE_CHANGED)
+                            db.execute(
+                                "DELETE FROM file_writes WHERE stamp<=?",
+                                (int(time.time()) - 86400,),
+                            )
+                            db.execute(
+                                "INSERT INTO file_writes VALUES(?,?,?,?,?,?,?)",
+                                (
+                                    self.epoch,
+                                    reqid,
+                                    int(time.time()),
+                                    len(data),
+                                    digest,
+                                    path,
+                                    item["version"],
+                                ),
+                            )
+                finally:
+                    if temp:
+                        os.unlink(temp, dir_fd=fd)
+        self.handles([item])
+        return dict(item=item)
+
+    def upload_receipt(self, db, reqid, digest, path, size):
+        _file_assert(
+            not any(path == b or path.startswith(b + "/") for b in _file_blocks(db, self.cwd))
+        )
+        receipt = db.execute(
+            "SELECT * FROM file_writes WHERE epoch=? AND request=?", (self.epoch, reqid)
+        ).fetchone()
+        if receipt:
+            _file_assert(
+                receipt["digest"] == digest and receipt["path"] == path,
+                "请求编号已使用，请复核上传记录。",
+            )
+            item = self.entry(path)
+            _file_assert(item["version"] == receipt["version"], _FILE_CHANGED)
+            return item
+        count, total = db.execute(
+            """SELECT count(*),coalesce(sum(size),0)
+                                   FROM file_writes WHERE epoch=? AND stamp>?""",
+            (self.epoch, int(time.time()) - 86400),
+        ).fetchone()
+        _file_assert(
+            count < 100 and total + size <= 64 * 1024 * 1024, "已达到项目近 24 小时上传限额。"
+        )
+
+    def publish(self, fd, temp, original, name):
+        # A link in the checked directory publishes a complete file atomically
+        # and never replaces a conflicting file, folder or symbolic link.
+        with self.folder(self.upload) as fresh:
+            _file_assert(os.path.samestat(os.fstat(fd), os.fstat(fresh)), _FILE_CHANGED)
+            _file_assert(not os.fstat(fresh).st_mode & 0o022)
+            current = os.stat(temp, dir_fd=fd, follow_symlinks=False)
+            _file_assert(
+                current.st_nlink == 1 and _file_version(current) == _file_version(original)
+            )
+            try:
+                os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fresh, follow_symlinks=False)
+            except FileExistsError:
+                raise FileAccessError("目标目录已有同名文件，请另存为新名称。") from None
+            os.unlink(temp, dir_fd=fd)
+
+
+def _file_secret_guard(text):
+    _file_assert(
+        not PRIVATE_VALUE.search(text)
+        and not re.search(
+            r"(?im)(?:^|\s)(?:password|api[_-]?key|access[_-]?token|secret[_-]?key)\s*[:=]\s*\S+"
+            r"|anf_[a-zA-Z0-9_-]{24,}|gh[pousr]_[a-zA-Z0-9]{28,}",
+            text,
+        ),
+        "检测到可能的凭据，已阻止文件传输。",
+    )
+
+
+def _file_text(f, item, req, st):
+    size = st.st_size
+    islog = item["kind"] == "log"
+    tail = islog and "offset" not in req
+    offset = _file_number(req, "offset", max(0, size - _FILE_SEGMENT) if tail else 0)
+    _file_assert(offset <= size, _FILE_CHANGED)
+    if islog and offset and not tail:
+        # A short trailing fingerprint also detects truncate-and-regrow
+        # on the same inode, without reading the entire log.
+        _file_assert(
+            req.get("cursor") == _file_cursor(f, st, offset),
+            "日志已轮转或截断，请从最新末尾重新打开。",
+        )
+    f.seek(offset)
+    data = f.read(min(size - offset, _FILE_SEGMENT))
+    _file_assert(b"\x00" not in data, _FILE_FORMAT)
+    end = offset + len(data)
+    if tail:
+        data = b"".join(data.splitlines(keepends=True)[-200:])
+        offset = end - len(data)
+    # Don't split a UTF-8 sequence between consecutive reads.
+    if end < size:
+        import codecs
+
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        text = decoder.decode(data, final=False)
+        end -= len(decoder.getstate()[0])
+    else:
+        text = data.decode("utf-8", errors="replace")
+    _file_secret_guard(text)
+    return dict(
+        text=text,
+        offset=offset,
+        next=end,
+        more=end < size,
+        cursor=_file_cursor(f, st, end) if islog else "",
+    )
+
+
+def _file_cursor(f, st, end):
+    f.seek(max(0, end - 128))
+    return hashlib.sha256(_file_identity(st).encode() + f.read(min(end, 128))).hexdigest()[:32]
+
+
+def _file_columns(rows, req):
+    start = _file_number(req, "column", 0, 16383)
+    columns = max((len(r) for r in rows), default=0)
+    visible = []
+    truncated = False
+    budget = 2_000_000
+    # Keep even a full page of wide spreadsheet cells bounded in the relay.
+    for row in rows:
+        part = row[start : start + 50]
+        values = []
+        for value in part:
+            # A workbook can reference a single large shared string in
+            # thousands of cells. Bound total work independently of ZIP size.
+            budget -= len(value)
+            _file_assert(budget >= 0, _FILE_FORMAT)
+            _file_secret_guard(value)
+            if len(value) > 512:
+                truncated = True
+                value = value[:511] + "…"
+            values.append(value)
+        visible.append(values)
+    return dict(rows=visible, columns=columns, column=start, truncated=truncated)
+
+
+def _file_csv(f, item, req):
+    import csv
+
+    size = item["size"]
+    offset = _file_number(req, "offset")
+    _file_assert(offset <= size, _FILE_CHANGED)
+    delimiter = "\t" if item["name"].lower().endswith(".tsv") else ","
+    record_start = 0
+
+    def lines():
+        # CSV records may span physical lines. Remember byte positions after
+        # complete records rather than splitting a quoted field on newline.
+        while f.tell() < size:
+            line = f.readline(min(_FILE_SEGMENT + 1, size - f.tell()))
+            if not line or f.tell() - record_start > _FILE_SEGMENT or b"\x00" in line:
+                raise csv.Error
+            yield line.decode("utf-8-sig")
+
+    reader = csv.reader(lines(), delimiter=delimiter, strict=True)
+    try:
+        header = next(reader, [])
+        if offset:
+            _file_assert(f.tell() <= offset, _FILE_CHANGED)
+            f.seek(offset)
+        rows = [header] if header else []
+        start = f.tell()
+        while f.tell() - start < _FILE_SEGMENT and len(rows) < 101:
+            record_start = f.tell()
+            row = next(reader, None)
+            if row is None:
+                break
+            rows.append(row)
+        pos = f.tell()
+        return dict(**_file_columns(rows, req), next=pos, more=pos < size, sheets=[], sheet=0)
+    except (csv.Error, UnicodeError):
+        result = _file_text(f, item, req, os.fstat(f.fileno()))
+        result["text"] = "表格编码或记录格式异常，仅显示文本片段。\n\n" + result["text"]
+        return result
+
+
+def _file_image(data, ext, op):
+    import io
+
+    try:
+        w, h = media_dimensions(data, ext)
+        _file_assert(0 < w <= 8192 and 0 < h <= 8192 and w * h <= 16_000_000, _FILE_FORMAT)
+        try:
+            from PIL import Image
+        except ImportError:
+            _file_assert(op != "upload", "请在原电脑安装 Pillow 后再上传图片。")
+            _file_assert(
+                op != "thumb" or len(data) <= 96 * 1024, "此电脑未安装缩略图组件，请手动打开原图。"
+            )
+            return data, _FILE_MIMES[ext]
+        fmt = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP"}[ext]
+        with Image.open(io.BytesIO(data), formats=[fmt]) as img:
+            _file_assert(
+                img.size == (w, h) and not getattr(img, "is_animated", False), _FILE_FORMAT
+            )
+            if op == "thumb":
+                img.thumbnail((480, 480))
+                rgb = img.convert("RGBA")
+                canvas = Image.new("RGB", rgb.size, "white")
+                canvas.paste(rgb, mask=rgb.getchannel("A"))
+                for q in (85, 65, 40):
+                    out = io.BytesIO()
+                    canvas.save(out, format="JPEG", quality=q)
+                    if out.tell() <= 96 * 1024:
+                        return out.getvalue(), "image/jpeg"
+                raise FileAccessError(_FILE_FORMAT)
+            if op == "upload":
+                img.load()
+            else:
+                img.verify()
+        return data, _FILE_MIMES[ext]
+    except FileAccessError:
+        raise
+    except Exception:
+        raise FileAccessError(_FILE_FORMAT) from None
+
+
+def _file_content(data, name, req):
+    ext = Path(name).suffix.lower()
+    op = req["op"]
+    mime = _FILE_MIMES.get(ext, "text/plain")
+    kind = _file_kind(name)
+    if op == "thumb":
+        _file_assert(kind == "image", _FILE_FORMAT)
+    if kind == "image":
+        data, mime = _file_image(data, ext, op)
+    elif ext == ".pdf":
+        _file_assert(data.startswith(b"%PDF-") and b"%%EOF" in data[-1024:], _FILE_FORMAT)
+    elif ext == ".xlsx":
+        try:
+            value = _file_xlsx(data, req)
+        except Exception:
+            raise FileAccessError(_FILE_FORMAT) from None
+        if op == "preview":
+            return value
+    else:
+        _file_assert(kind in ("text", "table", "log") and b"\0" not in data, _FILE_FORMAT)
+        text = data.decode("utf-8-sig")
+        _file_secret_guard(text)
+        if op == "upload":
+            _file_assert(
+                not text.lstrip().startswith(("#!", "<html", "<!DOCTYPE html")), _FILE_FORMAT
+            )
+    if op == "upload":
+        return {}
+    return dict(data=base64.b64encode(data).decode("ascii"), mime=mime)
+
+
+def _file_xlsx(data, req):
+    """Bounded, value-only OOXML reader. Never evaluate formulas, follow
+    relationships off-device, expand entities or extract files to disk."""
+    import io
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    _file_assert(data.startswith(b"PK\x03\x04"))
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        files = archive.infolist()
+        _file_assert(len(files) <= 256 and sum(z.file_size for z in files) <= 16 * 1024 * 1024)
+        _file_assert(len({z.filename.casefold() for z in files}) == len(files))
+        parts = {}
+        for z in files:
+            name = z.filename
+            _file_assert(
+                z.file_size <= MEDIA_BYTES
+                and not z.flag_bits & 1
+                and z.compress_type in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED)
+                and not name.startswith(("/", "\\"))
+                and ".." not in Path(name).parts
+                and "\\" not in name
+                and not re.search(
+                    r"(?i)(?:vbaProject|/activeX/|/embeddings/|/externalLinks/|\.bin$)", name
+                )
+            )
+            if not name.lower().endswith((".xml", ".rels")):
+                continue
+            raw = archive.read(z)
+            _file_assert(b"<!" not in raw and b"\x00" not in raw and raw.count(b"<") < 300000)
+            _file_assert(
+                not re.search(b"(?i)macroenabled|vbaproject|targetmode\\s*=\\s*['\"]external", raw)
+            )
+            parts[name] = raw.decode("utf-8-sig")
+
+    def parse(name):
+        return ET.fromstring(parts[name])
+
+    def text(node):
+        return "".join(el.text or "" for el in node.iterfind(".//{*}t"))
+
+    _file_assert("spreadsheetml.sheet.main+xml" in parts["[Content_Types].xml"])
+    rels = {
+        x.get("Id"): x.get("Target", "")
+        for x in parse("xl/_rels/workbook.xml.rels")
+        if x.get("Type", "").endswith("/worksheet") and not x.get("TargetMode")
+    }
+    sheets = []
+    for node in parse("xl/workbook.xml").iterfind("./{*}sheets/{*}sheet"):
+        if node.get("state", "visible") != "visible":
+            continue
+        rel_id = node.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+        target = rels.get(rel_id, "")
+        _file_assert(re.fullmatch(r"(?:/?xl/)?worksheets/sheet\d+\.xml", target))
+        _file_assert(len(node.get("name", "")) <= 128)
+        sheets.append((node.get("name", ""), "xl/worksheets/" + target.rsplit("/", 1)[-1]))
+    index = _file_number(req, "sheet")
+    _file_assert(index < len(sheets) <= 64)
+    offset = _file_number(req, "offset", 0, 1_048_576)
+    shared = []
+    if "xl/sharedStrings.xml" in parts:
+        shared = [text(elem) for elem in parse("xl/sharedStrings.xml").findall("{*}si")]
+    records = []
+    more = False
+    for idx, row in enumerate(parse(sheets[index][1]).iterfind("./{*}sheetData/{*}row")):
+        if idx and idx <= offset:
+            continue
+        if len(records) >= 101:
+            more = True
+            break
+        values = []
+        for cell in row.iterfind("{*}c"):
+            match = re.fullmatch(r"([A-Z]{1,3})[1-9]\d{0,6}", cell.get("r", ""))
+            _file_assert(match)
+            col = 0
+            for c in match[1]:
+                col = 26 * col + ord(c) - 64
+            _file_assert(len(values) < col <= 16384)
+            value = cell.findtext("{*}v", "")
+            kind = cell.get("t")
+            if kind == "s":
+                _file_assert(value.isdecimal())
+                value = shared[int(value)]
+            elif kind == "inlineStr":
+                value = text(cell)
+            elif kind == "b":
+                value = "TRUE" if value == "1" else "FALSE"
+            values.extend([""] * (col - len(values) - 1))
+            values.append(value)
+        records.append(values)
+    return dict(
+        **_file_columns(records, req),
+        sheet=index,
+        sheets=[s[0] for s in sheets],
+        next=offset + max(len(records) - 1, 0),
+        more=more,
+    )
+
+
+def file_entry_map(grant, paths, *, as_of=None):
+    """Trusted local provenance only. Never accept paths directly over RPC."""
+    _file_assert(len(paths) <= 64)
+    view = _FileView(grant)
+    result = {}
+    for rel in paths:
+        try:
+            if not isinstance(rel, str) or not view.allowed(rel):
+                continue
+            if rel:
+                parent, _, name = rel.rpartition("/")
+                with view.folder(parent) as fd:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if as_of is not None and st.st_ctime_ns > as_of:
+                    continue
+                result[rel] = view.entry(rel, st)
+            else:
+                result[rel] = view.entry("")
+        except (FileAccessError, OSError, ValueError):
+            continue
+    view.handles(list(result.values()))
+    return result
+
+
+def file_entry(grant, rel, *, as_of=None):
+    try:
+        entry = file_entry_map(grant, [rel], as_of=as_of).get(rel)
+        _file_assert(entry)
+        return entry
+    except (OSError, ValueError, TypeError, AgentNoteError, sqlite3.Error):
+        raise FileAccessError(_FILE_DENIED) from None
+
+
+def file_reference_map(grant, refs):
+    """Check versions in one bounded batch, omitting unavailable handles."""
+    _file_assert(len(refs) <= 64)
+    view = _FileView(grant)
+    result = {}
+    with mobile_db() as db:
+        addresses = {}
+        for ref in refs:
+            handle = ref.get("id")
+            if isinstance(handle, str) and re.fullmatch("[a-f0-9]{32}", handle):
+                row = db.execute(
+                    "SELECT path FROM file_handles WHERE epoch=? AND handle=? AND stamp>?",
+                    (view.epoch, handle, int(time.time()) - 30 * 86400),
+                ).fetchone()
+                if row:
+                    addresses[handle] = (row["path"], ref.get("version"))
+    for handle, (path, version) in addresses.items():
+        try:
+            item = view.entry(path)
+            if item["version"] == version and item["kind"] != "dir":
+                result[handle] = item
+        except (FileAccessError, OSError, ValueError):
+            continue
+    view.handles(list(result.values()))
+    return {h: item for h, item in result.items() if item["id"] == h}
+
+
+def file_check_reference(grant, id, version):
+    try:
+        item = file_reference_map(grant, [{"id": id, "version": version}]).get(id)
+        _file_assert(item)
+        return item["path"]
+    except (OSError, ValueError, TypeError, AgentNoteError, sqlite3.Error):
+        raise FileAccessError(_FILE_DENIED) from None
+
+
+def file_rpc(grant, req):
+    op = req.get("op") if isinstance(req, dict) else None
+    ok = False
+    name = ""
+    try:
+        view = _FileView(grant)
+        if op in ("list", "search", "recent"):
+            result = view.scan(req)
+        elif op == "upload":
+            result = view.upload_file(req)
+        elif op == "audit":
+            with mobile_db() as db:
+                events = db.execute(
+                    """SELECT op,stamp as time,ok,name,peer FROM file_audit
+                                     WHERE epoch=? ORDER BY rowid DESC LIMIT 100""",
+                    (grant["epoch"],),
+                )
+                result = dict(items=[dict(e) for e in events])
+        elif op in ("preview", "thumb", "download", "stat"):
+            item = view.checked(req)
+            result = dict(item=view.handles([item])[0]) if op == "stat" else view.read(item, req)
+        else:
+            raise FileAccessError("此电脑不支持该文件操作。")
+        _file_active(grant)
+        name = result.get("item", {}).get("name", "")
+        ok = True
+        return result
+    except FileAccessError:
+        raise
+    except (OSError, ValueError, TypeError, AgentNoteError, sqlite3.Error):
+        raise FileAccessError(_FILE_DENIED) from None
+    finally:
+        try:
+            file_audit(grant, op, ok, name)
+        except (AgentNoteError, OSError, sqlite3.Error):
+            if ok:
+                raise FileAccessError("本机访问记录无法写入，请核对操作状态。") from None
 
 
 if __name__ == "__main__":

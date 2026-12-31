@@ -69,6 +69,11 @@ python -IB tests/browser_smoke.py --conversations
 python -IB tests/workspace_smoke.py
 python -IB tests/diagram_smoke.py
 python -IB tests/reader_smoke.py
+# 使用临时数据、浏览器和本地中转验证项目文件
+python -IB tests/files_ui_smoke.py
+python -IB tests/turn_files_smoke.py
+python -IB tests/file_transport_smoke.py --large
+
 # 弱网附件专项
 python -IB tests/reader_smoke.py --slow
 ```

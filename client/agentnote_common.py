@@ -254,6 +254,39 @@ def mobile_db(create=False):
             db.execute("""CREATE TABLE IF NOT EXISTS media_grants (
                 scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
                 media_epoch TEXT UNIQUE NOT NULL)""")
+            # File-manager capabilities are independent of the legacy attachment grant.
+            db.execute("""CREATE TABLE IF NOT EXISTS file_grants (
+                scope TEXT PRIMARY KEY REFERENCES projects(scope) ON DELETE CASCADE,
+                epoch TEXT UNIQUE NOT NULL, node TEXT NOT NULL, roots TEXT NOT NULL,
+                upload TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS file_peers (
+                peer TEXT PRIMARY KEY, epoch TEXT NOT NULL REFERENCES file_grants(epoch)
+                ON DELETE CASCADE, secret TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '',
+                stamp INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS file_receipts (
+                peer TEXT NOT NULL REFERENCES file_peers(peer) ON DELETE CASCADE,
+                nonce TEXT NOT NULL, stamp INTEGER NOT NULL, PRIMARY KEY(peer,nonce))""")
+            db.execute("CREATE INDEX IF NOT EXISTS file_receipt_age ON file_receipts(stamp)")
+            # Local-only opaque handles and directory identities. Changing a grant
+            # invalidates cached links, upload receipts and its local audit trail.
+            db.execute("""CREATE TABLE IF NOT EXISTS file_roots (
+                epoch TEXT NOT NULL REFERENCES file_grants(epoch) ON DELETE CASCADE,
+                path TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(epoch,path))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS file_handles (
+                epoch TEXT NOT NULL REFERENCES file_grants(epoch) ON DELETE CASCADE,
+                handle TEXT NOT NULL, path TEXT NOT NULL, stamp INTEGER NOT NULL,
+                PRIMARY KEY(epoch,handle), UNIQUE(epoch,path))""")
+            db.execute("CREATE INDEX IF NOT EXISTS file_handle_age ON file_handles(epoch,stamp)")
+            db.execute("""CREATE TABLE IF NOT EXISTS file_writes (
+                epoch TEXT NOT NULL REFERENCES file_grants(epoch) ON DELETE CASCADE,
+                request TEXT NOT NULL, stamp INTEGER NOT NULL, size INTEGER NOT NULL,
+                digest TEXT NOT NULL, path TEXT NOT NULL, version TEXT NOT NULL,
+                PRIMARY KEY(epoch,request))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS file_audit (
+                epoch TEXT NOT NULL REFERENCES file_grants(epoch) ON DELETE CASCADE,
+                stamp INTEGER NOT NULL, peer TEXT NOT NULL, op TEXT NOT NULL,
+                ok INTEGER NOT NULL, name TEXT NOT NULL)""")
+            db.execute("CREATE INDEX IF NOT EXISTS file_audit_age ON file_audit(epoch,stamp)")
             db.execute("""CREATE TABLE IF NOT EXISTS media_refs (
                 media_epoch TEXT REFERENCES media_grants(media_epoch) ON DELETE CASCADE,
                 mid TEXT NOT NULL, session TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -319,6 +352,17 @@ def mobile_db(create=False):
                 session TEXT NOT NULL, mid TEXT NOT NULL, stamp INTEGER NOT NULL,
                 PRIMARY KEY(scope,session,mid))""")
             db.execute("CREATE INDEX IF NOT EXISTS delivered_age ON delivered_turns(stamp)")
+            # File hints are local to the node. Promote only after the exact
+            # synchronized answer is accepted. Grant rotation invalidates both.
+            db.execute("""CREATE TABLE IF NOT EXISTS file_turns (
+                epoch TEXT NOT NULL REFERENCES file_grants(epoch) ON DELETE CASCADE,
+                mid TEXT NOT NULL, session TEXT NOT NULL, thread TEXT NOT NULL, turn TEXT NOT NULL,
+                stamp INTEGER NOT NULL, hints TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
+                outputs TEXT, PRIMARY KEY(epoch,mid))""")
+            db.execute("CREATE INDEX IF NOT EXISTS file_turn_stamp ON file_turns(stamp)")
+            db.execute("""CREATE TABLE IF NOT EXISTS file_drafts (
+                id TEXT PRIMARY KEY, peer TEXT NOT NULL REFERENCES file_peers(peer) ON DELETE CASCADE,
+                parent TEXT NOT NULL, body TEXT NOT NULL, refs TEXT NOT NULL, stamp INTEGER NOT NULL)""")
             # Only the exact existing binding may advance after an explicit
             # recovery. Revoking history cancels any outstanding receipt.
             db.execute("""CREATE TABLE IF NOT EXISTS recovery_receipts (
@@ -415,7 +459,9 @@ def session_key(scope, thread):
     return hmac.digest(scope.encode("ascii"), thread.encode("ascii"), "sha256").hex()
 
 
-def remember_turn(project, mid, thread, turn, *, replyable, job_id=None, retry=False):
+def remember_turn(
+    project, mid, thread, turn, *, replyable, job_id=None, retry=False, confirm_files=True
+):
     """Atomically accept a fresh Stop and confirm its pending link fingerprints."""
     key = session_key(project["scope"], thread)
     now = int(time.time())
@@ -458,6 +504,12 @@ def remember_turn(project, mid, thread, turn, *, replyable, job_id=None, retry=F
                    SELECT media_epoch,mid,session,fingerprint,stamp FROM pending_media
                    WHERE id=? AND session=? AND mid=? AND stamp>?""",
                 (job_id, key, mid, now - 30 * 86400),
+            )
+        if confirm_files:
+            db.execute(
+                """UPDATE file_turns SET confirmed=1 WHERE mid=? AND session=? AND turn=?
+                    AND epoch IN (SELECT epoch FROM file_grants WHERE scope=?)""",
+                (mid, key, turn, project["scope"]),
             )
         db.execute("DELETE FROM notice_outbox WHERE session=?", (key,))
         db.execute("DELETE FROM resume_checks WHERE session=? AND parent<>?", (key, mid))

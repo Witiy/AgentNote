@@ -269,7 +269,7 @@ class RunStep(Strict):
     @model_validator(mode="after")
     def public_only(self):
         if re.search(
-            r"(?i)(?:anp_|an_(?:phone|agent|invite|pair)_|sk-)[\w-]{12,}"
+            r"(?i)(?:anf_|anp_|an_(?:phone|agent|invite|pair)_|sk-)[\w-]{12,}"
             r"|(?<![a-z])(?:password|bearer|api[-_ ]?key|secret|token)(?![a-z])"
             r"|密钥|密码|令牌|验证码|配对码|[a-z0-9_-]{30,}",
             self.text,
@@ -817,3 +817,37 @@ class CreateBind(Strict):
     source: Source
     epoch: Epoch
     session: Session
+
+
+# Both encrypted directions use the original gateway's 32 KiB message limit.
+# A single file (up to 8 MiB) is represented as base64 inside authenticated JSON.
+FILE_CHUNK = 22 * 1024
+FILE_LIMIT = 12 * 1024 * 1024 + 28
+FilePeer = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+FileSize = Annotated[int, Field(strict=True, ge=29, le=FILE_LIMIT)]
+
+
+class FileTicket(Strict):
+    id: UUID4
+
+
+class FileOpen(FileTicket):
+    peer: FilePeer
+    source: Source
+    device: Device
+    project: Project
+    size: FileSize
+
+
+class FilePeers(Strict):
+    source: Source
+    peers: list[FilePeer] = Field(min_length=1, max_length=512)
+
+
+class FileIndex(FileTicket):
+    index: int = Field(strict=True, ge=0, le=(FILE_LIMIT - 1) // FILE_CHUNK)
+
+
+class FileBlock(FileIndex):
+    size: FileSize
+    data: str = Field(min_length=4, max_length=4 * ((FILE_CHUNK + 2) // 3))

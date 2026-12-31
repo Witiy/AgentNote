@@ -9,9 +9,9 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <script src="/api/version?web=boot.js&amp;v=0.10.0" data-early async fetchpriority="high"></script>
-    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.10.0" />
-    <script src="/api/version?web=core.js&amp;v=0.10.0" defer></script>
+    <script src="/api/version?web=boot.js&amp;v=0.11.0" data-early async fetchpriority="high"></script>
+    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.11.0" />
+    <script src="/api/version?web=core.js&amp;v=0.11.0" defer></script>
   </head>
   <body>
     <main>
@@ -101,6 +101,7 @@
               <div id="deviceRows" class="dir-list"></div>
             </section>
             <div id="projectRows" class="dir-list"></div>
+            <button type="button" id="projectFiles" hidden><span data-icon="project"></span>项目文件<span data-icon="next"></span></button>
             <button type="button" id="newChat" class="solid" hidden>
               <span data-icon="plus"></span><span id="newLabel">新建对话</span>
             </button>
@@ -164,6 +165,7 @@
             </button>
           </div>
           <button id="switchBack" class="plain" aria-label="切回上个对话" hidden><span data-icon="history"></span></button>
+          <button id="threadFiles" class="plain" hidden title="项目文件" aria-label="项目文件"><span data-icon="project"></span></button>
           <button id="chatRefresh" class="plain" aria-label="刷新对话"><span data-icon="refresh"></span></button>
           <button id="threadMore" class="plain" aria-label="管理对话" hidden><span data-icon="more"></span></button>
           <div id="threadMeta" hidden><span id="threadTask" role="status"></span><span id="threadPermission"></span></div>
@@ -183,6 +185,7 @@
         </section>
       </section>
 
+      <dialog id="appFiles" aria-label="项目文件"></dialog>
       <dialog id="manageDialog" aria-labelledby="manageHeading" aria-describedby="manageScope">
         <div class="manage-top">
           <div>

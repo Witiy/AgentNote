@@ -119,6 +119,8 @@ def install(root, config):
                 "-r",
                 root / "client/requirements.txt",
                 "websockets==16.0",
+                "cryptography==51.0.1",
+                "Pillow==13.0.0",
             ],
             check=True,
         )

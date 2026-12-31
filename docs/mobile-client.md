@@ -26,6 +26,33 @@ MANAGE="$D/client/manage.py"
 
 请检查 `"$PY" -IB "$MANAGE" status` 和 Codex 的 `/hooks`，确保 Stop 命令指向这个客户端并已经启用和信任。新装客户端仍须按[客户端指南](codex.md)注册 MCP、安装 Hook。
 
+## 加密项目文件
+
+使用同一个操作系统账户，在已开启同步的项目根目录操作。请先按[升级说明](upgrade.md)核对 Python 依赖。运行 `anc manage` 选择 G，或直接使用以下命令。请将 `results` 换成确实存在且准备开放的目录。
+
+```bash
+"$PY" -IB "$MANAGE" mobile files readonly --allow results
+```
+
+核对项目、服务、目录和节点，在私有终端输入 `FILES`。到目标手机、iPad 或电脑浏览器打开该项目的「文件」，输入刚生成的一次性文件配对码。请勿将配对码发送给 Codex。第二个浏览器用 `pair` 另取新码。下面各行按需选择。
+
+```bash
+# 查看授权目录及各浏览器的完整配对编号
+"$PY" -IB "$MANAGE" mobile files status
+# 为另一台终端生成一次性配对码
+"$PY" -IB "$MANAGE" mobile files pair
+# 查看最近的文件操作
+"$PY" -IB "$MANAGE" mobile files audit
+# 撤销一台设备，替换引号内文字
+"$PY" -IB "$MANAGE" mobile files revoke --peer '完整配对编号'
+# 关闭整个项目的文件访问
+"$PY" -IB "$MANAGE" mobile files off
+```
+
+若需要手机上传，先按[文件指南](file-formats.md)准备独立目录并切换授权。切换会撤销旧配对。上传只创建新文件，不会自动发问。对话输入区的「＋」可加入最多 8 项引用。原电脑在提交前核对版本、身份和授权，文件改变时请核对新版或移除。Codex 仍按原会话权限读取项目路径。
+
+开启后新同步的回答可显示引用和本轮文件。点击缩略图或文件卡打开预览。只有原会话能提供匹配回合的已完成写入记录时，才标注新增或修改。脚本间接写入、旧回合或暂时无法连接原会话时，可在「文件 → 最近修改」中查找。最近修改有可能来自并行任务。
+
 ## 交互管理项目权限
 
 v0.9 起，在项目根目录的私密终端运行以下任一命令。管理菜单只改授权，不启动 Codex。

@@ -310,13 +310,25 @@ class Access:
             # Do not exhaust heartbeat / approval budgets during a transfer.
             path = request.scope["path"]
             upload = path == "/api/media/upload"
-            if role == "agent" and path == "/api/messages":
-                # FastAPI has parsed and cached the bounded JSON body. Only
-                # the upload action has the same budget as /api/media/upload.
+            action = None
+            if (
+                path == ("/api/messages" if role == "agent" else "/api/preferences")
+                and request.method == "POST"
+            ):
                 body = await request.json() if await request.body() else None
-                upload = isinstance(body, dict) and body.get("action") == "media_upload"
-            if role == "agent" and upload:
+                action = body.get("action") if isinstance(body, dict) else None
+            if role == "agent" and (upload or action == "media_upload"):
                 self.limit("media-upload", peer, 720, 720)
+            elif action in (
+                ("file_result", "file_read") if role == "agent" else ("file_get", "file_put")
+            ):
+                self.limit("file-block-" + role, peer, 1280, 1280)
+            elif action in (
+                ("file_claim", "file_commit", "file_reject", "file_revoke")
+                if role == "agent"
+                else ("file_open", "file_status", "file_cancel")
+            ):
+                self.limit("file-control-" + role, peer, 180, 360)
             else:
                 self.limit("api", peer, 90, 180)
             auth = request.headers.getlist("authorization")
@@ -345,6 +357,8 @@ class Access:
             if actor is None:
                 self.limit("invalid", peer, 15, 15)
                 raise HTTPException(401, "请核对设备令牌。")
+            if role == "phone" and isinstance(action, str) and action.startswith("file_"):
+                request.state.file_credential = digest("agentnote:file:" + token)
             _current.set(actor)
             if request.scope["path"] == "/api/test-push":
                 self.limit("tests", actor.uid, 4, 6)

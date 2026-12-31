@@ -1,4 +1,4 @@
-"""AgentNote v0.10. All inbox and conversation operations use authenticated account scope.
+"""AgentNote v0.11. All inbox and conversation operations use authenticated account scope.
 
 The existing HTTPS gateway accepts a narrow list of paths. Actions share those paths
 and their original phone/agent role boundaries, including on migrated installations.
@@ -791,6 +791,8 @@ def update_preferences(request: Request, data: dict):
             return text_search(db, uid, parse(wire.TextSearch, data))
     # Dispatch before taking the preferences write lock. The relay owns its
     # own authorization snapshot, in the order media_lock -> database.
+    if action in FILE_PHONE:
+        return file_relay(request, data, sender=False)
     if action in ("media_request", "media_fetch", "media_cancel"):
         data.pop("action")
         if action == "media_request":
@@ -2723,6 +2725,7 @@ def inbox_snapshot(request, id, session, device, archived, source, catalog, chat
             "server_now": t,
             "version": VERSION,
             "media_actions": True,
+            "file_actions": True,
             "history_connect": True,
             "inbox_actions": True,
             "settings_revision": prefs.read(db).revision,
@@ -5252,6 +5255,8 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
         return request.state.exchange
     actor = identity()
     action = data.get("action")
+    if action in FILE_AGENT:
+        return file_relay(request, data, sender=True)
     if action in ("media_claim", "media_upload", "media_revoke"):
         data.pop("action")
         if action == "media_claim":
@@ -5537,6 +5542,202 @@ def media_job(ticket, *, sender=False):
     return job
 
 
+# Encrypted project-file relay. The server knows routing, peer ids, coarse
+# transfer state and ciphertext sizes. It never receives the pairing code,
+# browser key, file command, path, preview bytes or plaintext error details.
+# State is process-local, short lived and restricted to the two credentials.
+FILE_PHONE = ("file_open", "file_put", "file_status", "file_get", "file_cancel")
+FILE_AGENT = ("file_claim", "file_read", "file_commit", "file_result", "file_reject", "file_revoke")
+file_queue = {}
+
+
+@dataclass
+class FileTicket:
+    scope: tuple
+    phone: str
+    credential: str
+    peer: str
+    size: int
+    status: str = "incoming"
+    parts: dict = media_field(default_factory=dict)
+    deadline: float = media_field(default_factory=lambda: time.monotonic() + 40)
+    end: float = media_field(default_factory=lambda: time.monotonic() + 1200)
+    timer: threading.Timer | None = None
+
+    def alive(self):
+        return time.monotonic() < min(self.deadline, self.end)
+
+    def active(self):
+        # Re-check both endpoints, even on the last part or after a revoke.
+        with connect() as db:
+            return (
+                device_enabled(self.scope[0], self.scope[1], db)
+                and device_enabled(self.scope[0], self.phone, db)
+                and mobile_settings(db, self.scope[0]).allowed(self.scope[3])["sync"]
+            )
+
+
+def forget_file(key):
+    job = file_queue.pop(key, None)
+    if job and job.timer:
+        job.timer.cancel()
+        job.timer = None
+        job.parts.clear()
+
+
+def reap_file(key, job):
+    # At most one timer for each live ticket; avoid allocating a timer per chunk.
+    with media_lock:
+        if file_queue.get(key) is not job:
+            return
+        if not job.alive():
+            forget_file(key)
+            return
+        arm_file(key, job)
+
+
+def arm_file(key, job):
+    delay = max(0.05, min(job.deadline, job.end) - time.monotonic())
+    job.timer = threading.Timer(delay, reap_file, args=(key, job))
+    job.timer.daemon = True
+    job.timer.start()
+
+
+def file_relay(request, data, *, sender):
+    actor = identity()
+    action = data.pop("action")
+    if action not in (FILE_AGENT if sender else FILE_PHONE):
+        raise HTTPException(403, "无权进行此操作。")
+    if action in ("file_claim", "file_revoke"):
+        report = parse(wire.FilePeers, data)
+        origin = project_scope(actor.uid, actor.device, report.source, "")[:3]
+        peers = set(report.peers)
+        with media_lock:
+            for key, job in list(file_queue.items()):
+                if job.scope[:3] != origin or job.peer not in peers:
+                    continue
+                if action == "file_revoke" or not job.alive() or not job.active():
+                    forget_file(key)
+                    continue
+                if job.status == "queued":
+                    job.status = "claimed"
+                    job.deadline = time.monotonic() + 45
+                    return dict(
+                        job=dict(
+                            id=key,
+                            peer=job.peer,
+                            credential=job.credential,
+                            size=job.size,
+                            device=job.scope[1],
+                            project=job.scope[3],
+                        )
+                    )
+        return {"ok": True, "job": None}
+    model = {
+        "file_open": wire.FileOpen,
+        "file_read": wire.FileIndex,
+        "file_get": wire.FileIndex,
+        "file_put": wire.FileBlock,
+        "file_result": wire.FileBlock,
+    }.get(action, wire.FileTicket)
+    entry = parse(model, data)
+    key = str(entry.id)
+    with media_lock:
+        if action == "file_open":
+            scope = project_scope(actor.uid, entry.device, entry.source, entry.project)
+            job = FileTicket(
+                scope, actor.device, request.state.file_credential, entry.peer, entry.size
+            )
+            if not job.active():
+                raise HTTPException(403, "设备或项目授权已失效。")
+            if key in file_queue:
+                raise HTTPException(409, "请重新发起请求。")
+            # Share the memory budget with legacy attachments.
+            if relay_at_capacity(actor.uid):
+                raise HTTPException(429, "当前传输较多，请稍后重试。")
+            file_queue[key] = job
+            arm_file(key, job)
+            return {"ok": True}
+        job = file_queue.get(key)
+        if (
+            not job
+            or job.scope[0] != actor.uid
+            or actor.device != (job.scope[1] if sender else job.phone)
+            or (not sender and request.state.file_credential != job.credential)
+        ):
+            raise HTTPException(404, "文件请求不存在。")
+        if not job.alive() or not job.active():
+            forget_file(key)
+            raise HTTPException(410, "请求失效。请核对授权及电脑连接。")
+        if action == "file_cancel":
+            forget_file(key)
+            return {"ok": True}
+        if action == "file_status":
+            if job.status == "denied":
+                forget_file(key)
+                raise HTTPException(403, "电脑端拒绝了此文件请求。")
+            return dict(state=job.status, size=job.size, parts=len(job.parts))
+        if action == "file_reject" and job.status in ("claimed", "running", "outgoing"):
+            job.status = "denied"
+            job.parts.clear()
+            job.deadline = time.monotonic() + 15
+            return {"ok": True}
+        if action == "file_commit" and job.status == "claimed" and not job.parts:
+            job.status = "running"
+            job.deadline = time.monotonic() + 60
+            return {"ok": True}
+        if (action == "file_read" and job.status == "claimed") or (
+            action == "file_get" and job.status == "ready"
+        ):
+            if entry.index not in job.parts:
+                raise HTTPException(409, "分片已领取或已失效。")
+            block = job.parts.pop(entry.index)
+            job.deadline = time.monotonic() + 45
+            if not job.parts and action == "file_get":
+                forget_file(key)
+            return {"data": base64.b64encode(block).decode("ascii")}
+        if (action == "file_put" and job.status == "incoming") or (
+            action == "file_result" and job.status in ("running", "outgoing")
+        ):
+            try:
+                block = base64.b64decode(entry.data, validate=True)
+            except ValueError:
+                raise HTTPException(422, "请检查分片格式。") from None
+            if (
+                entry.index in job.parts
+                or not block
+                or (job.status != "running" and job.size != entry.size)
+                or len(block) != min(wire.FILE_CHUNK, entry.size - entry.index * wire.FILE_CHUNK)
+            ):
+                raise HTTPException(409, "分片大小或序号有误。")
+            job.size = entry.size
+            job.parts[entry.index] = block
+            job.deadline = time.monotonic() + 45
+            if sender:
+                job.status = "outgoing"
+            if len(job.parts) == (entry.size + wire.FILE_CHUNK - 1) // wire.FILE_CHUNK:
+                job.status = "ready" if sender else "queued"
+                if not sender:
+                    # The bridge polls every two seconds. A missing/revoked
+                    # peer should fail quickly even with no active sender.
+                    job.deadline = time.monotonic() + 20
+            return {"ok": True}
+        raise HTTPException(409, "文件传输状态已变化。")
+
+
+def relay_at_capacity(uid):
+    # Reap stale slots immediately, even when their original wake-up was
+    # scheduled before a deadline was shortened. Caller holds media_lock.
+    for key, job in list(file_queue.items()):
+        if not job.alive():
+            forget_file(key)
+    for key, job in list(media_queue.items()):
+        if time.monotonic() >= job.deadline:
+            forget_media(key)
+    jobs = list(file_queue.values()) + list(media_queue.values())
+    return len(jobs) >= 4 or sum(j.scope[0] == uid for j in jobs) >= 2
+
+
 @app.post("/api/media", dependencies=PHONE)
 def request_media(data: wire.MediaRequest):
     actor = identity()
@@ -5553,10 +5754,7 @@ def request_media(data: wire.MediaRequest):
             rf'\]\( *(?:<{target}>|{target})(?: +"[^"\n]{{0,256}}")? *\)', row["full_text"]
         ):
             raise HTTPException(404, "原回答中没有此文件链接。")
-        for key, job in list(media_queue.items()):
-            if time.monotonic() >= job.deadline:
-                forget_media(key)
-        if len(media_queue) >= 4 or sum(j.scope[0] == actor.uid for j in media_queue.values()) >= 2:
+        if relay_at_capacity(actor.uid):
             raise HTTPException(429, "预览请求过多，请等待当前传输结束。")
         ticket = str(uuid4())
         job = MediaTicket(scope, actor.device, row["session"], mid, ref, mime)
