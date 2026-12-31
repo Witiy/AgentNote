@@ -54,7 +54,8 @@ def restricted_gateway(case):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            conn = HTTPConnection("127.0.0.1", upstream.port, timeout=5)
+            watching = url.path == "/api/inbox" and "watch" in parse_qs(url.query)
+            conn = HTTPConnection("127.0.0.1", upstream.port, timeout=27 if watching else 5)
             try:
                 conn.request(self.command, self.path, body, dict(self.headers))
                 reply = conn.getresponse()
@@ -89,6 +90,9 @@ def restricted_gateway(case):
                             time.sleep(mode)
                 else:
                     self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                if not watching:
+                    raise
             finally:
                 conn.close()
 
@@ -173,6 +177,7 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False, 
             response = route.fetch()
             data = response.json()
             data.pop("media_actions", None)
+            data.pop("cursor", None)  # Legacy servers do not advertise long polling.
             route.fulfill(response=response, json=data)
 
         page.route("**/api/inbox*", old_inbox)

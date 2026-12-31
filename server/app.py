@@ -1,4 +1,4 @@
-"""AgentNote v0.9. All inbox and conversation operations use authenticated account scope.
+"""AgentNote v0.10. All inbox and conversation operations use authenticated account scope.
 
 The existing HTTPS gateway accepts a narrow list of paths. Actions share those paths
 and their original phone/agent role boundaries, including on migrated installations.
@@ -10,10 +10,13 @@ import gzip
 import heapq
 import json
 import os
+import random
 import re
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field as media_field
 from functools import lru_cache
@@ -247,6 +250,7 @@ def expire(db, uid, t):
 
 
 def cleanup(db, t, uid):
+    db.execute("DELETE FROM an_push_jobs WHERE uid=? AND queued_at<=?", (uid, t - 86400))
     prune_history(db, uid, t)
     expire_creates(db, uid, t)
     db.execute("DELETE FROM an_create_sources WHERE uid=? AND stamp<=?", (uid, t - CREATE_TTL))
@@ -299,9 +303,31 @@ database.CLEANUPS.append(cleanup)
 
 
 def send_push(row, kind, mid, ttl, preview=None, *, uid=None):
-    code = push.deliver(json.loads(row["payload"]), config["email"], kind, mid, ttl, preview)
-    # An endpoint can be replaced or unbound during the network call.
+    outcome = push.deliver(json.loads(row["payload"]), config["email"], kind, mid, ttl, preview)
+    code, delay = outcome if isinstance(outcome, tuple) else (outcome, 0)
+    # An endpoint can be replaced or unbound during the network call. Check
+    # generation even for a re-enrollment with IDENTICAL keys and address.
     with connect(True, uid=uid) as db:
+        if not db.execute(
+            "SELECT 1 FROM an_push_targets WHERE id=? AND endpoint=?",
+            (row["target"], row["endpoint"]),
+        ).fetchone():
+            return code
+        t = now()
+        if mid:
+            status = push.delivery_status(code)
+            retry = None
+            if code in (408, 429) or 500 <= code < 600:
+                wait = min(60, 4 << min(4, row["attempts"]))
+                due = t + max(delay, wait + random.randrange(1 + wait // 3))
+                if due < row["expires_at"]:
+                    status, retry = "retry", due
+            if not db.execute(
+                """UPDATE an_push_jobs SET attempts=attempts+1,last_at=?,status=?,retry_at=?
+                   WHERE uid=? AND id=?""",
+                (t, status, retry, uid, row["id"]),
+            ).rowcount:
+                return code
         key = row["endpoint"], row["payload"]
         if code in (404, 410):
             db.execute("DELETE FROM subs WHERE endpoint=? AND payload=?", key)
@@ -311,8 +337,17 @@ def send_push(row, kind, mid, ttl, preview=None, *, uid=None):
                    SELECT endpoint,'浏览器',?,?,? FROM subs WHERE endpoint=? AND payload=?
                    ON CONFLICT(endpoint) DO UPDATE SET
                    last_at=excluded.last_at,code=excluded.code,category=excluded.category""",
-                (now(), code, kind, *key),
+                (t, code, kind, *key),
             )
+    if kind == "permission":
+        with approval_lock:
+            k = uid, row["device"]
+            approval_delivery[k] = dict(
+                at=t, status="accepted" if code in (200, 201, 202) else "failed"
+            )
+            approval_delivery.move_to_end(k)
+            if len(approval_delivery) > 256:
+                approval_delivery.popitem(last=False)
     return code
 
 
@@ -370,60 +405,147 @@ def notice_titles(db, uid, mids, cutoff):
 
 # Last submission to each phone's push service, never delivery/read receipts.
 approval_delivery = OrderedDict()
+push_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="web-push")
+push_lock = threading.Lock()
+sending = set()
+
+
+def queue_push(db, uid, mid, kind, ttl, t):
+    # This insert participates in the message transaction. Never create a
+    # delivery for an endpoint enrolled AFTER the notification was published.
+    db.execute(
+        """INSERT INTO an_push_jobs(target,uid,mid,category,queued_at,expires_at,retry_at)
+           SELECT p.id,e.uid,?,?,?,?,? FROM an_endpoints e
+           JOIN an_push_targets p USING(endpoint)
+           WHERE e.uid=? AND (? OR NOT EXISTS (
+              SELECT 1 FROM an_push_focus f WHERE f.endpoint=e.endpoint))""",
+        (mid, kind, t, t + ttl, t, uid, kind in ("permission", "ask", "error")),
+    )
+
+
+def push_content(db, job, t):
+    uid, mid, kind = job["uid"], job["mid"], job["category"]
+    ttl = job["expires_at"] - t
+    msg = db.execute(WITH_DELIVERY + "WHERE m.id=?", (uid, mid)).fetchone()
+    if (
+        not config["vapid_key"]
+        or not msg
+        or msg["mode"] != "push"
+        or msg["dismissed"]
+        or msg["archived"]
+        or msg["answer"] is not None
+        or msg["approval_handled"]
+        or job["clicked_at"]
+        or job["received_at"]
+        or not device_enabled(uid, msg["device"], db)
+        or not device_enabled(uid, job["device"], db)
+        or (job["focus"] and kind not in ("permission", "ask", "error"))
+    ):
+        return None
+    project = msg["project"]
+    cfg = mobile_settings(db, uid)
+    if cfg.override(prefs.read(db), project).delivery(kind, t) != "push":
+        return None
+    if kind == "permission":
+        # Legacy desktop-only notifications have no live request to verify.
+        if (job["attempts"] and not msg["approval_kind"]) or not latest(db, uid, msg):
+            return None
+        if msg["approval_kind"]:
+            with approval_lock:
+                ticket = pending_approvals.get((uid, mid))
+                if not ticket or ticket.answer or not approval_valid(db, (uid, mid), ticket):
+                    return None
+                ttl = min(ttl, ticket.expires_at - t)
+        ttl = min(ttl, 30)
+    sync = cfg.allowed(project)["sync"]
+    notice_title = None
+    if kind == "stop" and cfg.preview == "summary" and sync:
+        notice_title = notice_titles(db, uid, [mid], t - cfg.retention * 86400).get(mid)
+    preview = push.preview_for(
+        cfg.preview, kind, project, msg["title"], msg["body"], sync, notice_title
+    )
+    return ttl, preview
+
+
+def submit_job(uid, key):
+    # Read the current subscription, account, policy and approval in one
+    # snapshot. Release SQLite before any network call, including retries.
+    with connect(uid=uid) as db:
+        db.execute("BEGIN")
+        t = now()
+        job = db.execute(
+            """SELECT j.*,s.payload,s.endpoint,e.device,f.endpoint IS NOT NULL AS focus
+               FROM an_push_jobs j JOIN an_push_targets p ON j.target=p.id
+               JOIN an_endpoints e ON e.endpoint=p.endpoint AND j.uid=e.uid
+               JOIN subs s ON s.endpoint=e.endpoint
+               LEFT JOIN an_push_focus f ON f.endpoint=s.endpoint
+               WHERE j.uid=? AND j.id=? AND j.retry_at<=?""",
+            (uid, key, t),
+        ).fetchone()
+        if not job:
+            return
+        content = push_content(db, job, t) if job["expires_at"] > t else None
+    if not content:
+        with connect(True, uid=uid) as db:
+            db.execute(
+                "UPDATE an_push_jobs SET status=?,retry_at=NULL WHERE uid=? AND id=?",
+                ("expired" if job["expires_at"] <= t else "suppressed", uid, key),
+            )
+        return
+    ttl, preview = content
+    send_push(job, job["category"], job["mid"], ttl, preview, uid=uid)
+
+
+def push_once(uid, key):
+    # Single service process. The database remains due until the result
+    # commits, including when a worker is interrupted during a restart.
+    with push_lock:
+        if key in sending:
+            return
+        sending.add(key)
+    try:
+        submit_job(uid, key)
+    finally:
+        with push_lock:
+            sending.discard(key)
+
+
+def drain_pushes(uid=None, mid=None):
+    with connect(uid="owner") as db:
+        if uid is None:
+            rows = db.execute(
+                """SELECT uid,id FROM an_push_jobs WHERE retry_at<=?
+                   ORDER BY retry_at,id LIMIT 30""",
+                (now(),),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                """SELECT uid,id FROM an_push_jobs WHERE uid=? AND mid=? AND retry_at<=?""",
+                (uid, mid, now()),
+            ).fetchall()
+    jobs = [push_pool.submit(push_once, *row) for row in rows]
+    for result in jobs:
+        try:
+            result.result()
+        except Exception:
+            # Leave the job due. Never print the subscription or the exception's payload.
+            print("Web Push dispatch interrupted.", flush=True)
 
 
 def fanout(uid, kind, mid, ttl, project):
-    # Recheck rules and the exact phone subscription after the commit.
-    with connect(uid=uid) as db:
-        cfg = mobile_settings(db, uid)
-        if cfg.override(prefs.read(db), project).delivery(kind, now()) != "push":
-            return
-        msg = db.execute(
-            """SELECT title,body FROM messages WHERE id=? AND NOT EXISTS (
-                SELECT 1 FROM an_notes WHERE uid=? AND mid=? AND dismissed=1)""",
-            (mid, uid, mid),
-        ).fetchone()
-        if not msg:
-            return
-        if kind == "permission":
-            # Suppress queued pushes after a decision or an expired live request.
-            note = db.execute(WITH_DELIVERY + "WHERE m.id=?", (uid, mid)).fetchone()
-            if not note or not latest(db, uid, note):
-                return
-            if note["approval_kind"]:
-                with approval_lock:
-                    ticket = pending_approvals.get((uid, mid))
-                    if not ticket or ticket.answer or not approval_valid(db, (uid, mid), ticket):
-                        return
-                    ttl = min(ttl, max(1, ticket.expires_at - now()))
-            ttl = min(ttl, 30)
-        sync = cfg.allowed(project)["sync"]
-        notice_title = None
-        if kind == "stop" and cfg.preview == "summary" and sync:
-            notice_title = notice_titles(db, uid, [mid], now() - cfg.retention * 86400).get(mid)
-        preview = push.preview_for(
-            cfg.preview, kind, project, msg["title"], msg["body"], sync, notice_title
-        )
-        rows = db.execute(
-            """SELECT s.endpoint,s.payload,e.device FROM subs s
-            JOIN an_endpoints e ON e.endpoint=s.endpoint AND e.uid=?
-            WHERE ? OR NOT EXISTS (SELECT 1 FROM an_push_focus f WHERE f.endpoint=s.endpoint)""",
-            (uid, kind in ("permission", "ask", "error")),
-        ).fetchall()
-    for row in rows:
-        if device_enabled(uid, row["device"]):
-            code = send_push(row, kind, mid, ttl, preview, uid=uid)
-            if kind == "permission":
-                with approval_lock:
-                    k = uid, row["device"]
-                    approval_delivery[k] = dict(
-                        at=now(), status="accepted" if code in (200, 201, 202) else "failed"
-                    )
-                    approval_delivery.move_to_end(k)
-                    if len(approval_delivery) > 256:
-                        approval_delivery.popitem(last=False)
-            if code not in (200, 201, 202):
-                print("Web Push failed, status:", code, flush=True)
+    drain_pushes(uid, mid)
+
+
+async def retry_pushes():
+    while True:
+        await asyncio.sleep(2)
+        try:
+            await asyncio.to_thread(drain_pushes)
+        except sqlite3.Error:
+            continue
+
+
+database.WORKERS.append(retry_pushes)
 
 
 @app.get("/healthz")
@@ -433,16 +555,30 @@ def health():
 
 WEB_ASSETS = {
     "app.js": (WEB / "app.js", "text/javascript"),
+    "boot.js": (WEB / "app.js", "text/javascript"),
+    "core.js": (WEB / "app.js", "text/javascript"),
+    "katex.js": (WEB / "app.js", "text/javascript"),
     "style.css": (WEB / "style.css", "text/css"),
 }
 
 
-@lru_cache(maxsize=len(WEB_ASSETS))
-def web_asset(path):
+@lru_cache(maxsize=len(WEB_ASSETS) + 1)
+def web_asset(path, name):
     if path.is_symlink() or not path.is_file():
         raise HTTPException(404)
     content = path.read_bytes()
-    return content, gzip.compress(content, compresslevel=6, mtime=0)
+    if name == "boot.js":
+        content, marker, _ = content.partition(b"// End of AgentNote startup fragment.")
+        if not marker or len(content) > 4096:
+            raise HTTPException(503)
+    if name in ("core.js", "katex.js"):
+        # Preserve the licensed standalone file in the release payload while
+        # letting phones avoid downloading the math engine on every first visit.
+        core, marker, engine = content.partition(b"/*! KaTeX ")
+        if not marker or not core or not engine:
+            raise HTTPException(503)
+        content = core if name == "core.js" else marker + engine
+    return content, gzip.compress(content, compresslevel=9, mtime=0)
 
 
 @app.get("/api/version")
@@ -460,7 +596,7 @@ def version(
         if name not in WEB_ASSETS or params.get("v") != VERSION or len(params.multi_items()) != 2:
             raise HTTPException(404)
         path, mime = WEB_ASSETS[name]
-        content, packed = web_asset(path)
+        content, packed = web_asset(path, name)
         headers = {"Vary": "Accept-Encoding"}
         if use_gzip(request.headers, len(content)):
             content = packed
@@ -665,6 +801,18 @@ def update_preferences(request: Request, data: dict):
         uid = identity().uid
         if action == "push_devices":
             return push_devices(db, identity(), parse(wire.PushDevices, data))
+        if action == "push_receipt":
+            event = parse(wire.PushReceipt, data)
+            verify_endpoint(db, event.endpoint)
+            column = "clicked_at" if event.state == "clicked" else "received_at"
+            if not db.execute(
+                f"""UPDATE an_push_jobs SET {column}=coalesce({column},?)
+                    WHERE uid=? AND mid=? AND target=(
+                      SELECT id FROM an_push_targets WHERE endpoint=?)""",
+                (now(), uid, str(event.id), event.endpoint),
+            ).rowcount:
+                raise HTTPException(404, "未找到本机投递记录。")
+            return {"ok": True}
         if action == "device_push":
             choice = parse(wire.DevicePush, data)
             verify_endpoint(db, choice.endpoint)
@@ -1557,6 +1705,7 @@ def conversation_catalog(db, uid, cutoff, selected=None, *, include_archived=Fal
             item[field] = bool(item[field])
         scope = project_scope(uid, item["device"], item["source"], item["project"])
         item["prompt_sync"] = pause_key(scope) not in pauses
+        item["route"] = digest(json.dumps([scope, item["session"]]))[:32]
         # A confirmation must not clear an answer received since the phone
         # measured this chat. Read receipts do not invalidate the selection.
         item["erase_revision"] = digest(
@@ -2270,6 +2419,7 @@ def report_bridge(actor, report, t):
     key = (*scope, report.node)
     with BRIDGE_LOCK:
         prune_bridges(t)
+        previous = BRIDGES.get(key)
         BRIDGES[key] = dict(
             device=actor.device,
             source=actor.name or report.source,
@@ -2280,6 +2430,12 @@ def report_bridge(actor, report, t):
             sessions=report.sessions,
             stamp=t,
         )
+        if (
+            not previous
+            or previous["stamp"] + 45 < t
+            or any(previous.get(k) != v for k, v in BRIDGES[key].items() if k != "stamp")
+        ):
+            database.change_cursor(actor.uid, advance=True)
         BRIDGES.move_to_end(key)
         if len(BRIDGES) > 256:
             BRIDGES.popitem(last=False)
@@ -2393,7 +2549,7 @@ def inbox_delta(data, header, uid):
 
 
 @app.get("/api/inbox", dependencies=PHONE, response_class=InboxResponse)
-def inbox(
+async def inbox(
     request: Request,
     id: UUID4 | None = None,
     session: wire.Session | None = None,
@@ -2404,7 +2560,58 @@ def inbox(
     chat: bool = False,
     project: str | None = None,
     before: UUID4 | None = None,
+    watch: str | None = None,
 ):
+    uid = identity().uid
+    cursor = database.change_cursor(uid)
+    if watch is not None:
+        if not re.fullmatch("[0-9a-f]{32}", watch) or any(
+            k != "watch" for k in request.query_params
+        ):
+            raise HTTPException(422, "同步游标无效。")
+        # Bound waits below the legacy proxy timeout. Hold neither a DB
+        # connection nor a pool thread while the account is quiet.
+        start = time.monotonic()
+        while watch == cursor and time.monotonic() - start < WATCH_SECONDS:
+            # BaseHTTPMiddleware may need several event loop turns to relay
+            # http.disconnect. A zero-timeout is_disconnected() can miss it.
+            try:
+                incoming = await asyncio.wait_for(request.receive(), timeout=0.20)
+            except asyncio.TimeoutError:
+                pass
+            else:
+                if incoming["type"] == "http.disconnect":
+                    return Response(status_code=204)
+                await asyncio.sleep(0.05)
+            cursor = database.change_cursor(uid)
+        if not await asyncio.to_thread(device_enabled, uid, identity().device):
+            raise HTTPException(401, "此设备已解绑。")
+        return {"cursor": cursor, "changed": cursor != watch}
+
+    # Capture the cursor BEFORE reading the snapshot: a concurrent write can
+    # cause an extra conditional check, never a skipped update.
+    data = await asyncio.to_thread(
+        inbox_snapshot,
+        request,
+        id,
+        session,
+        device,
+        archived,
+        source,
+        catalog,
+        chat,
+        project,
+        before,
+    )
+    if not id and request.headers.get("x-agentnote-view", "").startswith("v1;"):
+        data["cursor"] = cursor
+    return data
+
+
+WATCH_SECONDS = 22
+
+
+def inbox_snapshot(request, id, session, device, archived, source, catalog, chat, project, before):
     if chat and (id or catalog or not session or not device or project is None):
         raise HTTPException(422, "打开对话需指定设备、项目和会话。")
     if before and not chat:
@@ -4823,7 +5030,9 @@ def publish(db, actor, msg, tasks, *, recovered=False, approval_kind=None):
             (t, uid, actor.device, msg.project, msg.session, msg.source),
         )
     if mode == "push" and config["vapid_key"]:
-        tasks.add_task(fanout, uid, category, mid, min(300, msg.ttl_seconds), msg.project)
+        ttl = min(300, msg.ttl_seconds)
+        queue_push(db, uid, mid, category, ttl, t)
+        tasks.add_task(fanout, uid, category, mid, ttl, msg.project)
     return view(lookup(db, mid))
 
 
@@ -5004,6 +5213,7 @@ def approval_action(db, actor, data):
             if ticket.answer:
                 raise HTTPException(409, "已提交一次审批，请等待电脑核验。")
             ticket.answer, ticket.phone = data, actor.device
+            database.change_cursor(actor.uid, advance=True)
             return {"ok": True, "state": "decided"}
         if isinstance(data, wire.ApprovalPoll):
             if not ticket.answer:
@@ -5149,6 +5359,16 @@ def push_devices(db, actor, data):
                 focus=bool(row["focus"]),
                 last_at=row["last_at"],
                 status=push.delivery_status(row["code"]),
+                recent=[
+                    dict(job)
+                    for job in db.execute(
+                        """SELECT mid AS id,category,queued_at,attempts,last_at,retry_at,status,received_at,clicked_at
+                       FROM an_push_jobs WHERE uid=? AND target=(
+                         SELECT id FROM an_push_targets WHERE endpoint=?)
+                       ORDER BY an_push_jobs.id DESC LIMIT 5""",
+                        (actor.uid, endpoint),
+                    )
+                ],
                 category=row["category"],
             )
         )
@@ -5167,6 +5387,10 @@ def subscribe(data: Sub):
         ).fetchone()[0]
         if other_devices >= 5:
             raise HTTPException(409, "最多支持五个设备，请先取消旧订阅。")
+        prior = db.execute("SELECT payload FROM subs WHERE endpoint=?", (data.endpoint,)).fetchone()
+        if prior and json.loads(prior[0]) != sub:
+            db.execute("DELETE FROM an_push_targets WHERE endpoint=?", (data.endpoint,))
+            db.execute("INSERT INTO an_push_targets(endpoint) VALUES(?)", (data.endpoint,))
         db.execute("INSERT OR REPLACE INTO subs VALUES(?,?)", (data.endpoint, json.dumps(sub)))
         db.execute(
             "INSERT OR REPLACE INTO an_push_info(endpoint,platform) VALUES(?,?)",
@@ -5188,7 +5412,9 @@ def test_push(data: Endpoint):
     with connect() as db:
         verify_endpoint(db, data.endpoint)
         row = db.execute(
-            "SELECT endpoint,payload FROM subs WHERE endpoint=?", (data.endpoint,)
+            """SELECT s.endpoint,s.payload,t.id AS target FROM subs s
+               JOIN an_push_targets t USING(endpoint) WHERE s.endpoint=?""",
+            (data.endpoint,),
         ).fetchone()
     if not row:
         raise HTTPException(404, "请先打开通知。")
@@ -5440,6 +5666,19 @@ def fetch_media(ticket: UUID4):
         return Response(
             bytes(job.data), media_type=job.mime, headers={"Content-Disposition": "attachment"}
         )
+
+
+# Compress the static entry for direct loopback deployments. Public Caddy
+# deployments serve the identical bytes with encode gzip. No private data.
+@app.get("/")
+@app.get("/index.html")
+def entry(request: Request):
+    content, packed = web_asset(WEB / "index.html", "index.html")
+    headers = {"Vary": "Accept-Encoding"}
+    if use_gzip(request.headers, len(content)):
+        content = packed
+        headers["Content-Encoding"] = "gzip"
+    return Response(content, media_type="text/html", headers=headers)
 
 
 app.mount("/", StaticFiles(directory=WEB, html=True), name="web")

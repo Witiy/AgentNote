@@ -9,8 +9,9 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.9.9" />
-    <script src="/api/version?web=app.js&amp;v=0.9.9" defer></script>
+    <script src="/api/version?web=boot.js&amp;v=0.10.0" data-early async fetchpriority="high"></script>
+    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.10.0" />
+    <script src="/api/version?web=core.js&amp;v=0.10.0" defer></script>
   </head>
   <body>
     <main>
@@ -39,6 +40,7 @@
           >
           <button id="loginSubmit" class="solid" type="submit" disabled>连接</button>
           <p id="loginError" role="alert" hidden></p>
+          <button id="offlineStartup" type="button" class="plain" hidden>打开本机离线副本</button>
           <button id="retrySaved" type="button" class="plain" hidden>用已保存的令牌重试</button>
         </form>
         <section id="issued" hidden>
@@ -72,6 +74,7 @@
             </div>
             <div class="row" id="dirHeading">
               <h1 id="dirTitle">对话</h1>
+              <button id="recentSwitch" hidden class="plain" aria-label="切换对话" title="切换对话"><span data-icon="history"></span></button>
               <button id="openFavorites" hidden class="plain" aria-label="我的收藏" title="我的收藏"><span data-icon="bookmark"></span></button>
               <button id="dirRefresh" class="plain" aria-label="刷新目录"><span data-icon="refresh"></span></button>
               <button id="searchToggle" class="plain" aria-label="搜索对话" aria-expanded="false"><span data-icon="search"></span></button>
@@ -149,12 +152,18 @@
           <label for="project"><span data-icon="project"></span>项目</label>
           <select id="project" aria-label="按项目筛选"></select>
         </div>
+        <span id="pullStatus" role="status" hidden></span>
+        <aside id="sideChat" aria-label="并排对话" hidden></aside>
         <div id="threadBar" hidden>
+          <div id="workTabs" role="navigation" aria-label="打开的对话" hidden></div>
           <button id="exitThread" class="plain" aria-label="返回"><span data-icon="prev"></span></button>
-          <button type="button" class="plain chat-heading" id="threadTitle" aria-expanded="false">
-            <span id="threadName"></span>
-            <span class="chat-path"><span id="threadInfo"></span><span id="threadNumber"></span><span id="threadBridge" hidden></span></span>
-          </button>
+          <div class="chat-heading" id="threadTitle" aria-expanded="false">
+            <button type="button" class="plain" id="threadName" title="切换对话" aria-haspopup="dialog"></button>
+            <button type="button" class="plain chat-path" id="threadPath" title="连接详情" aria-expanded="false">
+              <span id="threadInfo"></span><span id="threadNumber"></span><span id="threadBridge" hidden></span>
+            </button>
+          </div>
+          <button id="switchBack" class="plain" aria-label="切回上个对话" hidden><span data-icon="history"></span></button>
           <button id="chatRefresh" class="plain" aria-label="刷新对话"><span data-icon="refresh"></span></button>
           <button id="threadMore" class="plain" aria-label="管理对话" hidden><span data-icon="more"></span></button>
           <div id="threadMeta" hidden><span id="threadTask" role="status"></span><span id="threadPermission"></span></div>
@@ -243,6 +252,28 @@
             <button type="button" id="checkSubscription">查看本机推送</button>
           </div>
         </details>
+        <details class="sheet fold" id="displayPrefs">
+          <summary><span data-icon="moon"></span>显示与阅读</summary>
+          <label>外观
+            <select id="displayTheme">
+              <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
+            </select>
+          </label>
+          <label>正文字号
+            <select id="displaySize">
+              <option value="normal">标准</option><option value="small">小</option>
+              <option value="large">大</option><option value="xl">特大</option>
+            </select>
+          </label>
+          <label>对话阅读宽度
+            <select id="displayWidth">
+              <option value="normal">标准</option><option value="narrow">窄</option><option value="wide">宽</option>
+            </select>
+          </label>
+          <div id="displaySample">正文预览。已核对 3 份文档，附录里还有两处需要确认。</div>
+          <p class="note" id="displayHint" role="status">自动保存在本机。对话宽度会根据可用空间调整。</p>
+          <button type="button" id="displayReset" class="plain">恢复默认显示</button>
+        </details>
         <details class="sheet fold" id="versions" hidden>
           <summary><span data-icon="refresh"></span>版本与更新</summary>
           <div id="versionRows" aria-live="polite"></div>
@@ -255,6 +286,7 @@
           <p class="note">点检查时由云端向 GitHub 查询。请等待任务结束，先更新电脑端，再更新云端。命令须在对应机器上确认执行。</p>
           <div id="updateCommands"></div>
         </details>
+        <button id="offlineShelf" class="sheet"><span data-icon="bookmark"></span>离线阅读<span data-icon="next"></span></button>
         <button id="storageSettings" class="sheet" hidden><span data-icon="storage"></span>存储空间<span data-icon="next"></span></button>
         <details class="sheet fold" id="mobile" hidden>
           <summary><span data-icon="chat"></span>会话与隐私</summary>

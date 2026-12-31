@@ -83,7 +83,7 @@ def search_favorites(page, origin, tokens, http):
     page.get_by_label("标题", exact=True).fill("更新后的标题")
     page.click("#historyBottom button")
     page.locator("#historyContent h3", has_text="更新后的标题").wait_for()
-    page.get_by_role("button", name="回到原文").click()
+    page.get_by_role("link", name="回到原文").click()
     row.locator('.answer-save[aria-pressed="true"]').wait_for()
     page.click("#threadMore")
     page.get_by_text("删除对话", exact=True).click()

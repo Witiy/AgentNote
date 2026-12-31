@@ -37,13 +37,19 @@ def performance(page, origin, tokens, http):
     post_api(http, origin, "preferences", tokens["phone"], action="mark", id=mid, read=True)
     page.clock.install(time=NOW)
     page.clock.pause_at((SECONDS + 86400) * 1000)
+    # This portion exercises the original polling schedule behind a proxy
+    # without long-poll support. The real live channel has a separate smoke.
+    page.route("**/api/inbox?watch=*", lambda route: route.abort())
     page.goto(origin)
     page.fill("#token", tokens["phone"])
     page.check("#remember")
     page.click("#loginSubmit")
     page.wait_for_selector("#recentRows .session-row")
+    page.wait_for_function("liveWatch?.fallback", polling=20)
     inbox = []
-    page.on("request", lambda req: inbox.append(req.url) if "/api/inbox" in req.url else None)
+    page.on(
+        "request", lambda req: inbox.append(req.url) if "/api/inbox?catalog" in req.url else None
+    )
     for delay in (15000, 30000, 60000):
         count = len(inbox)
         page.clock.run_for(delay - 1000)
@@ -87,7 +93,8 @@ def performance(page, origin, tokens, http):
     stored = page.evaluate("JSON.stringify(localStorage)")
     assert "未发送的追问" in stored and "结尾标记" not in stored
     page.reload()
-    enter_chat()
+    editor.wait_for()
+    page.clock.run_for(60)
     assert editor.input_value() == "未发送的追问" and abs(page.evaluate("window.scrollY") - 450) < 5
 
     page.route("**/api/inbox?chat=*", lambda route: route.abort(), times=1)
@@ -105,11 +112,13 @@ def performance(page, origin, tokens, http):
     other = post_api(http, origin, "preferences", code, action="exchange")["token"]
     page.evaluate("value => sessionStorage.setItem('agentnote.phone', value)", other)
     page.reload()
-    enter_chat()
+    editor.wait_for()
+    page.clock.run_for(60)
     assert editor.input_value() == ""
     page.evaluate("sessionStorage.removeItem('agentnote.phone')")
     page.reload()
-    enter_chat()
+    editor.wait_for()
+    page.clock.run_for(60)
     assert editor.input_value() == "未发送的追问"
     page.click("#exitThread")
     page.click("#settings")

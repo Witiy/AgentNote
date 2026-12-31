@@ -44,7 +44,7 @@ def slow_login(browser, screenshots):
         url = urlsplit(route.request.url)
         if route.request.is_navigation_request():
             navigation.append(url)
-        if script_blocked and parse_qs(url.query).get("web") == ["app.js"]:
+        if script_blocked and parse_qs(url.query).get("web") == ["core.js"]:
             return route.abort()
         if url.path == "/api/inbox":
             reads.append(route.request)

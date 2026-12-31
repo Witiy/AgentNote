@@ -3,6 +3,8 @@
 import base64
 import json
 import re
+import time
+from email.utils import parsedate_to_datetime
 
 import requests
 from admin import PEM
@@ -217,6 +219,24 @@ class DirectSession(requests.Session):
         return super().request(method, url, **kwargs)
 
 
+def submission(response):
+    """Honor both HTTP forms of Retry-After without persisting response text."""
+    code = getattr(response, "status_code", 502)
+    value = getattr(response, "headers", {}).get("Retry-After")
+    if code in (429, 503) and isinstance(value, str):
+        try:
+            value = value.strip()
+            delay = (
+                int(value)
+                if value.isdigit()
+                else int(parsedate_to_datetime(value).timestamp() - time.time()) + 1
+            )
+            return code, min(86400, max(0, delay))
+        except (ValueError, TypeError, OSError, OverflowError):
+            pass
+    return code
+
+
 def deliver(sub, email, kind, mid, ttl=300, preview=None):
     if not email or not valid(sub):
         return 400
@@ -244,9 +264,9 @@ def deliver(sub, email, kind, mid, ttl=300, preview=None):
                 ttl=ttl,
                 headers={"Urgency": "high"},
             )
-        return response.status_code
+        return submission(response)
     except WebPushException as exc:
-        return getattr(exc.response, "status_code", 502)
+        return submission(exc.response)
     except Exception:
         # Do not log endpoint URLs, tokens, payloads or push service responses.
         return 502

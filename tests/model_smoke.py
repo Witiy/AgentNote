@@ -2,7 +2,7 @@
 
 from uuid import uuid4
 
-from browser_smoke import check_widths, post_api
+from browser_smoke import check_widths, choose_model, post_api
 
 
 def model_loopback(page, origin, tokens, http):
@@ -31,23 +31,37 @@ def model_loopback(page, origin, tokens, http):
     page.click("#loginSubmit")
     page.click("#directory .session-row")
     page.fill("#composer textarea", "请列出目录内的文件。")
-    assert not page.is_visible("#replyModel")
+    assert not page.is_visible("#replyModelButton")
     models = [
         dict(model="lab-long-" + "a" * 70, efforts=["low"]),
         dict(model="lab", efforts=["high"]),
+        dict(model="basic", efforts=[]),
     ]
     send(action="claim", sessions=[], presence=dict(presence, models=models))
     page.evaluate("sync()")
     assert page.input_value("#composer textarea") == "请列出目录内的文件。"
     assert not page.input_value("#replyModel") and page.is_disabled("#replyEffort")
-    page.select_option("#replyModel", models[0]["model"])
-    page.select_option("#replyEffort", "low")
+    page.set_viewport_size(dict(width=390, height=844))
+    choose_model(page, "reply", models[0]["model"], "low")
+    assert page.locator("#composer").bounding_box()["height"] <= 150
+    assert page.locator("#replyModelButton").bounding_box()["height"] >= 44
+    assert page.evaluate("document.activeElement.matches('#composer textarea')")
     check_widths(page)
-    page.select_option("#replyModel", "lab")
-    assert not page.input_value("#replyEffort")
-    page.select_option("#replyEffort", "high")
+    page.click("#replyModelButton")
+    page.click('.model-option[data-value="lab"]')
+    assert "不适用" in page.inner_text(".model-menu .control-warning")
+    page.keyboard.press("Escape")
+    assert page.input_value("#replyModel") == models[0]["model"]
+    assert page.input_value("#replyEffort") == "low"
+    page.click("#replyModelButton")
+    page.click('.model-option[data-value="basic"]')
+    assert page.is_hidden(".effort-list")
+    page.click(".model-menu .control-title button:first-child")
+    assert page.input_value("#replyEffort") == "low"
+    choose_model(page, "reply", "lab", "high")
+    assert "lab / 高" in page.inner_text("#replyModelButton")
     page.reload()
-    page.click("#directory .session-row")
+    page.wait_for_selector("#replyModelButton")
     assert page.input_value("#replyModel") == "lab" and page.input_value("#replyEffort") == "high"
     assert page.input_value("#composer textarea") == "请列出目录内的文件。"
     # A vanished catalog should neither submit using defaults nor lose the draft.
@@ -77,7 +91,7 @@ def model_loopback(page, origin, tokens, http):
     send(action="receipt", id=retry["id"], status="running", steerable=True)
     page.evaluate("sync()")
     page.wait_for_selector("#composer textarea")
-    assert not page.is_visible("#replyModel")
+    assert not page.is_visible("#replyModelButton")
     send(id=str(uuid4()), job_id=retry["id"], **message)
     page.evaluate("sync()")
     page.wait_for_selector("#cards .model-hint:has-text('已选 lab')")

@@ -24,15 +24,19 @@ from browser_smoke import (  # noqa: E402
     SECONDS,
     Fixture,
     check_widths,
+    choose_model,
     loopback,
     post_api,
+    unlock_composer,
 )
 from edge_smoke import run as edge_push  # noqa: E402
 from model_smoke import model_loopback  # noqa: E402
 from performance_smoke import performance  # noqa: E402
 from search_smoke import search_favorites  # noqa: E402
 from stop_smoke import stop_loopback  # noqa: E402
+from sync10_smoke import check as event_sync  # noqa: E402
 from tasks_smoke import test_tasks  # noqa: E402
+from workspace10_smoke import workspace as multi_window  # noqa: E402
 
 
 class Workspace(Fixture):
@@ -267,11 +271,10 @@ def workspace(page, output):
     page.click("#newChat")
     assert not page.input_value("#startText")
     assert page.is_disabled("#startEffort")
-    page.select_option("#startModel", "gpt-5.2-codex")
-    page.select_option("#startEffort", "xhigh")
-    page.select_option("#startModel", "gpt-5.2")
+    choose_model(page, "start", "gpt-5.2-codex", "xhigh")
+    choose_model(page, "start", "gpt-5.2")
     assert not page.input_value("#startEffort")
-    page.select_option("#startEffort", "high")
+    choose_model(page, "start", "gpt-5.2", "high")
     page.fill("#startText", CODE)
     assert CODE not in page.evaluate("JSON.stringify(sessionStorage)")
     prompt = "请读取本周的实验结果，比较三组样本的分布，生成一份包含图表的 PDF 报告。"
@@ -300,28 +303,30 @@ def workspace(page, output):
     for _ in range(2):
         page.click("#newChat")
         page.wait_for_selector("#historyError:has-text('重新选择')")
-        page.fill("#project-code-new", CODE)
         page.fill("#startText", prompt + " ")
         assert page.is_disabled("#historyBottom .solid")
         page.click("#historyClose")
     fixture.create["models"] = [dict(model="gpt-5.2", efforts=["medium"])]
     page.evaluate("sync()")
     page.click("#newChat")
+    page.click("#historyBottom .verify-open")
+    page.fill("#project-code-new", "anp_" + "a" * 24)
+    page.click(".verify-sheet .verify-apply")
+    page.wait_for_selector(".verify-sheet .control-warning:has-text('不匹配')")
+    assert len(fixture.requests) == 1
     page.fill("#project-code-new", CODE)
+    page.click(".verify-sheet .verify-apply")
+    page.wait_for_selector(".verify-sheet", state="hidden")
     assert page.is_disabled("#historyBottom .solid")
-    page.select_option("#startEffort", "")
+    choose_model(page, "start", "gpt-5.2")
     assert page.is_enabled("#historyBottom .solid")
     page.click("#historyClose")
     fixture.create["models"] = available
     page.evaluate("sync()")
     page.click("#newChat")
-    page.select_option("#startEffort", "high")
+    choose_model(page, "start", "gpt-5.2", "high")
     page.fill("#startText", prompt)
-    page.fill("#project-code-new", "anp_" + "a" * 24)
-    page.click("#historyBottom .solid")
-    page.wait_for_selector("#historyError")
     assert len(fixture.requests) == 1
-    page.fill("#project-code-new", CODE)
     page.click("#historyBottom .solid")
     page.wait_for_selector(".start-status")
     page.wait_for_selector(".start-status:has-text('暂时无法确认')")
@@ -513,11 +518,14 @@ def reconnect(page, output):
     )
     assert not page.locator(".recover-turn").count()
     assert "需手动恢复" in page.inner_text("#threadBridge")
-    page.click("#threadTitle")
+    page.click("#threadPath")
     assert "anc manage" in page.inner_text("#bridgeDetails")
+    assert "云端 · 已同步" in page.inner_text("#bridgeDetails")
+    assert "上次心跳" in page.inner_text("#bridgeDetails")
+    assert "Codex · 未加载" in page.inner_text("#bridgeDetails")
     assert active["node"] in page.inner_text("#bridgeDetails")
     snap("resume")
-    page.click("#threadTitle")
+    page.click("#threadPath")
     active["sessions"][row["session"]] = "saved"
     page.evaluate("sync()")
     page.wait_for_selector("#threadBridge:has-text('发送时恢复')")
@@ -661,10 +669,10 @@ def creation_loopback(page, origin, tokens, http):
     page.click("#newChat")
     text = "核对项目说明"
     assert "仅允许只读访问" in page.inner_text("#historyContent")
-    assert "只读发送" in page.inner_text("#historyBottom")
     page.fill("#startText", text)
     assert page.is_disabled("#historyBottom .solid")
-    page.fill("#project-code-new", CODE)
+    unlock_composer(page, "#historyBottom")
+    assert "只读发送" in page.inner_text("#historyBottom")
     page.click("#historyBottom .solid")
     page.wait_for_selector(".start-status:has-text('等待电脑接收')")
     job = bridge("create_claim", projects=[grant])["job"]
@@ -829,6 +837,7 @@ def connect_history_loopback(page, origin, tokens, http, output=None):
         result = route.fetch()
         data = result.json()
         data.pop("history_connect", None)
+        data.pop("cursor", None)  # Older servers cannot start a live subscription.
         route.fulfill(response=result, json=data)
 
     assert claim() is None
@@ -1164,7 +1173,7 @@ def inbox_loopback(page, origin, tokens, http, output=None):
     page.fill("#token", tokens["phone"])
     page.click("#loginSubmit")
     page.click("#openInbox")
-    page.wait_for_selector(".dismiss-notice")
+    page.wait_for_selector(".notice-more")
     assert page.get_attribute("#all", "aria-pressed") == "true"
     assert page.text_content("#inboxCount") == "3"
     assert page.locator(".turn-title").count() == 2
@@ -1179,8 +1188,12 @@ def inbox_loopback(page, origin, tokens, http, output=None):
     page.click("#readAll")
     page.wait_for_selector("article.unread", state="detached")
     entry = page.locator("#cards article", has_text="校验失败")
+    if entry.locator(".dismiss-notice").is_hidden():
+        entry.locator(".notice-more").click()
     entry.locator(".dismiss-notice").click()
     page.get_by_role("button", name="取消", exact=True).click()
+    if entry.locator(".dismiss-notice").is_hidden():
+        entry.locator(".notice-more").click()
     entry.locator(".dismiss-notice").click()
     page.click("#historyBottom .erase-confirm")
     entry.wait_for(state="detached")
@@ -1334,10 +1347,19 @@ def main():
         )
         tablet = dict(phone, viewport=dict(width=1194, height=834), device_scale_factor=1)
         loopback(browser.new_page(**tablet), wide_loopback)
+        loopback(
+            browser.new_page(viewport=dict(width=1440, height=900), service_workers="block"),
+            multi_window,
+        )
         loopback(browser.new_page(**phone), performance)
         loopback(browser.new_page(**phone), model_loopback)
         loopback(browser.new_page(**phone), stop_loopback)
         loopback(browser.new_page(**phone), search_favorites)
+        context = browser.new_context(
+            viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True
+        )
+        loopback(context.new_page(), event_sync)
+        context.close()
         edge_push(pw, browser)
         dashboard = browser.new_page(**phone)
         test_tasks(dashboard, args.screenshots)

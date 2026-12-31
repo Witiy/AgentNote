@@ -1,6 +1,12 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.9.9"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.10.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+
+### v0.10.0 前台变更提示
+
+带 `X-AgentNote-View` 的列表或会话快照可返回 `cursor`，包括 `unchanged` 响应。只能使用当前登录最近收到的游标。以同一手机凭据调用 `GET /api/inbox?watch=<cursor>`，不要附加其他参数。正常等待上限约 22 秒。返回 `{"cursor":"…","changed":true}` 时按当前视图补读，超时无变更返回 `changed=false`。游标是失效提示，不含消息内容，不是历史记录或授权凭据。服务重启会换游标。接口不可用时回退条件轮询，恢复连接只发读请求。
+
+目录项和会话详情的 `route` 是按账号和会话范围生成的定位标识。地址片段使用 `#chat/<route>`，可追加消息编号。解析时仍需登录并匹配可见目录。网页资源通过原 `/api/version?web=…&v=…` 请求，新增 `boot.js`、`core.js` 和 `katex.js`，保留独立完整的 `app.js`。
 
 v0.9.8 可选用 `GET /api/inbox` 条件读取。首次发送请求头 `X-AgentNote-View: v1;;`，下次在同一登录及查询下发送 `v1;<view_tag>;<逗号分隔的 text_tag>`，整个值不超过 1600 字符。无此头仍返回完整响应。
 
@@ -378,3 +384,27 @@ JSON.stringify(["agentnote.interrupt.v1", id, ticket, kind, target, session, pro
 手机向 `POST /api/preferences` 提交 `{"action":"push_devices"}` 获取同账户的 `devices`。核对本机时同时传本机 `endpoint`、`keys` 和 `platform`。仅当前凭据、端点及密钥都对应已登记订阅时，顶层 `registered` 才为真。端点匹配而密钥过期时，设备仍可显示 `current=true`，请以 `registered` 判断是否需要修复。列表不返回任何订阅地址或密钥。
 
 每条记录含 `current, name, platform, provider, focus, last_at, status, category`。服务商可显示 `Microsoft WNS`、`Apple`、`Google FCM`、`Mozilla` 或 `Web Push`。最近投递状态包括 `unknown`、`accepted`（200、201、202）、`auth`（401、403）、`limited`（429）和 `failed`。**accepted 仅表示推送服务已接收**。还需在真实设备上核对系统横幅。推送服务返回 404 或 410 时，服务端移除对应的失效订阅。测试仍向 `POST /api/test-push` 仅提交本机 `endpoint`，失效返回 404，其他投递失败返回 502。
+
+## v0.10.0 推送补偿与设备回执
+
+### 按设备投递
+
+每条符合推送偏好的通知与所选订阅的投递记录在同一事务内保存。云端最多同时向 6 个订阅发送，按设备续投，服务重启后恢复未完成记录。投递有效期取消息的 `ttl_seconds` 和 300 秒中的较小值。真实审批还需原会话仍在等待，单次推送有效期最多 30 秒。每次发送前重新核对当前订阅、权限、预览模式、免打扰、已处理状态及设备规则。更换密钥、取消订阅或删除原消息会清理相应记录。
+
+网络失败、HTTP 408、429 或 5xx 会按间隔逐步延长并加入随机延迟，429 和 503 还会遵守服务商的 `Retry-After`。401、403 不重试，404、410 移除失效订阅。重交已入箱的消息不会新建第二条记录。网络中断或发送后尚未保存响应时可能再次投递同一编号，网页仍须按消息编号去重。
+
+`POST /api/preferences` 的 `push_devices` 响应在 `devices[]` 中增加 `recent`，按入队顺序倒序返回每个订阅最近 5 条。记录不包含正文、订阅地址、密钥或审批内容。超过 24 小时的记录在启动或下次小时清理时删除。
+
+| 字段 | 含义 |
+| --- | --- |
+| `id`、`category` | 原消息编号与类别 |
+| `queued_at`、`attempts` | 入队时间与已完成的尝试次数 |
+| `last_at`、`retry_at` | 上次尝试时间、计划下次尝试时间，无相应时间则为空 |
+| `status` | `pending` 等待首次投递、`retry` 等待重试、`accepted` 服务商接收、`auth` 鉴权失败、`limited` 限流、`failed` 发送失败、`expired` 超时、`suppressed` 跳过 |
+| `received_at`、`clicked_at` | 浏览器上报处理或点击的首次回执时间，缺少回执时为空 |
+
+登录页完成身份核对后，当前设备可向 `POST /api/preferences` 提交 `action="push_receipt"`、`id`、本机 `endpoint` 和 `state`（`received` 或 `clicked`）。仅接受本账号、本手机凭据对应订阅的记录。重复回执保留首次时间。回执不会自动标为已读或确认审批。浏览器没有可用的登录页面时可能无法上报。系统是否显示横幅须另行验证。
+
+### 电脑端通知补交
+
+普通桌面 Stop 在网络异常、408、429 或 5xx 时以原编号暂存，最多 16 条，有效期 10 分钟。运行中的 Bridge 每 6 秒检查一次，下一次及时完成的 Stop 也可触发一次补交。重新核验账号、项目和云端策略后才发送。无项目授权时仅保留固定提醒所需的编号。该机制不会补发命令、审批、用户输入或模型执行请求。已开始新回合时，旧回合尚未发出的提醒可能被丢弃，以免覆盖新对话的续聊位置。

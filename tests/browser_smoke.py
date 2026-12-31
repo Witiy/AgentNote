@@ -128,6 +128,10 @@ class Fixture:
         path = url.path
         if path == "/api/version" and "web" in parse_qs(url.query):
             asset = parse_qs(url.query)["web"][0]
+            if asset == "boot.js":
+                return route.fulfill(content_type="text/javascript", body="")
+            if asset == "core.js":
+                asset = "app.js"  # fixture uses the standalone build with math included
             assert asset in ("app.js", "style.css")
             return route.fulfill(path=WEB / asset)
         if not path.startswith("/api/"):
@@ -354,6 +358,25 @@ def post_api(http, origin, path, token, **data):
         return json.load(response)
 
 
+def choose_model(page, prefix, model, effort=""):
+    page.click(f"#{prefix}ModelButton")
+    menu = page.locator(".model-menu[open]")
+    menu.locator(f'.model-option[data-value="{model}"]').click()
+    if effort:
+        menu.locator(f'.effort-option[data-value="{effort}"]').click()
+    elif menu.locator(".effort-list").is_visible():
+        menu.locator('.effort-option[data-value=""]').click()
+    menu.locator(".model-apply").click()
+
+
+def unlock_composer(page, scope="#composer"):
+    page.locator(scope + " .verify-open").click()
+    dialog = page.locator(".verify-sheet[open]")
+    dialog.locator(".project-verify input").fill(CODE)
+    dialog.locator(".verify-apply").click()
+    dialog.wait_for(state="hidden")
+
+
 def check_widths(page):
     for width in (320, 390, 760, 390):
         page.set_viewport_size(dict(width=width, height=844))
@@ -535,11 +558,11 @@ def directory_smoke(page, origin, tokens, http):
     page.wait_for_selector("#older")
     assert 0 < page.locator("article.turn").count() < len(ids)
     assert "工作站检查" not in page.inner_text("#cards")
-    page.click("#threadTitle")
+    page.click("#threadPath")
     assert page.is_visible("#threadNumber")
     assert session[-6:] in page.inner_text("#threadNumber")
     check_widths(page)
-    page.click("#threadTitle")
+    page.click("#threadPath")
     assert page.is_hidden("#threadNumber")
     page.fill("#composer textarea", "笔记本的草稿")
     page.click("#older")
@@ -653,11 +676,19 @@ def organization_smoke(page, origin, tokens, http):
                     and r.request.post_data_json.get("action") == "organize"
                 )
             ) as result,
-            page.expect_response(lambda r: urlsplit(r.url).path == "/api/inbox") as refreshed,
+            page.expect_response(
+                # Wait for the explicit post-save snapshot, not a background
+                # change event or an overlapping conditional validation.
+                lambda r: (
+                    urlsplit(r.url).path == "/api/inbox"
+                    and "watch=" not in r.url
+                    and r.request.headers.get("x-agentnote-view", "").startswith("v1;;")
+                )
+            ) as refreshed,
         ):
             page.click(selector)
         assert result.value.ok and refreshed.value.ok
-        refreshed.value.finished()
+        assert "items" in refreshed.value.json()
         payload = result.value.request.post_data_json
         assert payload == dict(action="organize", id=payload["id"], **change)
         page.wait_for_selector("#manageDialog", state="hidden")
@@ -984,14 +1015,18 @@ def conversation_smoke(page, origin, tokens, http):
     with page.expect_response(lambda r: urlsplit(r.url).path == "/api/inbox"):
         page.click("#refresh")
     assert page.input_value("article:visible textarea") == text
+    page.click("article:visible .verify-open")
     code = page.locator("article:visible .project-verify input")
     code.wait_for()
     assert page.is_disabled("article:visible .continue .solid")
     code.fill("anp_" + "Z" * 24)
-    page.click("article:visible .continue .solid")
+    page.click("article:visible .verify-apply")
     page.wait_for_selector('.project-verify input[aria-invalid="true"]')
     assert send(action="claim", sessions=[sid])["job"] is None
     code.fill(CODE)
+    page.click("article:visible .verify-apply")
+    page.wait_for_selector(".verify-sheet", state="hidden")
+    assert send(action="claim", sessions=[sid])["job"] is None
     page.fill("article:visible textarea", "误粘贴 " + CODE)
     page.click("article:visible .continue .solid")
     page.wait_for_selector('#message:has-text("回复中包含项目验证码")')
@@ -1085,10 +1120,11 @@ def conversation_smoke(page, origin, tokens, http):
     page.click("#exitThread")
     page.wait_for_selector("article.focused")
     page.wait_for_selector("article .next-turn")
+    page.locator("article:visible .notice-more").first.click()
     page.locator("article:visible .archive").first.click()
     page.wait_for_selector('#message:has-text("已移至归档")')
     page.click("#archived")
-    page.wait_for_selector("article:visible .archive")
+    page.wait_for_selector("article:visible .archive", state="attached")
     assert page.locator("article:visible").count() == 1
     assert page.inner_text("article:visible .permission-mode") == "继承电脑权限"
     page.click("#settings")
@@ -1247,6 +1283,7 @@ def history_smoke(page, origin, tokens, http):
     complete(job, turns=turns)
     click("查看对话")
     page.wait_for_selector("#cards .source-history")
+    page.wait_for_function("document.querySelectorAll('mfrac').length === 20")
     assert page.locator("mfrac").count() == 20
     assert not page.locator("#composer textarea").count()
     page.click("#older")
@@ -1367,7 +1404,14 @@ def recovery_smoke(page, origin, tokens, http):
     page.click("#recentRows .session-row")
     prompt = "请整理本次测试结果"
     page.fill("#composer textarea", prompt)
+    page.set_viewport_size(dict(width=390, height=488))
+    page.click("#composer .verify-open")
     page.fill("#composer .project-verify input", CODE)
+    page.keyboard.press("Escape")
+    assert page.input_value("#composer textarea") == prompt
+    assert not requests and page.is_disabled("#composer .solid")
+    unlock_composer(page)
+    assert not requests and page.input_value("#composer textarea") == prompt
     page.click("#composer .continue .solid")
     page.wait_for_selector(".user-status.queued")
     phone = send(action="claim", sessions=[session])["job"]
@@ -1573,6 +1617,11 @@ def loopback(page, check=None, *, web_push=False):
                 raise RuntimeError("Loopback service unavailable")
             (check or conversation_smoke)(page, origin, tokens, http)
         finally:
+            # Close this fixture's live reads before waiting for graceful
+            # shutdown. Other loopback servers can share a browser context.
+            for tab in page.context.pages:
+                if tab.url.startswith(origin + "/") and not tab.is_closed():
+                    tab.close()
             proc.terminate()
             proc.wait(timeout=10)
 

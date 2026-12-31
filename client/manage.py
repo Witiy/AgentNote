@@ -69,6 +69,7 @@ from agentnote_hook import (
     listener_node,
     media_epoch,
     post,
+    retry_notice,
     send_turn,
 )
 
@@ -122,7 +123,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.9.9"
+CLIENT_VERSION = "0.10.0"
 
 
 def compatible_service(number, minimum=2):
@@ -131,7 +132,7 @@ def compatible_service(number, minimum=2):
         return False
     if number == "0.2":
         return minimum <= 2
-    match = re.fullmatch(r"0\.([3-9])\.(?:0|[1-9][0-9]{0,5})", number)
+    match = re.fullmatch(r"0\.([3-9]|10)\.(?:0|[1-9][0-9]{0,5})", number)
     return bool(match and int(match[1]) >= minimum)
 
 
@@ -152,14 +153,14 @@ def configure(pair=False):
     version = data.get("version")
     require(
         code == 200 and compatible_service(version),
-        f"需要兼容的 AgentNote 服务（0.2 至 0.9.x），HTTP {code}。",
+        f"需要兼容的 AgentNote 服务（0.2 至 0.10.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
             require(
                 compatible_service(version, 4),
-                "配对需要 0.4.x 至 0.9.x 服务。",
+                "配对需要 0.4.x 至 0.10.x 服务。",
             )
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
@@ -185,6 +186,7 @@ def configure(pair=False):
         if db is not None:
             # Switching accounts must also invalidate pending prompt hooks.
             db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM notice_outbox WHERE profile<>?", (profile,))
             for table in (
                 "prompt_grants",
                 "history_grants",
@@ -354,6 +356,10 @@ def hooks(action):
                     digest(raw) == saved["after"],
                     "hooks.json 后续有修改，保留备份。请按安装逆序回退附加 Hook 或手动合并。",
                 )
+            if action == "rollback":
+                with mobile_db() as db:
+                    if db is not None:
+                        db.execute("DELETE FROM notice_outbox")
             if approvals:
                 print("将恢复普通权限提醒，并清除此客户端所有项目的手机审批授权。其他授权不变。")
                 # Cached Codex sessions can still run the old command. Revoke
@@ -4136,6 +4142,17 @@ def history_worker(cfg, watch=None):
         time.sleep(4)
 
 
+def notice_worker(cfg, watch):
+    while bridge_continue(watch):
+        try:
+            if configuration() != cfg:
+                return
+            retry_notice(cfg)
+        except BRIDGE_ERRORS:
+            pass
+        time.sleep(6)
+
+
 def observe_worker(cfg, watch):
     sent = {}
     next_beat = 0
@@ -4425,7 +4442,7 @@ def bridge(once=False, check=False, *, background=False):
             create_count = len(create_projects(db, profile_id(cfg)))
         require(
             not history_count or compatible_service(data["version"], 7),
-            "历史同步需要 v0.7 至 v0.9 云端。",
+            "历史同步需要 v0.7 至 v0.10 云端。",
         )
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
         require(code == 404, f"发送端权限检查失败，HTTP {code}。")
@@ -4447,6 +4464,7 @@ def bridge(once=False, check=False, *, background=False):
         if not once:
             for worker in (
                 history_worker,
+                notice_worker,
                 observe_worker,
                 media_worker,
                 approval_worker,
@@ -4993,7 +5011,7 @@ def start():
     with start_guard(cfg):
         version = check_start()
         if old is None:
-            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.9 云端。")
+            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.10 云端。")
             require(
                 post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
                 "服务器不支持继承电脑权限，请先升级。",

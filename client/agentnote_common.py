@@ -210,6 +210,18 @@ def mobile_db(create=False):
                         id TEXT PRIMARY KEY, session TEXT NOT NULL, turn TEXT, started INTEGER NOT NULL);
                     CREATE INDEX IF NOT EXISTS by_turn ON runs(session,turn);
                 """)
+            # Only failed desktop notifications can carry a temporary answer.
+            # An old grant cannot survive project deletion or reauthorization.
+            db.execute("""CREATE TABLE IF NOT EXISTS notice_outbox (
+                profile TEXT NOT NULL, mid TEXT NOT NULL,
+                scope TEXT REFERENCES projects(scope) ON DELETE CASCADE,
+                session TEXT, thread TEXT, turn TEXT, stamp INTEGER NOT NULL,
+                retry_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, answer TEXT,
+                PRIMARY KEY(profile,mid))""")
+            expired = (int(time.time()) - 600,)
+            if db.execute("SELECT 1 FROM notice_outbox WHERE stamp<=? LIMIT 1", expired).fetchone():
+                db.execute("DELETE FROM notice_outbox WHERE stamp<=?", expired)
+                db.commit()
             # Keep the v0.4 six-column INSERT valid across rollback. An absent grant
             # never enables inheritance. The key is bound to a single grant generation.
             db.execute("""CREATE TABLE IF NOT EXISTS inherited_grants (
@@ -403,12 +415,21 @@ def session_key(scope, thread):
     return hmac.digest(scope.encode("ascii"), thread.encode("ascii"), "sha256").hex()
 
 
-def remember_turn(project, mid, thread, turn, *, replyable, job_id=None):
+def remember_turn(project, mid, thread, turn, *, replyable, job_id=None, retry=False):
     """Atomically accept a fresh Stop and confirm its pending link fingerprints."""
     key = session_key(project["scope"], thread)
     now = int(time.time())
     with mobile_db() as db:
         if db is None:
+            return False
+        db.execute("BEGIN IMMEDIATE")
+        if (
+            retry
+            and not db.execute(
+                "SELECT 1 FROM notice_outbox WHERE scope=? AND session=? AND mid=?",
+                (project["scope"], key, mid),
+            ).fetchone()
+        ):
             return False
         db.execute("DELETE FROM bindings WHERE updated<?", (now - 30 * 86400,))
         db.execute("DELETE FROM delivered_turns WHERE stamp<?", (now - 31 * 86400,))
@@ -438,6 +459,7 @@ def remember_turn(project, mid, thread, turn, *, replyable, job_id=None):
                    WHERE id=? AND session=? AND mid=? AND stamp>?""",
                 (job_id, key, mid, now - 30 * 86400),
             )
+        db.execute("DELETE FROM notice_outbox WHERE session=?", (key,))
         db.execute("DELETE FROM resume_checks WHERE session=? AND parent<>?", (key, mid))
         db.execute("DELETE FROM resume_checks WHERE session NOT IN (SELECT session FROM bindings)")
         db.execute("DELETE FROM runs WHERE started<?", (now - 31 * 86400,))

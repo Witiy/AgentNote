@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -64,11 +65,151 @@ def event_id(event, token, source):
     return str(UUID(bytes=digest[:16], version=4))
 
 
+class TransientFailure(AgentNoteError):
+    """A transport error for which resending a notification is safe."""
+
+
+TRANSIENT = (OSError, http.client.HTTPException, TransientFailure)
+
+
+def check_status(code):
+    if code != 200:
+        error = TransientFailure if code in (408, 429) or 500 <= code < 600 else AgentNoteError
+        raise error(f"AgentNote 请求失败，HTTP {code}。")
+
+
+def reserve_notice(cfg, mid, project, thread=None, turn=None):
+    # Reserve BEFORE the network call. A newer Stop can invalidate this
+    # reservation, even if the earlier Hook times out later. No prompt,
+    # credential, raw event, approval or phone job is ever queued.
+    profile = profile_id(cfg)
+    scope = project["scope"] if project else None
+    session = session_key(scope, thread) if thread else None
+    with mobile_db(create=not project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if session:
+            if db.execute(
+                "SELECT 1 FROM delivered_turns WHERE session=? AND mid=?", (session, mid)
+            ).fetchone():
+                return False
+            db.execute("DELETE FROM notice_outbox WHERE session=? AND mid!=?", (session, mid))
+        db.execute(
+            """INSERT OR IGNORE INTO notice_outbox(profile,mid,scope,session,thread,turn,stamp)
+            VALUES(?,?,?,?,?,?,?)""",
+            (profile, mid, scope, session, thread, turn, int(time.time())),
+        )
+        db.execute("""DELETE FROM notice_outbox WHERE rowid IN (
+            SELECT rowid FROM notice_outbox ORDER BY rowid DESC LIMIT -1 OFFSET 16)""")
+    return True
+
+
+def forget_notice(profile, mid):
+    with mobile_db() as db:
+        db.execute("DELETE FROM notice_outbox WHERE profile=? AND mid=?", (profile, mid))
+
+
+def ordinary_stop(cfg, mid, project, callback, thread=None, turn=None, text=None):
+    # Keep the ordinary delivery available if its optional cache is busy.
+    try:
+        reserved = reserve_notice(cfg, mid, project, thread, turn)
+    except sqlite3.Error:
+        reserved = False
+    try:
+        result = callback()
+    except TRANSIENT:
+        if reserved:
+            # One extra character preserves the truncated flag on an oversized answer.
+            answer = text.strip()[:120001] if thread and isinstance(text, str) else None
+            if answer and PRIVATE_VALUE.search(answer):
+                answer = None
+            with mobile_db() as db:
+                db.execute(
+                    """UPDATE notice_outbox SET answer=coalesce(answer,?),retry_at=?
+                    WHERE profile=? AND mid=?""",
+                    (answer, int(time.time()), profile_id(cfg), mid),
+                )
+        raise
+    except Exception:
+        if reserved:
+            forget_notice(profile_id(cfg), mid)
+        raise
+    if reserved:
+        forget_notice(profile_id(cfg), mid)
+    return result
+
+
+def active_notice(cfg, mid):
+    with mobile_db() as db:
+        return (
+            db.execute(
+                "SELECT 1 FROM notice_outbox WHERE profile=? AND mid=? AND retry_at IS NOT NULL",
+                (profile_id(cfg), mid),
+            ).fetchone()
+            is not None
+        )
+
+
+def retry_notice(cfg):
+    """Claim one failed desktop Stop. Rebuild only a notification, never an action."""
+    now = int(time.time())
+    profile = profile_id(cfg)
+    with mobile_db() as db:
+        if db is None:
+            return
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            """SELECT n.*,p.cwd FROM notice_outbox n LEFT JOIN projects p USING(scope)
+            WHERE n.profile=? AND n.retry_at<=? ORDER BY n.retry_at LIMIT 1""",
+            (profile, now),
+        ).fetchone()
+        if not row:
+            return
+        mid = row["mid"]
+        db.execute(
+            """UPDATE notice_outbox SET retry_at=?,attempts=attempts+1
+            WHERE profile=? AND mid=?""",
+            (now + min(120, 30 << min(2, row["attempts"])), profile, mid),
+        )
+    try:
+        project = grant(cfg, row["cwd"]) if row["scope"] else None
+        if configuration() != cfg or (
+            row["scope"] and (not project or project["scope"] != row["scope"])
+        ):
+            forget_notice(profile, mid)
+            return
+        if row["thread"]:
+            with keep_alive(cfg[0]):
+                _send_turn(
+                    cfg, project, row["thread"], row["turn"], mid, row["answer"], None, retry=True
+                )
+        else:
+            category, title, body = MESSAGES["Stop"]
+            notify(
+                cfg,
+                dict(
+                    id=mid,
+                    kind="notify",
+                    category=category,
+                    source=cfg[2],
+                    title=title,
+                    body=body,
+                    options=[],
+                    ttl_seconds=3600,
+                    **({"project": project["project"]} if project else {}),
+                ),
+            )
+    except TRANSIENT:
+        return
+    except (AgentNoteError, ValueError):
+        # Rejected credentials, stale IDs or malformed responses are terminal.
+        pass
+    forget_notice(profile, mid)
+
+
 def post(cfg, payload):
     url, token, _ = cfg
     code, data = api(url, "/api/messages", token, payload)
-    if code != 200:
-        raise AgentNoteError(f"AgentNote 请求失败，HTTP {code}。")
+    check_status(code)
     return data
 
 
@@ -94,8 +235,7 @@ def desktop_policy(cfg, project):
     if code == 422:
         # v0.4/v0.5 reject extra fields. Never send prompts to those servers.
         return {**post(cfg, request), "supports_prompts": False}
-    if code != 200:
-        raise AgentNoteError(f"AgentNote 请求失败，HTTP {code}。")
+    check_status(code)
     return policy
 
 
@@ -352,6 +492,10 @@ def activity(cfg, project, event):
     started = int(time.time())
     session = session_key(project["scope"], thread)
     cancelled = event["hook_event_name"] == "Interrupt"
+    if not cancelled:
+        # Supersede the previous queued Stop before waiting on the network.
+        with mobile_db() as db:
+            db.execute("DELETE FROM notice_outbox WHERE session=? AND turn<>?", (session, turn))
     if cancelled:
         finish_prompt(project, session, turn)
     with keep_alive(cfg[0]):
@@ -547,7 +691,7 @@ def send_turn(cfg, project, thread, turn, mid, text, job_id=None):
         return _send_turn(cfg, project, thread, turn, mid, text, job_id)
 
 
-def _send_turn(cfg, project, thread, turn, mid, text, job_id):
+def _send_turn(cfg, project, thread, turn, mid, text, job_id, *, retry=False):
     cutoff = None if job_id else time.monotonic() + 3.5
     category, title, body = MESSAGES["Stop"]
     session = session_key(project["scope"], thread)
@@ -563,8 +707,15 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
         try:
             policy = desktop_policy(cfg, project)
         finally:
-            saved = finish_prompt(project, session, turn)
+            saved = None if retry else finish_prompt(project, session, turn)
         sync, reply = allowed(project, policy)
+        if not sync:
+            # A later policy change must not expand an originally generic Stop.
+            with mobile_db() as db:
+                db.execute(
+                    "UPDATE notice_outbox SET answer='' WHERE profile=? AND mid=?",
+                    (profile_id(cfg), mid),
+                )
     payload = dict(
         id=mid,
         kind="notify",
@@ -590,6 +741,8 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
             payload.update(
                 desktop_prompt=saved["prompt"], prompt_truncated=bool(saved["truncated"])
             )
+    if retry and not active_notice(cfg, mid):
+        return "stale"
     if sync and isinstance(text, str) and text.strip():
         payload["can_reply"] = reply
         if reply and permission_mode(project) == "inherit":
@@ -616,6 +769,8 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
 
     if job_id and media and sync:
         save_refs()
+    if retry and not active_notice(cfg, mid):
+        return "stale"
     delivery = notify(cfg, payload)
     # A superseded Stop cannot replace a newer binding. A filtered phone
     # answer leaves its parent available for an explicit history recovery.
@@ -628,6 +783,7 @@ def _send_turn(cfg, project, thread, turn, mid, text, job_id):
         turn,
         replyable=payload["can_reply"] and delivery in ("push", "silent"),
         job_id=job_id,
+        retry=retry,
     )
     if accepted and not job_id and media and sync and delivery in ("push", "silent"):
         save_refs()
@@ -675,24 +831,31 @@ def deliver(event, expected, testing=False):
                     ).fetchone():
                         return
                 clear_observation(session, turn)
-                return send_turn(
-                    cfg, project, thread, turn, mid, event.get("last_assistant_message")
+                text = event.get("last_assistant_message")
+                return ordinary_stop(
+                    cfg,
+                    mid,
+                    project,
+                    lambda: send_turn(cfg, project, thread, turn, mid, text),
+                    thread,
+                    turn,
+                    text,
                 )
             extra["session"] = session
-    return notify(
-        cfg,
-        dict(
-            id=mid,
-            kind="notify",
-            category=category,
-            source=source,
-            title=title,
-            body=body,
-            options=[],
-            ttl_seconds=3600,
-            **extra,
-        ),
+    payload = dict(
+        id=mid,
+        kind="notify",
+        category=category,
+        source=source,
+        title=title,
+        body=body,
+        options=[],
+        ttl_seconds=3600,
+        **extra,
     )
+    if expected == "Stop" and not testing:
+        return ordinary_stop(cfg, mid, project, lambda: notify(cfg, payload))
+    return notify(cfg, payload)
 
 
 def deadline(*_):
@@ -709,7 +872,10 @@ def main():
         if len(raw) <= LIMIT and approval:
             output = mobile_approval(json.loads(raw))
         elif len(raw) <= LIMIT and len(sys.argv) == 2:
-            deliver(json.loads(raw), sys.argv[1])
+            started = time.monotonic()
+            result = deliver(json.loads(raw), sys.argv[1])
+            if sys.argv[1] == "Stop" and result and time.monotonic() - started < 1.5:
+                retry_notice(configuration())
     except Exception:
         pass
     finally:

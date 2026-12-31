@@ -189,7 +189,7 @@ def test_tasks(page, output):
     assert page.locator("article:visible").count() == 0
     snap("tasks")
     page.emulate_media(color_scheme="dark")
-    assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
+    page.wait_for_function("getComputedStyle(document.documentElement).colorScheme === 'dark'")
     assert page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(16, 27, 25)"
     snap("tasks-dark")
     page.emulate_media(color_scheme="light")
@@ -236,6 +236,18 @@ def test_tasks(page, output):
     assert "训练申请" not in page.inner_text("#taskBoard")
     page.click("#settings")
     page.wait_for_selector("#prefs")
+    page.click("#displayPrefs summary")
+    page.select_option("#displayTheme", "dark")
+    page.select_option("#displaySize", "xl")
+    page.select_option("#displayWidth", "narrow")
+    assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
+    assert page.eval_on_selector("#displaySample", "e => getComputedStyle(e).fontSize") == "21px"
+    assert page.evaluate("document.documentElement.dataset.readingWidth") == "narrow"
+    assert page.is_disabled("#save")
+    check_widths(page)
+    page.click("#displayReset")
+    assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "light"
+    page.click("#displayPrefs summary")
     page.click("#versions summary")
     page.locator("#versionRows", has_text="未上报版本").wait_for()
     assert "与云端一致" in page.inner_text("#versionRows")

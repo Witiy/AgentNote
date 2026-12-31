@@ -41,6 +41,7 @@ https://__HOST__:__PORT__ {
 			header_up X-AgentNote-Peer {http.request.remote.host}
 		}
 		handle @assets {
+			encode gzip
 			root * /opt/agentnote/web
 			header {
 				Cache-Control "no-store"

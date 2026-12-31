@@ -159,11 +159,10 @@ def check(page, origin, tokens, http):
     page.click("#directory .session-row")
     if case == "model":
         assert page.input_value("#replyModel") == "" and page.is_disabled("#replyEffort")
-        page.select_option("#replyModel", selected)
-        page.select_option("#replyEffort", "high")
+        choose_model(page, "reply", selected, "high")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.fill("#composer textarea", "继续")
-    page.fill("#composer .project-verify input", CODE)
+    unlock_composer(page)
     with page.expect_response(lambda r: "/reply" in r.url and r.request.method == "POST"):
         page.click("#composer .solid")
     assert workers.poll()
@@ -303,7 +302,7 @@ with tempfile.TemporaryDirectory() as tmp:
         HTTPS_PROXY="http://127.0.0.1:1",
     )
     sys.path[:0] = [str(Path("client").resolve()), str(Path("tests").resolve())]
-    from browser_smoke import CODE, loopback
+    from browser_smoke import CODE, choose_model, loopback, unlock_composer
 
     fixture = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     fixture.count = 0

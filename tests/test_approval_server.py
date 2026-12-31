@@ -186,6 +186,23 @@ class ApprovalRelay(AccountFixture):
         self.post(PHONE, self.phone, self.vote, 409)
         self.assertEqual(self.post(AGENT, self.agent, self.poll), {"state": "expired"})
 
+    def test_no_retry_after_live_approval_decision(self):
+        sub = subscription()
+        sub["endpoint"] += "retry"
+        self.post("/api/subscribe", self.phone, sub)
+        self.push.return_value = 503
+        self.post(AGENT, self.agent, dict(self.req, live=True))
+        self.post(PHONE, self.phone, self.vote)
+        with self.package.connect(True) as db:
+            db.execute("UPDATE an_push_jobs SET retry_at=1 WHERE mid=?", (self.req["id"],))
+        self.package.drain_pushes()
+        self.assertEqual(self.push.call_count, 1)
+        log = self.post(PHONE, self.phone, dict(action="push_devices", **sub))
+        self.assertEqual(log["devices"][0]["recent"][0]["status"], "suppressed")
+        self.assertNotIn(self.req["command"], str(log))
+        self.post(AGENT, self.agent, self.close)
+        self.post("/api/unsubscribe", self.phone, {"endpoint": sub["endpoint"]})
+
     def test_fanout_rechecks_pending_request_and_keeps_details_private(self):
         self.post("/api/subscribe", self.phone, subscription())
         self.post(AGENT, self.agent, dict(self.req, live=True, prefix=["printf"]))

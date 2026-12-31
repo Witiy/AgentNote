@@ -97,6 +97,10 @@ def exercise(page):
             )
         if url.path == "/api/version":
             asset = parse_qs(url.query)["web"][0]
+            if asset == "boot.js":
+                return route.fulfill(content_type="text/javascript", body="")
+            if asset == "core.js":
+                asset = "app.js"  # fixture uses the standalone build with math included
             assert asset in ("app.js", "style.css")
             return route.fulfill(path=WEB / asset)
         return route.fulfill(status=204)

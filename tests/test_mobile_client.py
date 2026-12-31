@@ -227,6 +227,89 @@ class MobileTests(unittest.TestCase):
             return 200, {"ok": True}
         return 200, dict(id=payload["id"], status="notice", delivery="silent")
 
+    def test_outbox_retries_only_the_authorized_final_notice(self):
+        self.enable()
+        with patch.object(hook, "api", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                hook.deliver(self.hook, "Stop")
+            with self.assertRaises(TimeoutError):
+                hook.deliver(
+                    dict(self.hook, hook_event_name="PermissionRequest", tool_name="Shell"),
+                    "PermissionRequest",
+                )
+        with common.mobile_db() as db:
+            (entry,) = db.execute("SELECT * FROM notice_outbox").fetchall()
+            self.assertNotIn("do not forward", str(tuple(entry)))
+            self.assertNotIn(self.token, str(tuple(entry)))
+        with patch.object(hook, "api", self.api):
+            hook.retry_notice(self.cfg)
+            hook.retry_notice(self.cfg)
+        self.assertEqual([m.get("action") for m in self.messages], ["policy", None])
+        final = self.messages[-1]
+        self.assertEqual(final["id"], hook.event_id(self.hook, self.token, self.cfg[2]))
+        self.assertEqual(final["full_text"], self.hook["last_assistant_message"])
+        self.assertNotIn("desktop_prompt", final)
+        self.assertNotIn("job_id", final)
+        self.assertNotIn("tool_input", final)
+        self.assertIn(final["session"], common.bindings(self.cfg))
+
+    def test_outbox_drops_old_turn_or_removed_grant(self):
+        self.enable()
+        for mode in ("newer", "removed"):
+            with patch.object(hook, "api", return_value=(503, {})):
+                with self.assertRaises(common.AgentNoteError):
+                    hook.deliver(dict(self.hook, turn_id=str(uuid4())), "Stop")
+            with common.mobile_db() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM notice_outbox").fetchone()[0], 1)
+            with patch.object(hook, "api", self.api):
+                if mode == "newer":
+                    hook.deliver(dict(self.hook, turn_id=self.next), "Stop")
+                else:
+                    self.mobile("disable")
+                self.messages.clear()
+                hook.retry_notice(self.cfg)
+                self.assertFalse(self.messages)
+
+    def test_outbox_expiry_and_generic_fallback(self):
+        with patch.object(hook, "api", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                hook.deliver(self.hook, "Stop")
+        with common.mobile_db() as db:
+            row = db.execute("SELECT * FROM notice_outbox").fetchone()
+            self.assertIsNone(row["answer"])
+            self.assertIsNone(row["thread"])
+            self.assertNotIn(str(self.cwd), str(tuple(row)))
+        with patch.object(hook, "api", self.api):
+            hook.retry_notice(self.cfg)
+        self.assertNotIn("only my answer", str(self.messages))
+        self.enable()
+        with patch.object(hook, "api", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                hook.deliver(self.hook, "Stop")
+        with common.mobile_db() as db:
+            db.execute("UPDATE notice_outbox SET stamp=1")
+        with patch.object(hook, "api", self.api):
+            hook.retry_notice(self.cfg)
+        self.assertEqual(len(self.messages), 1)
+        with common.mobile_db() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM notice_outbox").fetchone())
+
+    def test_outbox_only_transient_and_checks_current_policy(self):
+        self.enable()
+        with patch.object(hook, "api", return_value=(401, {})):
+            with self.assertRaises(common.AgentNoteError):
+                hook.deliver(self.hook, "Stop")
+        with common.mobile_db() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM notice_outbox").fetchone())
+        with patch.object(hook, "api", side_effect=ConnectionError):
+            with self.assertRaises(ConnectionError):
+                hook.deliver(self.hook, "Stop")
+        self.policy["sync"] = False
+        with patch.object(hook, "api", self.api):
+            hook.retry_notice(self.cfg)
+        self.assertNotIn("only my answer", str(self.messages))
+        self.assertFalse(self.messages[-1]["can_reply"])
+
     def test_project_local_privacy_and_limits(self):
         with patch.object(hook, "api", self.api):
             hook.deliver(self.hook, "Stop")

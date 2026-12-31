@@ -86,7 +86,8 @@ def desktop(page, origin, tokens, http):
         can_reply=True,
     )
     page.click("#back")
-    page.wait_for_function("!!navigator.serviceWorker.controller")
+    page.evaluate("async () => {await navigator.serviceWorker.ready;}")
+    assert page.evaluate("!!navigator.serviceWorker.controller")
     worker = page.context.service_workers[0]
     result = worker.evaluate(
         """async id => {
@@ -108,7 +109,7 @@ def desktop(page, origin, tokens, http):
       const wrong = {url:tab.url, focused:false, visibilityState:'visible',
         focus:async()=>{}, postMessage:()=>{throw Error('wrong window')}};
       self.clients.matchAll=async ()=>[{...wrong,url:tab.url+'healthz',focused:true},
-        wrong,{url:tab.url,focused:true,focus:async()=>{},postMessage:m=>tab.postMessage(m)}];
+        wrong,{url:tab.url,focused:true,focus:async()=>{},postMessage:(m,ports)=>tab.postMessage(m,ports)}];
       await emit('notificationclick',{notification});
       let target;
       self.clients.openWindow=async url=>{target=url};

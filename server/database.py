@@ -3,7 +3,10 @@
 import asyncio
 import sqlite3
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager, suppress
+from threading import Lock
+from uuid import uuid4
 
 import prefs
 from admin import DB
@@ -12,6 +15,25 @@ from fastapi import HTTPException
 MAX_AGE = 7 * 86400
 EXTENSIONS = []
 CLEANUPS = []
+
+# A single worker also owns live approvals. Changes are only invalidations:
+# an authorized snapshot is always the source of truth. No event history,
+# plaintext or raw account IDs are exposed in cursors.
+_changes = OrderedDict()
+_change_lock = Lock()
+
+
+def change_cursor(uid, *, advance=False):
+    with _change_lock:
+        if advance or uid not in _changes:
+            _changes[uid] = uuid4().hex
+        _changes.move_to_end(uid)
+        if len(_changes) > 4096:
+            _changes.popitem(last=False)
+        return _changes[uid]
+
+
+WORKERS = []
 
 
 def now():
@@ -65,6 +87,36 @@ CREATE TRIGGER IF NOT EXISTS owner_endpoint_cleanup AFTER DELETE ON subs BEGIN
     DELETE FROM an_endpoints WHERE uid='owner' AND endpoint=OLD.endpoint;
 END;
 INSERT OR IGNORE INTO an_endpoints SELECT endpoint, 'owner', 'owner' FROM subs;
+"""
+
+
+# Map the subscription generation, not the full URL, into the dispatch log.
+# No previews, credentials, operation details or device keys are copied into jobs.
+PUSH_QUEUE = """
+CREATE TABLE IF NOT EXISTS an_push_targets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT UNIQUE NOT NULL);
+INSERT OR IGNORE INTO an_push_targets(endpoint) SELECT endpoint FROM an_endpoints;
+CREATE TABLE IF NOT EXISTS an_push_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, target INTEGER NOT NULL,
+    uid TEXT NOT NULL, mid TEXT NOT NULL, category TEXT NOT NULL,
+    queued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, last_at INTEGER, retry_at INTEGER,
+    status TEXT NOT NULL DEFAULT 'pending', received_at INTEGER, clicked_at INTEGER,
+    UNIQUE(uid,mid,target));
+CREATE INDEX IF NOT EXISTS an_push_due ON an_push_jobs(retry_at) WHERE retry_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS an_push_recent ON an_push_jobs(target,id DESC);
+CREATE TRIGGER IF NOT EXISTS push_target_add AFTER INSERT ON an_endpoints BEGIN
+    INSERT INTO an_push_targets(endpoint) VALUES(NEW.endpoint);
+END;
+CREATE TRIGGER IF NOT EXISTS push_target_drop AFTER DELETE ON an_endpoints BEGIN
+    DELETE FROM an_push_targets WHERE endpoint=OLD.endpoint;
+END;
+CREATE TRIGGER IF NOT EXISTS push_target_cleanup AFTER DELETE ON an_push_targets BEGIN
+    DELETE FROM an_push_jobs WHERE target=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS push_note_cleanup AFTER DELETE ON an_notes BEGIN
+    DELETE FROM an_push_jobs WHERE uid=OLD.uid AND mid=OLD.mid;
+END;
 """
 
 # Each authenticated connection has one immutable UID. TEMP views shadow the
@@ -137,6 +189,9 @@ def connect(write=False, uid=None):
                 ).fetchone():
                     raise HTTPException(401, "设备已解绑或账户已停用。")
             yield db
+        # Only publish after the surrounding transaction committed successfully.
+        if db.total_changes:
+            change_cursor(uid, advance=True)
     finally:
         db.close()
 
@@ -187,14 +242,17 @@ async def lifespan(_):
         db.executescript(ACCOUNTS)
         for fn in EXTENSIONS:
             fn(db)
+        db.executescript(PUSH_QUEUE)
     cleanup()
-    task = asyncio.create_task(periodic())
+    tasks = [asyncio.create_task(fn()) for fn in (periodic, *WORKERS)]
     try:
         yield
     finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 # History is a cache, never a source of executable jobs, inbox notifications

@@ -473,6 +473,12 @@ class Endpoint(Strict):
     endpoint: str = Field(min_length=12, max_length=2048)
 
 
+class PushReceipt(Endpoint):
+    action: Literal["push_receipt"]
+    id: UUID4
+    state: Literal["received", "clicked"]
+
+
 class DevicePush(Endpoint):
     action: Literal["device_push"]
     focus: Flag | None = None
