@@ -13,6 +13,38 @@ class Versions(AccountFixture):
         self.package.release_check.clear()
         self.enterContext(patch.dict(self.package.BRIDGES, clear=True))
 
+    def test_quota_scoped_expiring_strict_and_revocable(self):
+        guest = self.guest()
+        sender = self.pair(guest)
+        t = self.package.now()
+        quota = dict(kind="chatgpt", sampled=t, initial="a", primary=dict(remaining=0))
+        report = dict(source="Work", node="a" * 12, daemon=True, sessions={}, quota=quota)
+
+        def submit(status=200):
+            self.post(AGENT, sender, dict(action="claim", sessions=[], presence=report), status)
+
+        def nodes(phone):
+            return self.c.get("/api/inbox?catalog=1", headers=phone).json()["bridges"]
+
+        submit()
+        self.assertEqual(nodes(guest)[0]["quota"], quota)
+        self.assertEqual(nodes(self.owner), [])
+        for invalid in [
+            dict(email="test@example.org"),
+            dict(initial="abc"),
+            dict(primary=dict(remaining=101)),
+        ]:
+            report["quota"] = dict(quota, **invalid)
+            submit(422)
+        report["quota"] = dict(quota, sampled=t - 160)
+        submit()
+        self.assertNotIn("quota", nodes(guest)[0])
+        report["quota"] = quota
+        submit()
+        del report["quota"]
+        submit()
+        self.assertNotIn("quota", nodes(guest)[0])
+
     def test_catalog_includes_only_own_nodes_and_can_mix_versions(self):
         phone = self.guest()
         sender = self.pair(phone)

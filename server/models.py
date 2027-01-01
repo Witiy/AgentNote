@@ -214,7 +214,26 @@ class CreateModel(Strict):
     efforts: list[Effort] = Field(max_length=8)
 
 
+class QuotaWindow(Strict):
+    remaining: int = Field(strict=True, ge=0, le=100)
+    minutes: int | None = Field(None, strict=True, gt=0, le=525600)
+    reset: int | None = Field(None, strict=True, gt=0, le=9999999999)
+
+
+class CodexQuota(Strict):
+    kind: Literal["chatgpt", "apiKey", "signedOut", "unknown"]
+    sampled: Timestamp
+    initial: Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9]$")] | None = None
+    plan: (
+        Literal["free", "go", "plus", "pro", "prolite", "team", "business", "enterprise", "edu"]
+        | None
+    ) = None
+    primary: QuotaWindow | None = None
+    secondary: QuotaWindow | None = None
+
+
 class Presence(Strict):
+    quota: CodexQuota | None = None
     version: (
         Annotated[str, StringConstraints(pattern=r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$")] | None
     ) = None

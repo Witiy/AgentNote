@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
@@ -375,6 +375,16 @@ def unlock_composer(page, scope="#composer"):
     dialog.locator(".project-verify input").fill(CODE)
     dialog.locator(".verify-apply").click()
     dialog.wait_for(state="hidden")
+
+
+def wait_until(page, expression, *, polling=50, timeout=7000):
+    """Poll a fixed test expression directly, without page-side eval under strict CSP."""
+    deadline = time.monotonic() + timeout / 1000
+    while time.monotonic() < deadline:
+        if page.evaluate(expression):
+            return
+        page.wait_for_timeout(polling)
+    raise AssertionError(f"condition timed out: {expression}")
 
 
 def check_widths(page):
@@ -1283,7 +1293,7 @@ def history_smoke(page, origin, tokens, http):
     complete(job, turns=turns)
     click("查看对话")
     page.wait_for_selector("#cards .source-history")
-    page.wait_for_function("document.querySelectorAll('mfrac').length === 20")
+    expect(page.locator("mfrac")).to_have_count(20, timeout=30000)
     assert page.locator("mfrac").count() == 20
     assert not page.locator("#composer textarea").count()
     page.click("#older")

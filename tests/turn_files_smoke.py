@@ -8,7 +8,7 @@ import sys
 import threading
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_turn_files import files, fixture, m, mobile  # noqa: E402
@@ -97,9 +97,7 @@ def main():
                     page.set_viewport_size({"width": 1440, "height": 900})
                     snap("desktop")
                     page.locator("#appFiles button", has_text="引用到对话").first.click()
-                    page.wait_for_function(
-                        "() => document.querySelectorAll('#composer .file-chip').length===2"
-                    )
+                    expect(page.locator("#composer .file-chip")).to_have_count(2, timeout=30000)
                     if page.locator("#appFiles[open]").count():
                         page.locator('#appFiles [aria-label="关闭文件"]').first.click()
                     assert page.input_value("#composer textarea") == "核对两个文件"
@@ -109,9 +107,14 @@ def main():
                     assert not phone.get("/api/inbox?id=" + mid).json().get("followup")
                     page.locator("dialog.file-review button", has_text="使用当前版本").click()
                     page.click("#composer .solid")
-                    page.wait_for_function(
-                        "() => !document.querySelector('#composer .solid') || !document.querySelector('#composer textarea')?.value"
-                    )
+                    for _ in range(300):
+                        if page.evaluate(
+                            "!document.querySelector('#composer .solid') || !document.querySelector('#composer textarea')?.value"
+                        ):
+                            break
+                        page.wait_for_timeout(100)
+                    else:
+                        raise AssertionError("file message did not leave the composer")
                     q = phone.get("/api/inbox?id=" + mid).json()["followup"]
                     assert (
                         "文件引用" in q["text"]

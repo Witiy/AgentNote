@@ -5698,6 +5698,7 @@ function sessionEntry(row, showPath) {
   return withActions(node, row);
 }
 function drawDirectory() {
+  refreshQuotaRing();
   const query = $('search').value.trim().toLocaleLowerCase();
   const senders = [...bridges.keys()].sort();
   const signature = JSON.stringify([
@@ -7437,6 +7438,7 @@ function clearLogin(announce = true) {
   viewTag = sidebarTag = '';
   idleTicks = failedReads = 0;
   bridges.clear();
+  drawQuotaRing([],0);
   createProjects = [];
   historyProjects = [];
   historyTitles = false;
@@ -7530,6 +7532,7 @@ function applyCatalog(result) {
   lastCatalog = Date.now();
   $('dirOffline').hidden = true;
   bridges = groupBy(Array.isArray(result.bridges) ? result.bridges : [], deviceId);
+  refreshQuotaRing();
   catalog = Array.isArray(result.catalog) ? result.catalog : null;
   // Discard cached copies of removed chats and obsolete history pages.
   for (const [key, cached] of hotPages) {
@@ -10093,6 +10096,8 @@ function clearCode() {
   $('codeResult').replaceChildren();
 }
 function closeExtras() {
+  $('codexQuota').open = false;
+  clearQuota();
   checkSeq++;
   versionSeq++;
   $('versions').open = false;
@@ -10120,6 +10125,150 @@ function deviceRow(title, description) {
 }
 // Read a snapshot on demand. Do not change the open chat, preferences or any
 // approval, and never infer the local project's grants from its notification mode.
+let ringTimer, ringSheet;
+function drawQuotaRing(nodes, current) {
+  clearTimeout(ringTimer);
+  const ring = $('quotaRing');
+  const live = nodes.filter(n => n.online && n.daemon && n.quota?.kind === 'chatgpt' &&
+    n.stamp > current - 45 && n.quota.sampled > current - 150);
+  const choices = live.filter(n => !deviceKey || deviceId(n) === deviceKey)
+    .sort((a,b) => b.quota.sampled - a.quota.sampled || a.node.localeCompare(b.node));
+  const node = choices.find(n => n.quota.primary &&
+    (!n.quota.primary.reset || n.quota.primary.reset > current));
+  const w = node?.quota.primary;
+  if (!w) {
+    ring.hidden = true;
+    $('quotaInitial').textContent = '';
+    $('quotaArc').removeAttribute('stroke-dasharray');
+    ring.removeAttribute('aria-label');
+    ring.removeAttribute('title');
+    ringSheet?.close();
+    return;
+  }
+  ring.classList.toggle('low', w.remaining <= 10);
+  $('quotaInitial').textContent = node.quota.initial?.toUpperCase() || 'C';
+  $('quotaArc').setAttribute('stroke-dasharray', w.remaining + ' 100');
+  ring.setAttribute('aria-label', '查看 Codex 额度，' + quotaPeriod(w.minutes, 'primary') + '剩余 ' + w.remaining + '%');
+  ring.hidden = false;
+  if (ringSheet?.open) {
+    const ordered = [node, ...choices.filter(n => n !== node)];
+    $('ringDetails').replaceChildren(...ordered.map(n => quotaCard(n,current,true,ordered.length > 1)));
+  }
+  const expiry = Math.min(...choices.flatMap(n => [n.stamp + 45, n.quota.sampled + 150,
+    n.quota.primary?.reset, n.quota.secondary?.reset].filter(t => t > current)));
+  ringTimer = setTimeout(refreshQuotaRing, Math.ceil((expiry - current) * 1000) + 10);
+}
+function refreshQuotaRing() {
+  if (navigator.onLine === false || !$('offline').hidden || taskClock === null) return drawQuotaRing([],0);
+  drawQuotaRing([...bridges.values()].flat(), taskClock + performance.now()/1000);
+}
+$('quotaRing').onclick = () => {
+  refreshQuotaRing();
+  if ($('quotaRing').hidden) return;
+  const sheet = ringSheet = controlSheet('Codex 额度', 'ring-sheet');
+  const head = element('div', 'quota-line', '');
+  const close = button('', 'plain', () => sheet.close());
+  close.setAttribute('aria-label', '关闭额度详情');
+  close.append(icon('close'));
+  head.append(element('h3', '', '使用限额'), close);
+  $('quotaRing').setAttribute('aria-expanded', 'true');
+  const details = element('div', '', '');
+  details.id = 'ringDetails';
+  sheet.append(head, details);
+  document.body.append(sheet);
+  sheet.onclose = () => {
+    if (ringSheet === sheet) {
+      ringSheet = null;
+      $('quotaRing').setAttribute('aria-expanded', 'false');
+    }
+    sheet.remove();
+  };
+  openControlSheet(sheet, $('quotaRing'));
+  refreshQuotaRing();
+};
+window.addEventListener('offline', () => drawQuotaRing([],0));
+
+let quotaSeq = 0, quotaTimer;
+function clearQuota() {
+  quotaSeq++;
+  clearTimeout(quotaTimer);
+  $('quotaRows').replaceChildren();
+  $('refreshQuota').disabled = false;
+}
+function quotaPeriod(minutes, key) {
+  if (!minutes) return key === 'primary' ? '主要窗口' : '次要窗口';
+  if (minutes % 1440 === 0) return minutes / 1440 + ' 天';
+  if (minutes % 60 === 0) return minutes / 60 + ' 小时';
+  return minutes + ' 分钟';
+}
+function quotaPlan(q) {
+  return q.plan ? 'ChatGPT ' + q.plan[0].toUpperCase() + q.plan.slice(1) : 'ChatGPT';
+}
+function quotaCard(node, current, compact = false, multiple = false) {
+  const q = node.quota;
+  const card = element('section', 'quota-card', '');
+  card.append(element('h3', '', compact ? node.source + (multiple ? ' · ' + node.node : '') + ' · ' + quotaPlan(q) + (q.initial ? ' · ' + q.initial + '•••' : '') : node.source + ' · ' + node.node));
+  const message = !node.online ? '桥接离线' : !node.daemon ? 'Codex 未运行' :
+    !q ? '暂无上报。请检查电脑端版本及 V 开关。' :
+    q.kind === 'apiKey' ? 'API Key 登录 · 无 ChatGPT 套餐额度' :
+    q.kind === 'signedOut' ? 'Codex 未登录' :
+    q.kind !== 'chatgpt' ? '暂时无法读取账号' : '';
+  if (message) {
+    card.append(element('p', 'note', message));
+    return card;
+  }
+  const title = element('div', 'quota-line', '');
+  if (!compact) {
+    title.append(element('strong', '', quotaPlan(q)), element('span', 'note', q.initial ? q.initial + '•••' : '已登录'));
+    card.append(title);
+  }
+  for (const key of ['primary', 'secondary']) {
+    const w = q[key];
+    if (!w) continue;
+    const label = compact && w.minutes === 10080 ? '每周限额' : quotaPeriod(w.minutes, key) + (compact ? '限额' : '');
+    const row = element('div', 'quota-line', '');
+    const expired = w.reset && w.reset <= current;
+    row.append(element('span', '', label), element('strong', '', expired ? '等待更新' : '剩余 ' + w.remaining + '%'));
+    card.append(row);
+    if (expired) continue;
+    const bar = element('progress', '', '');
+    bar.setAttribute('aria-label', label + '剩余额度');
+    bar.max = 100;
+    bar.value = w.remaining;
+    if (w.remaining <= 10) bar.className = 'low';
+    card.append(bar, element('div', 'note', w.reset ? stamp(w.reset) + ' 重置' : '未提供重置时间'));
+  }
+  if (!q.primary && !q.secondary) card.append(element('p', 'note', '暂时无法读取额度'));
+  card.append(element('div', 'note quota-time', shortTime(q.sampled) + ' 采集'));
+  return card;
+}
+async function showQuota() {
+  clearQuota();
+  const seq = quotaSeq, auth = token, rows = $('quotaRows');
+  const active = () => quotaSeq === seq && token === auth && $('codexQuota').open;
+  $('refreshQuota').disabled = true;
+  rows.textContent = '正在读取…';
+  try {
+    const data = await api('inbox?catalog=1');
+    if (!active()) return;
+    const nodes = data.bridges || [];
+    rows.replaceChildren(...nodes.map(node => quotaCard(node, data.server_now || now())));
+    if (!nodes.length) rows.textContent = '暂无电脑节点，请检查桥接连接。';
+    quotaTimer = setTimeout(() => {
+      if (active()) rows.textContent = '快照已过期，请刷新。';
+    }, 90000);
+  } catch {
+    if (active()) rows.textContent = '读取失败，请检查网络后刷新。';
+  } finally {
+    if (active()) $('refreshQuota').disabled = false;
+  }
+}
+$('codexQuota').ontoggle = () => {
+  if ($('codexQuota').open && token) showQuota();
+  else clearQuota();
+};
+$('refreshQuota').onclick = showQuota;
+
 let versionSeq = 0;
 function versionOrder(a, b) {
   const left = a.split('.').map(Number), right = b.split('.').map(Number);
@@ -10145,9 +10294,9 @@ async function versions(check) {
         'v' + version + (version === data.version ? ' · 与云端一致' : ' · 与云端版本不同');
       rows.append(deviceRow(item.source + ' · ' + item.node, (item.online ? '在线 · ' : '上次上报 · ') + status));
     }
-    if (versionOrder(data.version, '0.11.0') >= 0 &&
-        nodes.some(item => !item.version || versionOrder(item.version,'0.11.0') < 0))
-      rows.append(note('检测到旧版或未报告版本的电脑。请先升级电脑端到 v0.11.0，以免重启时无法连接。'));
+    if (versionOrder(data.version, '0.12.0') >= 0 &&
+        nodes.some(item => !item.version || versionOrder(item.version,'0.12.0') < 0))
+      rows.append(note('检测到旧版或未报告版本的电脑。请先升级电脑端到 v0.12.0，以免重启时无法连接。'));
     const command = (label, cmd) => {
       const row = deviceRow(label, cmd);
       row.append(copyControl(cmd));

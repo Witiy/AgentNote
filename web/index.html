@@ -9,9 +9,9 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <script src="/api/version?web=boot.js&amp;v=0.11.0" data-early async fetchpriority="high"></script>
-    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.11.0" />
-    <script src="/api/version?web=core.js&amp;v=0.11.0" defer></script>
+    <script src="/api/version?web=boot.js&amp;v=0.12.0" data-early async fetchpriority="high"></script>
+    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.12.0" />
+    <script src="/api/version?web=core.js&amp;v=0.12.0" defer></script>
   </head>
   <body>
     <main>
@@ -115,6 +115,15 @@
             </section>
             <p id="dirEmpty" hidden></p>
           </section>
+          <button type="button" id="quotaRing" aria-label="查看 Codex 额度" aria-haspopup="dialog" aria-expanded="false" hidden>
+            <span class="quota-avatar">
+            <svg viewBox="0 0 48 48" aria-hidden="true" fill="none" stroke-width="3.5">
+              <circle cx="24" cy="24" r="21" stroke="var(--line)"/>
+              <circle id="quotaArc" cx="24" cy="24" r="21" pathLength="100" stroke="currentColor" transform="rotate(-90 24 24)"/>
+            </svg>
+              <span id="quotaInitial"></span>
+            </span>
+          </button>
           <p id="dirOffline" role="status" hidden>目录未更新，请刷新重试。</p>
         </div>
         <button id="openDirectory" class="plain" hidden><span data-icon="prev"></span>返回对话</button>
@@ -245,6 +254,14 @@
           <summary><span data-icon="devices"></span>账户与设备</summary>
           <div id="accountData"></div>
           <div id="codeResult" hidden></div>
+        </details>
+        <details class="sheet fold" id="codexQuota">
+          <summary><span data-icon="desktop"></span>Codex 账号与额度</summary>
+          <div id="quotaRows" role="status"></div>
+          <p class="note">电脑端运行 anc manage，按 V 开启。约每分钟采集一次，刷新可查看最新上报。</p>
+          <div class="buttons">
+            <button type="button" id="refreshQuota"><span data-icon="refresh"></span>刷新额度</button>
+          </div>
         </details>
         <details class="sheet fold" id="diagnostics">
           <summary><span data-icon="desktop"></span>连接诊断</summary>

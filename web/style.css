@@ -4789,3 +4789,102 @@ body.fd-beside main:has(#inbox.split) {
 }
 .fd-card input, .fd-details input { border-radius:10px; padding:10px 12px; font-size:16px; border:1px solid var(--line); color:var(--ink); background:var(--subtle); min-height:44px; }
 /* File desk end */
+
+.quota-card {
+  margin: 12px 0;
+  padding: 14px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.quota-card h3 { margin: 0; font-size: 13px; color: var(--muted); }
+.quota-line { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
+.quota-line strong { color: var(--green); }
+.quota-card progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin: 7px 0;
+  border: none;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--line);
+  --fill: var(--green);
+}
+.quota-card progress.low { --fill: var(--danger); }
+.quota-card progress::-webkit-progress-bar { background: var(--line); }
+.quota-card progress::-webkit-progress-value { background: var(--fill); }
+.quota-card progress::-moz-progress-bar { background: var(--fill); }
+.quota-time { text-align: right; }
+
+/* Small account trigger; details stay in the popover. */
+#quotaRing {
+  position: fixed;
+  left: max(14px, env(safe-area-inset-left));
+  bottom: max(14px, env(safe-area-inset-bottom));
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--back);
+  box-shadow: none;
+}
+#quotaRing:active, #quotaRing[aria-expanded=true] { background: var(--raised); }
+.quota-avatar {
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  position: relative;
+  flex: none;
+}
+#quotaRing .quota-avatar svg {
+  position: absolute; width: 42px; height: 42px;
+  color: var(--ink); fill: none; stroke-width: 2.6;
+}
+#quotaInitial {
+  display: grid; place-items: center; width: 32px; height: 32px;
+  font: 600 15px/1 system-ui; background: #ded9fd; color: #413079; border-radius: 50%;
+}
+#quotaRing.low .quota-avatar svg { color: var(--danger); }
+#inbox.split #quotaRing {
+  position: relative; inset: auto; flex: none;
+  margin: 10px 12px max(14px, env(safe-area-inset-bottom));
+  background: var(--raised);
+}
+#inbox.split .collapsed #quotaRing { margin-inline: auto; }
+#inbox.chatting:not(.split) #quotaRing, #inbox:has(#searchBar:not([hidden])) #quotaRing { display: none; }
+#inbox:not(.split,.chatting):has(#quotaRing:not([hidden])) { padding-bottom: calc(68px + env(safe-area-inset-bottom)); }
+.control-sheet.ring-sheet {
+  position: fixed; inset: auto auto calc(75px + max(0px, env(safe-area-inset-bottom) - 12px)) max(12px, env(safe-area-inset-left));
+  width: min(340px, calc(100vw - 24px)); margin: 0;
+  max-height: calc(100dvh - 105px - env(safe-area-inset-bottom));
+  padding: 0 18px 16px;
+  border-radius: 20px; border: 1px solid var(--line);
+  box-shadow: 0 4px 24px #00000012, 0 1px 5px #00000009;
+}
+.ring-sheet::backdrop { background: #00000008; }
+.ring-sheet .quota-line { align-items: center; margin-top: 16px; font-size: 14px; }
+.ring-sheet > .quota-line { margin: 0; padding-block: 6px; border-bottom: 1px solid var(--line); }
+.ring-sheet h3 { margin: 0; font-weight: 600; font-size: 16px; }
+.ring-sheet button.plain { padding: 0; width: 40px; margin-right: -8px; color: var(--muted); }
+.ring-sheet .quota-card { border: 0; border-radius: 0; padding: 0; background: none; margin: 0; }
+.ring-sheet .quota-card + .quota-card { border-top: 1px solid var(--line); margin-top: 16px; }
+.ring-sheet .quota-card h3 { font-size: 13px; font-weight: 400; margin-top: 13px; }
+.ring-sheet .quota-card .quota-line strong { font-weight: 550; color: var(--ink); }
+.ring-sheet .quota-card progress { height: 5px; --fill: var(--ink); margin: 8px 0 4px; }
+.ring-sheet .quota-card progress.low { --fill: var(--danger); }
+.ring-sheet .quota-card .note { font-size: 12px; margin: 0; }
+.ring-sheet .quota-card .quota-time { display: none; }
+@media (min-width: 740px) and (min-height: 500px) {
+  .control-sheet.ring-sheet { left: var(--panel-x, 12px); }
+}

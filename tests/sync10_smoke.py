@@ -8,7 +8,7 @@ from uuid import uuid4
 from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from browser_smoke import loopback, post_api  # noqa:E402
+from browser_smoke import loopback, post_api, wait_until  # noqa:E402
 
 
 def check(page, origin, tokens, http):
@@ -52,7 +52,7 @@ def check(page, origin, tokens, http):
     other.set_default_timeout(7000)
     other.goto(origin)
     other.wait_for_selector("#recentRows .session-row")
-    other.wait_for_function("!!liveWatch")
+    wait_until(other, "!!liveWatch")
     assert len([u for u in requests if "?watch=" in u]) == 1, requests
     message("另一份报告", "b")
     for tab in (page, other):
@@ -87,9 +87,7 @@ def check(page, origin, tokens, http):
     page.click("#settings")
     page.click("#logout")
     page.wait_for_selector("#token")
-    page.wait_for_function(
-        "async () => (await shelfTransaction('readonly',store=>store.count()))===0"
-    )
+    wait_until(page, "async () => (await shelfTransaction('readonly',store=>store.count()))===0")
     assert not errors, errors
 
 

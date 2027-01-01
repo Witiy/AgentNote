@@ -61,6 +61,161 @@ class ManageTests(unittest.TestCase):
         self.assertNotIn(self.cfg[1], text)
         return text
 
+    def test_runtime_status_checks_only_saved_permissions(self):
+        old = manage.preset_values(1, manage.permission_settings(None))
+        self.assertEqual(manage.local_bridge_status(), "未运行")
+        self.assertEqual(manage.local_hook_status(old), "未注册")
+        manage.HOOKS.parent.mkdir(exist_ok=True, parents=True)
+        entries = {"Stop": [manage.group("Stop")]}
+        manage.HOOKS.write_bytes(manage.encode({"hooks": entries}))
+        self.assertEqual(manage.local_hook_status(old), "缺配置")
+        entries.update({e: [manage.group(e)] for e in manage.PROMPT_EVENTS})
+        manage.HOOKS.write_bytes(manage.encode({"hooks": entries}))
+        self.assertEqual(manage.local_hook_status(old), "已注册")
+        with patch.object(
+            manage, "api", return_value=(200, {"version": manage.CLIENT_VERSION})
+        ) as api:
+            self.assertEqual(manage.service_status(self.cfg[0]), "可访问")
+            api.assert_called_once_with(self.cfg[0], "/api/version")
+            api.side_effect = TimeoutError()
+            self.assertEqual(manage.service_status(self.cfg[0]), "未连接")
+        with patch.object(manage, "daemon", side_effect=manage.DaemonOffline("offline")):
+            self.assertEqual(manage.local_codex_status(), "未运行")
+
+    def test_status_bar_width_and_warnings(self):
+        old = manage.permission_settings(None)
+        status = ("运行中", "已连接", "缺配置", "未连接")
+        frame = manage.grouped_frame(
+            self.cfg, "test", "/demo", old, old, "preset", "", 68, False, "关闭", False, status
+        )
+        self.assertEqual(len(frame), 22)
+        self.assertIn("按 U 复查", frame[-4])
+        self.assertIn("! Hook 缺配置", frame[2])
+        self.assertIn("× 服务器 未连接", frame[2])
+        self.assertLess(sum(1 if c.isascii() else 2 for c in frame[2]), 68)
+        self.assertIn("\033[31m", manage.status_line(status, 76, True))
+
+    def test_grouped_draft_and_presets(self):
+        old = manage.permission_settings(None)
+        old.update(sync=True, media=True)
+        for i in range(3):
+            draft = manage.preset_values(i, old)
+            self.assertEqual(manage.matched_preset(draft), i)
+            self.assertTrue(draft["media"])
+            self.assertFalse(draft["prefix"])
+            self.assertEqual(draft["interrupt"], i == 2)
+            self.assertEqual(draft["create"], [None, "readonly", "workspace"][i])
+        self.assertFalse(old["reply"])
+        manage.toggle_menu_item("0", old, draft)
+        self.assertIsNone(manage.matched_preset(draft))
+        self.assertEqual(manage.home_values(draft, "关闭", False)[3], "自定义")
+        before = draft.copy()
+        self.assertTrue(manage.cycle_home("sessions", old, draft))
+        self.assertEqual(before, draft)
+        self.assertEqual(draft["create"], "workspace")
+        self.assertIsNone(draft["resume"])
+        self.assertTrue(manage.rotates_binding(old, draft))
+
+    def test_keyboard_navigation_and_color(self):
+        old = manage.permission_settings(None)
+        old.update(sync=True, reply=True)
+        new = old.copy()
+        with (
+            patch.object(os, "isatty", return_value=True),
+            patch.object(sys, "stdout", encoding="utf-8"),
+            patch.object(sys.stdin, "fileno", return_value=0),
+            patch.object(
+                manage.shutil, "get_terminal_size", return_value=os.terminal_size((80, 24))
+            ),
+            patch.object(manage.termios, "tcgetattr", return_value=[]),
+            patch.object(manage.termios, "tcsetattr") as restore,
+            patch.object(manage.tty, "setcbreak"),
+            patch.object(manage, "menu_key", side_effect=["right", "down", " ", "left", "q"]),
+            patch.dict(os.environ, TERM="xterm-256color"),
+        ):
+            action, focus = manage.menu_action(self.cfg, "test", str(self.cwd), old, new, "1")
+        self.assertEqual((action, focus), ("q", "1"))
+        self.assertTrue(new["steer"])
+        self.assertFalse(old["steer"])
+        restore.assert_called_once()
+        for color in (True, False):
+            text = "\n".join(
+                manage.menu_frame(self.cfg, "test", "/demo", old, new, "5", "", 80, color)
+            )
+            self.assertIn("❯ [5]", text)
+            self.assertIn("1 项未保存", text)
+            self.assertEqual("\033[32m" in text, color)
+            self.assertEqual("\033[33m" in text, color)
+
+    def test_menu_and_separate_node_consent(self):
+        path = manage.quota_file(self.cfg)
+        self.assertFalse(path.exists())
+        text = self.cli("1", "?", "v", "", "q")
+        self.assertIn("1 项未保存", text)
+        self.assertIn("权限与审批", text)
+        self.assertFalse(path.exists())
+        self.cli("v", "y", "q")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with patch.object(manage, "node_label", return_value="b" * 12):
+            self.assertFalse(manage.quota_file(self.cfg).exists())
+        self.cli("v", "y", "q")
+        self.assertFalse(path.exists())
+        self.cli("14", "s", "SAVE", "q")
+        with patch.object(manage, "file_command") as command:
+            self.cli("g", "", "q")
+            command.assert_called_once()
+        self.assertIsNone(self.row()["access"])
+
+    def test_quota_whitelist_and_compatibility(self):
+        from unittest.mock import Mock
+
+        agent = Mock()
+        account = dict(type="chatgpt", email="alice@example.org", planType="pro", token="secret")
+        limits = dict(
+            primary=dict(usedPercent=100, windowDurationMins=300, resetsAt=123),
+            secondary=dict(usedPercent=-1),
+            credits=dict(balance="100"),
+        )
+        agent.call.side_effect = [
+            dict(account=account),
+            dict(rateLimitsByLimitId={"codex": limits}),
+        ]
+        result = manage.codex_quota(agent)
+        self.assertEqual(
+            result,
+            dict(
+                kind="chatgpt",
+                initial="a",
+                plan="pro",
+                primary=dict(remaining=0, minutes=300, reset=123),
+            ),
+        )
+        agent.call.side_effect = [
+            dict(account=None),
+            dict(account=dict(type="apiKey")),
+            dict(account=account),
+            OSError(),
+        ]
+        self.assertEqual(manage.codex_quota(agent), {"kind": "signedOut"})
+        self.assertEqual(manage.codex_quota(agent), {"kind": "apiKey"})
+        self.assertNotIn("primary", manage.codex_quota(agent))
+        worker = manage.BridgeWorkers(self.cfg, advertise=True)
+        info = dict(bridge_presence=True)
+        with (
+            patch.object(manage, "api", return_value=(200, info)),
+            patch.object(manage, "bridge_presence", side_effect=lambda *_: dict(daemon=True)),
+            patch.object(manage, "QuotaReader") as reader,
+        ):
+            self.assertNotIn("quota", worker.presence(1, True))
+            self.cli("v", "y", "q")
+            self.assertNotIn("quota", worker.presence(20, True))
+            reader.assert_not_called()
+            info["supports_quota"] = True
+            reader.return_value.poll.return_value = result
+            self.assertEqual(worker.presence(350, {})["quota"], result)
+            self.cli("v", "y", "q")
+            self.assertNotIn("quota", worker.presence(370, True))
+
     def test_tty_cancel_reset_and_dependency_guards(self):
         with patch.object(sys.stdout, "isatty", return_value=False):
             with self.assertRaisesRegex(common.AgentNoteError, "交互终端"):

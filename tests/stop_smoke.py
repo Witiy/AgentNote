@@ -4,7 +4,7 @@ import hmac
 import json
 from uuid import uuid4
 
-from browser_smoke import CODE, INHERIT, check_widths, post_api
+from browser_smoke import CODE, INHERIT, check_widths, post_api, wait_until
 
 
 def stop_loopback(page, origin, tokens, http):
@@ -121,6 +121,6 @@ def stop_loopback(page, origin, tokens, http):
     with page.expect_response(url):
         pending[0].continue_()
     page.unroute(url)
-    page.wait_for_function("document.querySelector('#clock').textContent.includes('更新')")
+    wait_until(page, "document.querySelector('#clock').textContent.includes('更新')")
     assert "已停止" in page.inner_text("#taskBoard")
     print("PASS remote stop, cancellation, verification, stale turn, signed request and receipt")

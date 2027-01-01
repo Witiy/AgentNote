@@ -1,4 +1,4 @@
-"""AgentNote v0.11. All inbox and conversation operations use authenticated account scope.
+"""AgentNote v0.12. All inbox and conversation operations use authenticated account scope.
 
 The existing HTTPS gateway accepts a narrow list of paths. Actions share those paths
 and their original phone/agent role boundaries, including on migrated installations.
@@ -616,6 +616,7 @@ def version(
                 "supports_interrupt": True,
                 "supports_bridge_version": True,
                 "supports_followup_models": True,
+                "supports_quota": True,
             }
             if bridge
             else {}
@@ -2427,6 +2428,11 @@ def report_bridge(actor, report, t):
             source=actor.name or report.source,
             **({"version": report.version} if report.version else {}),
             node=report.node,
+            **(
+                {"quota": report.quota.model_dump(exclude_none=True)}
+                if report.quota and report.daemon
+                else {}
+            ),
             daemon=report.daemon,
             models=[m.model_dump() for m in report.models],
             sessions=report.sessions,
@@ -2470,6 +2476,8 @@ def bridge_status(db, uid, t, cfg, entries, *, chat):
             {key: value for key, value in states.items() if key in identifiers} if online else {}
         )
         record = dict(report, online=online, sessions=sessions)
+        if chat or not online or not t - 150 < record.get("quota", {}).get("sampled", 0) <= t + 30:
+            record.pop("quota", None)
         # Limit the advertised catalog to the active, reply-enabled chat. A
         # directory poll and a stale or unrelated binding never expose models.
         if not (

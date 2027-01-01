@@ -8,7 +8,7 @@ from uuid import uuid4
 from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from browser_smoke import CODE, NOW, SECONDS, loopback, post_api  # noqa: E402
+from browser_smoke import CODE, NOW, SECONDS, loopback, post_api, wait_until  # noqa: E402
 
 
 def performance(page, origin, tokens, http):
@@ -45,7 +45,7 @@ def performance(page, origin, tokens, http):
     page.check("#remember")
     page.click("#loginSubmit")
     page.wait_for_selector("#recentRows .session-row")
-    page.wait_for_function("liveWatch?.fallback", polling=20)
+    wait_until(page, "liveWatch?.fallback", polling=20)
     inbox = []
     page.on(
         "request", lambda req: inbox.append(req.url) if "/api/inbox?catalog" in req.url else None

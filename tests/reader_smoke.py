@@ -463,7 +463,13 @@ def test_reader(page, case, plot, pdf, output, graph=FLOW, *, restricted=False, 
     phone.post("/api/preferences", json={"action": "mobile", "sync": False}).raise_for_status()
     # Apply the permission change before requesting the attachment.
     page.evaluate("sync()")
-    page.wait_for_function("items.length > 0 && items.every(i => !i.can_reply)")
+    # Poll without page-side eval, which strict CSP forbids.
+    for _ in range(300):
+        if page.evaluate("items.length > 0 && items.every(i => !i.can_reply)"):
+            break
+        page.wait_for_timeout(100)
+    else:
+        raise AssertionError("reply permissions did not update")
     image = page.locator(".attachment").first
     with page.expect_response(
         lambda r: (

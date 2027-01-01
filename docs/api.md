@@ -1,6 +1,18 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.11.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.12.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+
+### v0.12.0 可选的 Codex 额度摘要
+
+`GET /api/version?bridge=1` 声明 `supports_quota=true` 时，已获本机许可的 Bridge 可在 `claim.presence` 中携带 `quota`。旧服务省略整个字段。后续不带摘要的上报替换该节点的旧记录。
+
+| 字段 | 内容 |
+| --- | --- |
+| `kind`、`sampled` | `chatgpt`、`apiKey`、`signedOut` 或 `unknown`，采样 Unix 秒 |
+| `initial`、`plan` | 可选单个 ASCII 字母或数字及受限套餐枚举 |
+| `primary`、`secondary` | 可选窗口，`remaining` 是 0 至 100 的整数，可附正整数 `minutes` 和 Unix 秒 `reset` |
+
+只在已鉴权的 `GET /api/inbox?catalog=1` 的 `bridges[]` 返回符合条件的记录。设备需有效、节点在线且 daemon 可用。采样达到 150 秒或超前超过 30 秒时隐藏。对话响应不含该字段。窗口缺失表示未知，不能按零处理。
 
 ### v0.11.0 项目文件端到端加密通道
 

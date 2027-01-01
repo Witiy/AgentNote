@@ -11,14 +11,18 @@ import json
 import os
 import re
 import secrets
+import select
 import shlex
+import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
+import tty
 import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -123,7 +127,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.11.0"
+CLIENT_VERSION = "0.12.0"
 
 
 def compatible_service(number, minimum=2):
@@ -132,7 +136,7 @@ def compatible_service(number, minimum=2):
         return False
     if number == "0.2":
         return minimum <= 2
-    match = re.fullmatch(r"0\.([3-9]|10|11)\.(?:0|[1-9][0-9]{0,5})", number)
+    match = re.fullmatch(r"0\.([3-9]|10|11|12)\.(?:0|[1-9][0-9]{0,5})", number)
     return bool(match and int(match[1]) >= minimum)
 
 
@@ -153,14 +157,14 @@ def configure(pair=False):
     version = data.get("version")
     require(
         code == 200 and compatible_service(version),
-        f"需要兼容的 AgentNote 服务（0.2 至 0.11.x），HTTP {code}。",
+        f"需要兼容的 AgentNote 服务（0.2 至 0.12.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
             require(
                 compatible_service(version, 4),
-                "配对需要 0.4.x 至 0.11.x 服务。",
+                "配对需要 0.4.x 至 0.12.x 服务。",
             )
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
@@ -674,11 +678,11 @@ def toggle_permission(settings, field):
     if field == "sync" and settings["sync"]:
         settings.update(permission_settings(None))
     elif field != "sync" and not settings["sync"]:
-        print("请先用 1 开启同步全文。")
+        return "请先用 1 开启同步全文。"
     elif field in ("steer", "inherit", "create", "resume", "approval") and not settings["reply"]:
-        print("请先用 4 开启手机追问。")
+        return "请先用 4 开启手机追问。"
     elif field == "approval" and not settings["inherit"]:
-        print("手机审批需要先用 6 明确开启继承电脑权限。")
+        return "手机审批需要先用 6 明确开启继承电脑权限。"
     elif field == "reply" and settings["reply"]:
         settings.update(
             reply=False,
@@ -720,7 +724,9 @@ def review_permissions(cfg, name, cwd, old, new, rotate):
                 f"  {title}  {permission_label(field, old[field])} → {permission_label(field, new[field])}"
             )
     if rotate or not new["sync"]:
-        print("旧绑定、验证码和附件引用将失效。请等待进行中的任务结束后再操作。")
+        print(
+            "旧绑定、验证码和附件引用将失效。加密文件授权和配对将清除。请等待进行中的任务结束后再操作。"
+        )
     if old["prefix"] and not new["prefix"]:
         print("撤销前缀授权不会删除 Codex 已保存的用户级规则。")
     if not new["sync"]:
@@ -855,6 +861,10 @@ def write_permissions(db, profile, cwd, name, row, old, new, rotate):
             db.execute(f"INSERT INTO {field}_grants VALUES(?,?)", (scope, uuid4().hex))
 
 
+def rotates_binding(old, new):
+    return old["sync"] and (new["inherit"] != old["inherit"] or (old["reply"] and not new["reply"]))
+
+
 def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
     old = permission_settings(row)
     if new == old:
@@ -880,9 +890,7 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
         not new["prefix"] or (old["approval"] and new["approval"]),
         "永久命令前缀需要先开启并保存 A 手机审批。",
     )
-    rotate = old["sync"] and (
-        new["inherit"] != old["inherit"] or (old["reply"] and not new["reply"])
-    )
+    rotate = rotates_binding(old, new)
     if revoke_create:
         require(new == dict(old, create=None), "仅允许撤销新建对话。")
     else:
@@ -942,6 +950,606 @@ def select_project(profile, home):
     return None
 
 
+def quota_file(cfg):
+    return config_file().with_name(f"quota-{profile_id(cfg)}-{node_label()}")
+
+
+MENU_GROUPS = (("内容同步", "12378"), ("对话操作", "4590"), ("权限与审批", "6afx"))
+MENU_KEYS = "".join(keys for _, keys in MENU_GROUPS)
+MENU_FIELDS = dict(zip("1234567890afx", PERMISSIONS, strict=True))
+MENU_HINTS = {
+    "1": "同步最终回答。关闭会一并撤销本项目的其他权限。",
+    "2": "将电脑端输入的提问同步到手机。",
+    "3": "在手机上查看本轮进度和工具活动。",
+    "7": "允许手机按需查询该项目的历史对话。",
+    "8": "旧版附件通道。使用加密文件请按 G。",
+    "4": "在手机上继续电脑端的原对话。",
+    "5": "任务运行时，可从手机补充指令。需开启手机追问。",
+    "9": "切换新对话权限。项目写入需开启继承电脑权限。",
+    "0": "允许在当前节点恢复原会话。需开启手机追问。",
+    "6": "手机操作可继承电脑权限，可能超出项目目录。",
+    "a": "仅审批单次请求。需开启 4 和 6 并信任审批 Hook。",
+    "f": "需先保存 A。永久命令规则可能影响其他项目。",
+    "x": "仅停止指定回合。独立后台任务可能继续运行。",
+}
+
+
+def menu_text(text, limit):
+    result = ""
+    for char in text:
+        if not char.isprintable():
+            char = "?"
+        limit -= 1 if char.isascii() else 2
+        if limit < 0:
+            return result + "…"
+        result += char
+    return result
+
+
+PRESETS = ("仅接收通知", "日常使用", "完整交互")
+HOME_SECTIONS = (
+    ("快速配置", ("preset",)),
+    ("消息与对话", ("messages", "chat", "sessions", "history")),
+    ("远程控制", ("inherit", "approval", "interrupt")),
+    ("文件与设备", ("files", "quota")),
+    ("更多", ("advanced",)),
+)
+HOME_KEYS = tuple(key for _, keys in HOME_SECTIONS for key in keys)
+HOME_LABELS = (
+    "一键预设",
+    "消息同步",
+    "手机对话",
+    "会话管理",
+    "历史记录",
+    "执行权限",
+    "手机审批",
+    "手机停止任务",
+    "加密文件管理",
+    "Codex 账号与额度",
+    "高级设置",
+)
+HOME_TIPS = (
+    "选择预设后先预览，按 S 核对变更并确认保存。",
+    "切换仅回答、回答与进展、全部同步。关闭同步请到高级设置。",
+    "同时控制追问和运行时追加。关闭时撤销依赖追问的权限。",
+    "同时设置新建和恢复会话。分开授权请进入高级设置。",
+    MENU_HINTS["7"],
+    MENU_HINTS["6"],
+    "切换单次审批。永久命令前缀需在高级设置中单独授权。",
+    MENU_HINTS["x"],
+    "单独管理加密目录、上传和设备配对。旧附件在高级设置中。",
+    "本机所有项目共用此开关。更改前单独确认。",
+    "逐项调整 13 项权限，保留当前草稿。",
+)
+
+
+def preset_values(index, current):
+    draft = permission_settings(None)
+    draft.update(sync=True, media=current["media"])
+    if index:
+        draft.update(
+            prompt=True,
+            progress=True,
+            reply=True,
+            steer=True,
+            history=True,
+            create="readonly",
+            resume="readonly",
+        )
+    if index == 2:
+        draft.update(
+            inherit=True, approval=True, interrupt=True, create="workspace", resume="workspace"
+        )
+    return draft
+
+
+def matched_preset(current):
+    return next((i for i in range(3) if current == preset_values(i, current)), None)
+
+
+def home_values(new, files, quota):
+    selected = matched_preset(new)
+    messages = {(False, False): "仅回答", (False, True): "回答与进展", (True, True): "全部同步"}
+    return [
+        PRESETS[selected] if selected is not None else "自定义",
+        messages.get((new["prompt"], new["progress"]), "自定义") if new["sync"] else "关闭",
+        "追问与追加" if new["steer"] else "仅追问" if new["reply"] else "关闭",
+        CREATE_LABELS[new["create"]] if new["create"] == new["resume"] else "自定义",
+        permission_label("history", new["history"]),
+        "继承电脑" if new["inherit"] else "只读" if new["reply"] else "未启用",
+        "含永久前缀" if new["prefix"] else "单次审批" if new["approval"] else "关闭",
+        permission_label("interrupt", new["interrupt"]),
+        files,
+        "开启" if quota else "关闭",
+        "13 项权限",
+    ]
+
+
+def cycle_home(focus, old, new):
+    if focus == "messages":
+        if not new["sync"]:
+            new["sync"] = True
+        else:
+            modes = {(False, False): (False, True), (False, True): (True, True)}
+            new["prompt"], new["progress"] = modes.get(
+                (new["prompt"], new["progress"]), (False, False)
+            )
+    elif focus == "chat":
+        if new["reply"] and not new["steer"]:
+            return toggle_menu_item("5", old, new)
+        error = toggle_menu_item("4", old, new)
+        if not error and new["reply"]:
+            new["steer"] = True
+        return error
+    elif focus == "sessions":
+        if new["create"] != new["resume"]:
+            return "新建与恢复权限不同，请在高级设置中分别调整。"
+        error = toggle_menu_item("9", old, new)
+        if not error:
+            new["resume"] = new["create"]
+        return error
+    else:
+        return toggle_menu_item(
+            {"history": "7", "inherit": "6", "approval": "a", "interrupt": "x"}[focus], old, new
+        )
+
+
+def menu_color(text, code, color):
+    return f"\033[{code}m{text}\033[0m" if color else text
+
+
+def hook_registered(entries, event):
+    if not isinstance(entries.get(event), list):
+        return False
+    expected = group(event)["hooks"][0]["command"]
+    return any(
+        isinstance(h, dict) and h.get("command") == expected
+        for item in entries[event]
+        if isinstance(item, dict) and isinstance(item.get("hooks"), list)
+        for h in item["hooks"]
+    )
+
+
+def local_bridge_status():
+    state = bridge_state()
+    if state is None:
+        return "未运行"
+    if not state:
+        return "待核对"
+    if (
+        state.get("ticket")
+        and read(config_file().with_name("bridge.stop")) == state["ticket"].encode()
+    ):
+        return "退出中"
+    return "运行中" if state.get("version") == CLIENT_VERSION else "旧版本"
+
+
+def local_hook_status(saved):
+    entries = parse(read(HOOKS))["hooks"]
+    if not hook_registered(entries, "Stop"):
+        return "未注册"
+    if any(saved[k] for k in ("prompt", "progress", "interrupt")) and not all(
+        hook_registered(entries, e) for e in PROMPT_EVENTS
+    ):
+        return "缺配置"
+    return "已注册"
+
+
+def local_codex_status():
+    try:
+        with daemon() as conn:
+            LocalCodex(conn, None).initialize()
+        return "已连接"
+    except DaemonOffline:
+        return "未运行"
+
+
+def service_status(url):
+    try:
+        code, data = api(url, "/api/version")
+    except (OSError, http.client.HTTPException):
+        return "未连接"
+    if code != 200 or not isinstance(data.get("version"), str):
+        return "无响应"
+    return "可访问" if compatible_service(data["version"]) else "不兼容"
+
+
+class MenuStatus:
+    """Read-only probes use saved grants. Only the UI thread writes to the terminal."""
+
+    def __init__(self, cfg, saved):
+        self.probes = (
+            local_bridge_status,
+            local_codex_status,
+            lambda: local_hook_status(saved),
+            lambda: service_status(cfg[0]),
+        )
+        self.results = ["检查中"] * 4
+        self.workers = {}
+        self.refresh_at = 0
+
+    def probe(self, index):
+        try:
+            result = self.probes[index]()
+        except (TypeError, AttributeError, *BRIDGE_ERRORS):
+            result = "待核对"
+        self.results[index] = result
+
+    def refresh(self, force=False):
+        now = time.monotonic()
+        if now >= self.refresh_at or (force and now >= self.refresh_at - 29):
+            self.refresh_at = now + 30
+            for i in range(4):
+                if i in self.workers and self.workers[i].is_alive():
+                    continue
+                self.results[i] = "检查中"
+                self.workers[i] = threading.Thread(target=self.probe, args=(i,), daemon=True)
+                self.workers[i].start()
+        return tuple(self.results)
+
+    def wait(self, fd, shown):
+        while tuple(self.results) == shown and time.monotonic() < self.refresh_at:
+            timeout = 0.12 if "检查中" in shown else max(0, self.refresh_at - time.monotonic())
+            if select.select([fd], [], [], timeout)[0]:
+                return True
+        return False
+
+
+def status_line(values, width, color):
+    cells = []
+    for title, value in zip(("Bridge", "Codex", "Hook", "服务器"), values, strict=True):
+        code = (
+            "32"
+            if value in ("运行中", "已连接", "已注册", "可访问")
+            else "90"
+            if value == "检查中"
+            else "31"
+            if value in ("未连接", "无响应", "不兼容")
+            else "33"
+        )
+        mark = {"32": "●", "90": "○", "31": "×", "33": "!"}[code]
+        cells.append(menu_color(mark + " " + title + " " + value, code, color))
+    return "  " + (" " * min(5, (width - 63) // 3)).join(cells)
+
+
+def grouped_frame(
+    cfg, name, cwd, old, new, focus, message, width, color, files, quota, status=None
+):
+    def paint(text, code):
+        return menu_color(text, code, color)
+
+    def section(title):
+        return paint("  ── " + title + " " + "─" * (width - 10 - len(title) * 2), "90")
+
+    preset = isinstance(focus, int)
+    count = sum(old[k] != new[k] for k in old)
+    badge = paint(f"● {count} 项未保存", "1;33") if count else paint("已保存", "90")
+    lines = [
+        paint("  AgentNote", "1;36")
+        + "  /  "
+        + ("一键预设" if preset else "项目设置")
+        + "    "
+        + badge,
+        paint("  " + menu_text(f"{cfg[2]} / {name}   {cwd}", width - 5), "90"),
+    ]
+    if preset:
+        selected = matched_preset(new)
+        lines.extend(["", section("选择配置")])
+        for i, description in enumerate(
+            (
+                "只同步最终回答，关闭远程操作。",
+                "同步提问与进展，可追问、追加、查历史。会话只读。",
+                "允许项目写入、继承电脑权限、单次审批和停止任务。",
+            )
+        ):
+            label = ("❯ " if i == focus else "  ") + f"[{i + 1}]  " + PRESETS[i]
+            if i == 1:
+                label += "  ·  推荐"
+            lines.extend(
+                [
+                    paint(label, "1;36" if i == focus else "1")
+                    + (paint("    ● 当前", "32") if selected == i else ""),
+                    paint("       " + description, "90"),
+                    "",
+                ]
+            )
+        draft = preset_values(focus, new)
+        delta = sum(draft[k] != new[k] for k in new)
+        lines += [
+            section("应用预览"),
+            paint(
+                f"  {delta} 项权限将变化" if delta else "  与当前配置一致", "33" if delta else "32"
+            ),
+        ]
+        changes = []
+        for field, label in PERMISSIONS.items():
+            if draft[field] != new[field]:
+                short = {
+                    "approval": "单次审批",
+                    "prefix": "永久前缀",
+                    "interrupt": "停止任务",
+                    "inherit": "继承权限",
+                }.get(field, label)
+                changes.append(f"{short} → {permission_label(field, draft[field])}")
+        if not changes:
+            changes.append("无需修改")
+        if len(changes) > 6:
+            changes = changes[:5] + [f"另有 {delta - 5} 项，按 S 查看全部"]
+        for i in range(0, 6, 2):
+            pair = changes[i : i + 2]
+            left = pair[0] if pair else ""
+            lines.append(
+                "  "
+                + left
+                + " " * (31 - sum(1 if c.isascii() else 2 for c in left))
+                + (pair[1] if len(pair) == 2 else "")
+            )
+        lines += [
+            paint(
+                "  更换项目绑定会清除加密文件授权和配对，需重新配置。"
+                if files != "关闭" and rotates_binding(old, draft)
+                else "  文件和额度单独配置。预设不授予永久前缀。",
+                "33" if files != "关闭" and rotates_binding(old, draft) else "90",
+            ),
+            paint(
+                "  将关闭已有的永久前缀授权。"
+                if new["prefix"]
+                else "  应用只更新草稿，保存时仍需确认。",
+                "33" if new["prefix"] else "36",
+            ),
+            "",
+            "  ↑↓ 选择    Enter 应用到草稿    Esc 返回",
+        ]
+        return lines
+    lines.append(status_line(status or ("检查中",) * 4, width, color))
+    values = home_values(new, files, quota)
+    original = home_values(old, files, quota)
+    for title, keys in HOME_SECTIONS:
+        if title != "更多":
+            lines.append(section(title))
+        for key in keys:
+            index = HOME_KEYS.index(key)
+            label = HOME_LABELS[index]
+            value = values[index]
+            active = focus == key
+            link = key in ("advanced", "preset", "files", "quota")
+            text = ("❯ " if active else "  ") + label
+            pad = width - 30 - sum(1 if c.isascii() else 2 for c in label)
+            muted = value in ("关闭", "未启用") or key == "advanced"
+            state = ("  " if key == "advanced" else "○ " if muted else "● ") + value
+            row = paint(text + " " * pad, "1;36" if active else "0") + paint(
+                state, "90" if muted else "32"
+            )
+            if link:
+                row += paint("  ›", "36")
+            if value != original[index]:
+                row += paint("  *", "33")
+            lines.append(row)
+    hints = []
+    if status:
+        if status[0] not in ("运行中", "检查中"):
+            hints.append("按 D 检查桥接")
+        if status[1] not in ("已连接", "检查中"):
+            hints.append("检查 Codex 服务")
+        if status[2] not in ("已注册", "检查中"):
+            hints.append("按 D 查看缺少的 Hook")
+        if status[3] not in ("可访问", "检查中"):
+            hints.append("核对服务版本" if status[3] == "不兼容" else "检查网络和服务器地址")
+    if len(hints) > 2:
+        hints = ["按 D 检查本机配置", "核对 Codex 服务和网络连接"]
+    lines += [
+        paint("  " + " · ".join(hints) + " · 按 U 复查", "33") if hints else "",
+        paint(
+            "  " + menu_text(message or HOME_TIPS[HOME_KEYS.index(focus)], width - 5),
+            "33" if message else "36",
+        ),
+        paint("  U 刷新   D 诊断   P 预设   H 高级   T 项目   K 验证码   ? 帮助", "90"),
+        paint("  ↑↓ 选择   Enter 进入   Space 切换   S 保存   R 重置   Q 退出", "1"),
+    ]
+    return lines
+
+
+def menu_frame(cfg, name, cwd, old, new, focus, message, width, color):
+    def paint(text, code):
+        return f"\033[{code}m{text}\033[0m" if color else text
+
+    changed = sum(old[k] != new[k] for k in old)
+    badge = paint(f"● {changed} 项未保存", "1;33") if changed else paint("已保存", "90")
+    lines = [
+        paint("  AgentNote", "1;36") + "  /  高级设置    " + badge,
+        paint("  " + menu_text(f"{cfg[2]} / {name}   {cwd}", width - 5), "90"),
+    ]
+    for title, keys in MENU_GROUPS:
+        lines.append(paint("  ── " + title + " " + "─" * (width - 10 - len(title) * 2), "90"))
+        for key in keys:
+            field = MENU_FIELDS[key]
+            value = new[field]
+            label = "手机单次审批" if field == "approval" else PERMISSIONS[field]
+            state = ("● " if value else "○ ") + permission_label(field, value)
+            edited = value != old[field]
+            active = key == focus
+            lead = "❯ " if active else "  "
+            title = lead + "[" + key.upper() + "]  " + label
+            # Leave room for the longest state even on an 80-column SSH terminal.
+            padding = " " * (width - 29 - sum(1 if c.isascii() else 2 for c in label))
+            row = paint(title + padding, "1;36" if active else "0")
+            row += paint(state, "32" if value else "90") + " " * (
+                8 - 2 * len(permission_label(field, value))
+            )
+            if edited:
+                row += paint("  * 已修改", "33")
+            lines.append(row)
+    lines.extend(
+        [
+            "",
+            paint(
+                "  " + menu_text(message or MENU_HINTS[focus], width - 5), "33" if message else "36"
+            ),
+            paint("  Esc 返回主界面   P 预设   G 加密文件   ? 帮助", "90"),
+            paint("  ↑↓ 选择   ←→ 分组   Space 切换   S 保存   R 重置   Q 退出", "1"),
+        ]
+    )
+    return lines
+
+
+def menu_key(fd):
+    key = os.read(fd, 1)
+    if not key or key == b"\x04":
+        return "q"
+    if key != b"\x1b":
+        return key.decode("ascii", "ignore").lower()
+    if not select.select([fd], [], [], 0.12)[0]:
+        return "esc"
+    if os.read(fd, 1) not in (b"[", b"O"):
+        return ""
+    for _ in range(16):
+        if not select.select([fd], [], [], 0.12)[0]:
+            break
+        code = os.read(fd, 1)
+        if b"@" <= code <= b"~":
+            return {b"A": "up", b"B": "down", b"C": "right", b"D": "left"}.get(code, "")
+    return ""
+
+
+def toggle_menu_item(key, old, new):
+    if key == "x" and not (new["reply"] and new["inherit"]):
+        return "请先开启 4 手机追问和 6 继承电脑权限。"
+    if key == "f" and not (old["approval"] and new["approval"]):
+        return "请先开启并保存 A 手机审批。"
+    return toggle_permission(new, MENU_FIELDS[key])
+
+
+def menu_action(cfg, name, cwd, old, new, focus, files="关闭"):
+    size = shutil.get_terminal_size()
+    if (
+        not sys.stdin.isatty()
+        or not sys.stdout.isatty()
+        or not os.isatty(0)
+        or not os.isatty(1)
+        or os.getenv("TERM") == "dumb"
+        or size.columns < 68
+        or size.lines < 23
+        or (sys.stdout.encoding or "").lower() not in ("utf8", "utf-8")
+    ):
+        permission_menu(cfg, name, cwd, old, new)
+        return input("数字可多选   S 保存   R 重置   Q 退出项目设置  ").strip().lower(), focus
+    quota = quota_file(cfg).is_file()
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    message = ""
+    previous = 0
+    monitor = MenuStatus(cfg, old)
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        print("\033[?25l", end="")
+        while True:
+            advanced = focus in MENU_FIELDS
+            preset = isinstance(focus, int)
+            args = (
+                cfg,
+                name,
+                cwd,
+                old,
+                new,
+                focus,
+                message,
+                min(size.columns, 88),
+                "NO_COLOR" not in os.environ,
+            )
+            status = monitor.refresh() if not advanced and not preset else None
+            lines = menu_frame(*args) if advanced else grouped_frame(*args, files, quota, status)
+            if previous:
+                print(f"\033[{previous}A", end="")
+            print("\r\033[2K" + "\n\r\033[2K".join(lines), end="", flush=True)
+            previous = len(lines) - 1
+            if status and not monitor.wait(fd, status):
+                continue
+            key = menu_key(fd)
+            if key == "u" and status:
+                monitor.refresh(force=True)
+                continue
+            message = ""
+            if key == "q":
+                return "q", focus
+            if key == "esc":
+                if advanced or preset:
+                    focus = "advanced" if advanced else "preset"
+                    continue
+                return "q", focus
+            if preset:
+                if key in ("up", "down", "left", "right"):
+                    focus = (focus + (1 if key in ("down", "right") else -1)) % 3
+                elif key in ("1", "2", "3"):
+                    focus = int(key) - 1
+                elif key in ("\r", "\n"):
+                    new.update(preset_values(focus, new))
+                    focus = "preset"
+                    message = "预设已载入草稿。按 S 核对后保存，或按 R 撤销。"
+                continue
+            if key in ("up", "down"):
+                keys = MENU_KEYS if advanced else HOME_KEYS
+                focus = keys[(keys.index(focus) + (1 if key == "down" else -1)) % len(keys)]
+            elif key in ("left", "right"):
+                groups = MENU_GROUPS if advanced else HOME_SECTIONS
+                group = next(i for i, (_, keys) in enumerate(groups) if focus in keys)
+                focus = groups[(group + (1 if key == "right" else -1)) % len(groups)][1][0]
+            elif key == "r":
+                new.update(old)
+            elif key == "p" or (focus == "preset" and key in (" ", "\r", "\n")):
+                selected = matched_preset(new)
+                focus = 1 if selected is None else selected
+            elif key == "h" or (focus == "advanced" and key in (" ", "\r", "\n")):
+                focus = "advanced" if advanced else "1"
+            elif not advanced and focus in ("files", "quota") and key in (" ", "\r", "\n"):
+                return ("g" if focus == "files" else "v"), focus
+            elif key in MENU_FIELDS or (advanced and key == " "):
+                focus = focus if key == " " else key
+                message = toggle_menu_item(focus, old, new)
+            elif not advanced and key == " ":
+                message = cycle_home(focus, old, new)
+            elif key and key in "stgkdv?":
+                return key, focus
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+        print("\033[0m\033[?25h", flush=True)
+
+
+def permission_menu(cfg, name, cwd, old, new):
+    print(f"\nAgentNote  /  {cfg[2]}  /  {name}")
+    print(f"{cwd!r} → {cfg[0]}")
+    groups = (
+        ("内容同步", "12378"),
+        ("对话操作", "4590"),
+        ("权限与审批", "6AFX"),
+    )
+    fields = dict(zip("1234567890AFX", PERMISSIONS, strict=True))
+    wide = shutil.get_terminal_size().columns >= 72
+    for group, keys in groups:
+        print(f"── {group}")
+        cells = []
+        for key in keys:
+            field = fields[key]
+            marker = "*" if old[field] != new[field] else " "
+            state = permission_label(field, new[field])
+            label = PERMISSIONS[field]
+            cells.append(f"{marker}[{key}] {state}{'  ' if len(state) == 2 else ''}  {label}")
+        step = 2 if wide else 1
+        for i in range(0, len(cells), step):
+            left = cells[i]
+            if wide and i + 1 < len(cells):
+                left += (
+                    " " * max(2, 38 - len(left) - sum(ord(c) > 127 for c in left)) + cells[i + 1]
+                )
+            print(left)
+    changes = sum(old[k] != new[k] for k in new)
+    print("── 工具")
+    print(" T 切换项目   P 预设   G 加密文件   K 验证码")
+    state = "开" if quota_file(cfg).is_file() else "关"
+    print(f" D 诊断   V 本机额度同步 [{state}]   ? 帮助")
+    if changes:
+        print(f" * {changes} 项未保存")
+
+
 def manage_permissions(mode=None):
     if mode != "off":
         require_private_terminal("请直接在交互终端管理项目授权，不要重定向或记录输出。")
@@ -960,22 +1568,42 @@ def manage_permissions(mode=None):
             save_permissions(cfg, cwd, name, row, new, revoke_create=mode == "off")
             return
         new = old.copy()
+        focus = "preset"
         while True:
-            print(f"\n手机授权 · {cfg[2]} / {name} · {cfg[0]}\n仅限 {cwd!r}")
-            for i, (field, title) in enumerate(PERMISSIONS.items(), 1):
-                marker = "*" if old[field] != new[field] else " "
-                key = {"approval": "A", "prefix": "F", "interrupt": "X"}.get(field, i % 10)
-                print(f"{marker}{key}  {permission_label(field, new[field])}  {title}")
-            if old["resume"]:
-                print(f"已授权恢复节点 {row['resume_node']}，本机 {node_label()}。")
-            print("9 和 0 需开启追问，可切换关闭 / 只读。开启 6 后可选项目写入。")
-            print("A 需开启 4 和 6，并单独安装和信任同步审批 Hook。")
-            print("F 需先开启并保存 A。永久命令前缀可能影响其他项目。")
-            print("X 需开启 4 和 6，仅中断指定回合，独立后台任务可能仍在运行。")
-            print("电脑端发起的回合需安装并信任 hooks prompts，不要求开启输入同步。")
-            print("G 加密文件   在当前项目目录运行 mobile files 管理，独立于旧版图片授权。")
-            print("T 切换项目   P 预设   D 本机诊断   K 显示验证码")
-            action = input("数字多选  * 未保存   S 保存   R 重置   Q 退出不保存  ").strip().lower()
+            files = "关闭"
+            if row:
+                with mobile_db() as db:
+                    grant = db.execute(
+                        "SELECT upload FROM file_grants WHERE scope=?", (row["scope"],)
+                    ).fetchone()
+                    if grant:
+                        files = "只读与上传" if grant["upload"] else "只读"
+            action, focus = menu_action(cfg, name, cwd, old, new, focus, files)
+            if action == "v":
+                path = quota_file(cfg)
+                print(f"本机节点 {node_label()} · 对所有项目生效，单独保存，Q 不撤销。")
+                enabled = path.is_file()
+                if not enabled:
+                    print("向中转和本收件箱读者显示邮箱首字符、套餐、剩余额度和重置时间。")
+                verb = "关闭" if enabled else "开启"
+                if input(f"输入 Y 确认{verb}，回车取消  ").strip().lower() == "y":
+                    if enabled:
+                        path.unlink(missing_ok=True)
+                    else:
+                        atomic(path, b"1")
+                    print(f"额度同步已{verb}，下次桥接上报生效。")
+                continue
+            if action == "?":
+                if old["resume"]:
+                    print(f"已授权恢复节点 {row['resume_node']}，本机 {node_label()}。")
+                print("9 和 0 需开启追问，可切换关闭 / 只读。开启 6 后可选项目写入。")
+                print("A 需开启 4 和 6，并单独安装和信任同步审批 Hook。")
+                print("F 需先开启并保存 A。永久命令前缀可能影响其他项目。")
+                print("X 需开启 4 和 6，仅中断指定回合，独立后台任务可能仍在运行。")
+                print("电脑端发起的回合需安装并信任 hooks prompts，不要求开启输入同步。")
+                print("G 加密文件   在当前项目目录运行 mobile files 管理，独立于旧版图片授权。")
+                print("V 仅控制本机账号摘要。手机端在设置中查看 Codex 账号与额度。")
+                continue
             if action == "q":
                 return
             if action == "r":
@@ -999,11 +1627,11 @@ def manage_permissions(mode=None):
                 action = input(
                     "加密文件　1 只读　2 只读与上传　3 添加配对　4 关闭　回车查看当前授权  "
                 ).strip()
-                mode = {"1": "readonly", "2": "upload", "3": "pair", "4": "off"}.get(
+                file_mode = {"1": "readonly", "2": "upload", "3": "pair", "4": "off"}.get(
                     action, "status"
                 )
                 roots, upload = [], ""
-                if mode in ("readonly", "upload"):
+                if file_mode in ("readonly", "upload"):
                     roots = [
                         v.strip()
                         for v in input(
@@ -1011,10 +1639,10 @@ def manage_permissions(mode=None):
                         ).split(",")
                         if v.strip()
                     ]
-                    if mode == "upload":
+                    if file_mode == "upload":
                         upload = input("仅允许新增文件的已有子目录，例如 uploads  ").strip()
                 file_command(
-                    cfg, row, argparse.Namespace(mode=mode, allow=roots, inbox=upload, peer="")
+                    cfg, row, argparse.Namespace(mode=file_mode, allow=roots, inbox=upload, peer="")
                 )
                 break
             elif action == "d":
@@ -1022,18 +1650,10 @@ def manage_permissions(mode=None):
                 start_hooks(
                     new["prompt"] or new["progress"] or new["interrupt"], approvals=new["approval"]
                 )
-            elif action == "x":
-                if new["reply"] and new["inherit"]:
-                    toggle_permission(new, "interrupt")
-                else:
-                    print("请先开启 4 手机追问和 6 继承电脑权限。")
-            elif action == "a":
-                toggle_permission(new, "approval")
-            elif action == "f":
-                if old["approval"] and new["approval"]:
-                    toggle_permission(new, "prefix")
-                else:
-                    print("请先开启并保存 A 手机审批。")
+            elif action in ("x", "a", "f"):
+                error = toggle_menu_item(action, old, new)
+                if error:
+                    print(error)
             elif action in ("t", "k") and old != new:
                 print("请先保存或按 R 重置更改。")
             elif action == "t":
@@ -1048,7 +1668,9 @@ def manage_permissions(mode=None):
                     show_project_key(cfg, row)
             elif re.fullmatch(r"[0-9 ,，]+", action):
                 for number in re.findall("[0-9]", action):
-                    toggle_permission(new, tuple(PERMISSIONS)[(int(number) or 10) - 1])
+                    error = toggle_menu_item(number, old, new)
+                    if error:
+                        print(error)
             else:
                 print("请输入 0–9 或菜单中的字母。")
 
@@ -2056,7 +2678,10 @@ class LocalCodex:
 
     def call(self, method, *, _timeout=20, **params):
         self.index += 1
-        self.write(dict(id=self.index, method=method, params=params))
+        request = dict(id=self.index, method=method)
+        if method != "account/rateLimits/read":
+            request["params"] = params
+        self.write(request)
         deadline = time.monotonic() + _timeout
         while time.monotonic() < deadline:
             response = self.read(deadline)
@@ -5009,6 +5634,73 @@ def bridge_presence(cfg, current):
     return dict(source=cfg[2], node=node_label(), daemon=online, sessions=states)
 
 
+def codex_quota(agent):
+    account = agent.call("account/read", refreshToken=False, _timeout=4)["account"]
+    if account is None:
+        return {"kind": "signedOut"}
+    if account["type"] == "apiKey":
+        return {"kind": "apiKey"}
+    if account["type"] != "chatgpt":
+        return {"kind": "unknown"}
+    result = dict(kind="chatgpt")
+    email = account.get("email")
+    if isinstance(email, str) and re.fullmatch(r"[a-zA-Z0-9][^@]+@[^@]+", email):
+        result["initial"] = email[0]
+    plan = account.get("planType")
+    if plan in ("free", "go", "plus", "pro", "prolite", "team", "business", "enterprise", "edu"):
+        result["plan"] = plan
+    try:
+        data = agent.call("account/rateLimits/read", _timeout=5)
+        limits = (data.get("rateLimitsByLimitId") or {}).get("codex") or data["rateLimits"]
+        if limits.get("limitId") not in (None, "codex"):
+            return result
+        for key in ("primary", "secondary"):
+            window = limits.get(key)
+            if not isinstance(window, dict):
+                continue
+            used = window.get("usedPercent")
+            if type(used) is not int or not 0 <= used <= 100:
+                continue
+            item = dict(remaining=100 - used)
+            for field, source, maximum in (
+                ("minutes", "windowDurationMins", 525600),
+                ("reset", "resetsAt", 9999999999),
+            ):
+                value = window.get(source)
+                if type(value) is int and 0 < value <= maximum:
+                    item[field] = value
+            result[key] = item
+    except (TypeError, AttributeError, *BRIDGE_ERRORS):
+        pass
+    return result
+
+
+class QuotaReader:
+    """A separate connection keeps slow account requests out of the claim loop."""
+
+    def __init__(self):
+        self.worker = None
+        self.snapshot = None
+        self.retry = 0
+
+    def read(self):
+        try:
+            with daemon() as conn:
+                agent = LocalCodex(conn, None)
+                agent.initialize()
+                result = codex_quota(agent)
+        except (TypeError, AttributeError, *BRIDGE_ERRORS):
+            result = {"kind": "unknown"}
+        self.snapshot = dict(result, sampled=int(time.time()))
+
+    def poll(self, now):
+        if now >= self.retry and not (self.worker and self.worker.is_alive()):
+            self.retry = now + 60
+            self.worker = threading.Thread(target=self.read, daemon=True)
+            self.worker.start()
+        return self.snapshot
+
+
 class BridgeWorkers:
     """A single claim loop owns all slots. Sessions never share a Codex socket."""
 
@@ -5018,6 +5710,8 @@ class BridgeWorkers:
         self.presence_at = self.probe_at = 0
         self.presence_supported = False
         self.version_supported = False
+        self.quota_supported = False
+        self.quota_reader = None
         self.followup_models = False
         self.workers = {}
         self.retry_at = {}
@@ -5028,13 +5722,15 @@ class BridgeWorkers:
         if not self.advertise or now < self.presence_at:
             return None
         self.presence_at = now + 16
-        if not current and not config_file().with_name("mobile.sqlite3").exists():
+        consent = quota_file(self.cfg).is_file()
+        if not current and not consent and not config_file().with_name("mobile.sqlite3").exists():
             return None
         if now >= self.probe_at:
             self.probe_at = now + 300
             try:
                 code, info = api(self.cfg[0], "/api/version?bridge=1")
                 self.presence_supported = code == 200 and info.get("bridge_presence") is True
+                self.quota_supported = info.get("supports_quota") is True
                 self.version_supported = info.get("supports_bridge_version") is True
                 self.followup_models = (
                     self.presence_supported and info.get("supports_followup_models") is True
@@ -5044,6 +5740,14 @@ class BridgeWorkers:
                 return None
         if self.presence_supported:
             report = bridge_presence(self.cfg, current)
+            if self.quota_supported and report["daemon"] and consent:
+                if self.quota_reader is None:
+                    self.quota_reader = QuotaReader()
+                snapshot = self.quota_reader.poll(now)
+                if snapshot:
+                    report["quota"] = snapshot
+            else:
+                self.quota_reader = None
             if self.version_supported:
                 report["version"] = CLIENT_VERSION
             if current and report["daemon"] and self.followup_models:
@@ -5232,7 +5936,7 @@ def bridge(once=False, check=False, *, background=False):
             create_count = len(create_projects(db, profile_id(cfg)))
         require(
             not history_count or compatible_service(data["version"], 7),
-            "历史同步需要 v0.7 至 v0.11 云端。",
+            "历史同步需要 v0.7 至 v0.12 云端。",
         )
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
         require(code == 404, f"发送端权限检查失败，HTTP {code}。")
@@ -5734,21 +6438,10 @@ def start_hooks(prompts, *, approvals=False):
         print("无法检查 hooks.json，请在 Codex /hooks 确认同步命令和信任状态。")
         return
 
-    def installed(event):
-        if not isinstance(entries.get(event), list):
-            return False
-        expected = group(event)["hooks"][0]["command"]
-        return any(
-            isinstance(h, dict) and h.get("command") == expected
-            for item in entries[event]
-            if isinstance(item, dict) and isinstance(item.get("hooks"), list)
-            for h in item["hooks"]
-        )
-
     cmd = shlex.join([sys.executable, "-IB", str(HERE / "manage.py"), "hooks"])
-    if not installed("Stop"):
+    if not hook_registered(entries, "Stop"):
         print(f"未检测到此客户端的 Stop，自动同步回答需要安装并信任 Hook。可运行 {cmd} install")
-    if prompts and not all(installed(e) for e in PROMPT_EVENTS):
+    if prompts and not all(hook_registered(entries, e) for e in PROMPT_EVENTS):
         print(f"同步电脑输入需要附加 Hook，请在安装 Stop 后运行 {cmd} prompts")
     if approvals and not approval_installed(entries):
         print(f"原生审批需同节点新版 Bridge。旧版回退可在安装普通权限提醒后运行 {cmd} approvals")
@@ -5805,7 +6498,7 @@ def start():
     with start_guard(cfg):
         version = check_start()
         if old is None:
-            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.11 云端。")
+            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.12 云端。")
             require(
                 post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
                 "服务器不支持继承电脑权限，请先升级。",
