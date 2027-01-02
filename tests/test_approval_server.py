@@ -138,7 +138,10 @@ class ApprovalRelay(AccountFixture):
         self.set_level("off")
         req = dict(self.req, live=True, reject="cancel", prefix=["printf"])
         start = self.package.now()
-        first = self.post(AGENT, self.agent, req)
+        # Use the same clock for lease creation and renewal, even if the
+        # first HTTP request crosses a wall-clock second.
+        with patch.object(self.package, "now", return_value=start):
+            first = self.post(AGENT, self.agent, req)
         self.assertEqual(self.inbox(self.phone), [])
         self.push.assert_not_called()
         directory = self.c.get(INBOX, headers=self.phone, params={"catalog": 1}).json()
