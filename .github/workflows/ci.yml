@@ -25,6 +25,7 @@ jobs:
       - run: python -IB demo.py --check
       - if: matrix.python == '3.12'
         run: |
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"
           python -m pip install playwright
           python -m playwright install --with-deps chromium
           python -IB tests/login_smoke.py
