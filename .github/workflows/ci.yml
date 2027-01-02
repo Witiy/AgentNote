@@ -33,6 +33,7 @@ jobs:
           python -IB tests/workspace_smoke.py
           python -IB tests/directory_ui_smoke.py
           python -IB tests/conversation_ui_smoke.py
+          python -IB tests/desktop_live_ui_smoke.py
           python -IB tests/settings_ui_smoke.py
           python -IB tests/turn_files_smoke.py
           python -IB tests/file_transport_smoke.py

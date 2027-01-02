@@ -82,6 +82,13 @@ def workspace(page, origin, tokens, http):
     assert page.url != origin.rstrip("/") + first
     page.go_back()
     assert editor(page, a).input_value() == "第一页草稿"
+    # Also verify the restored selection after the cached page is revalidated.
+    for _ in range(100):
+        if page.evaluate("thread?.fromCache === false"):
+            break
+        page.wait_for_timeout(50)
+    else:
+        raise AssertionError("Conversation did not refresh")
     assert field.evaluate("a => [a.selectionStart,a.selectionEnd]") == [1, 3]
     page.go_forward()
     assert editor(page, b).input_value() == "第二份草稿"

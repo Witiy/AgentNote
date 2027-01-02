@@ -127,7 +127,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.13.0"
+CLIENT_VERSION = "0.14.0"
 
 
 def compatible_service(number, minimum=2):
@@ -136,7 +136,7 @@ def compatible_service(number, minimum=2):
         return False
     if number == "0.2":
         return minimum <= 2
-    match = re.fullmatch(r"0\.([3-9]|1[0-3])\.(?:0|[1-9][0-9]{0,5})", number)
+    match = re.fullmatch(r"0\.([3-9]|1[0-4])\.(?:0|[1-9][0-9]{0,5})", number)
     return bool(match and int(match[1]) >= minimum)
 
 
@@ -157,14 +157,14 @@ def configure(pair=False):
     version = data.get("version")
     require(
         code == 200 and compatible_service(version),
-        f"需要兼容的 AgentNote 服务（0.2 至 0.13.x），HTTP {code}。",
+        f"需要兼容的 AgentNote 服务（0.2 至 0.14.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
             require(
                 compatible_service(version, 4),
-                "配对需要 0.4.x 至 0.13.x 服务。",
+                "配对需要 0.4.x 至 0.14.x 服务。",
             )
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
@@ -200,6 +200,7 @@ def configure(pair=False):
                 "create_grants",
                 "tracking",
                 "desktop_runs",
+                "desktop_steer_grants",
             ):
                 db.execute(
                     f"""DELETE FROM {table}
@@ -652,6 +653,7 @@ PERMISSIONS = {
     "approval": "手机审批（单次）",
     "prefix": "手机批准永久命令前缀",
     "interrupt": "手机停止当前回合",
+    "desktop_steer": "电脑回合追加",
 }
 CREATE_LABELS = {None: "关闭", "readonly": "只读", "workspace": "项目写入"}
 
@@ -671,6 +673,7 @@ def permission_settings(row):
         approval=bool(row and row["approval_epoch"]),
         prefix=bool(row and row["prefix_epoch"]),
         interrupt=bool(row and row["interrupt_epoch"]),
+        desktop_steer=bool(row and row["desktop_steer_epoch"]),
     )
 
 
@@ -681,6 +684,10 @@ def toggle_permission(settings, field):
         return "请先用 1 开启同步全文。"
     elif field in ("steer", "inherit", "create", "resume", "approval") and not settings["reply"]:
         return "请先用 4 开启手机追问。"
+    elif field == "desktop_steer" and not (settings["steer"] and settings["inherit"]):
+        return "请先开启 4 手机追问、5 运行时追加和 6 继承电脑权限。"
+    elif field == "steer" and settings["steer"]:
+        settings.update(steer=False, desktop_steer=False)
     elif field == "approval" and not settings["inherit"]:
         return "手机审批需要先用 6 明确开启继承电脑权限。"
     elif field == "reply" and settings["reply"]:
@@ -693,11 +700,18 @@ def toggle_permission(settings, field):
             approval=False,
             prefix=False,
             interrupt=False,
+            desktop_steer=False,
         )
     elif field == "inherit" and settings["inherit"]:
         # Never turn a signed create grant into an unsigned one implicitly.
         settings.update(
-            inherit=False, create=None, resume=None, approval=False, prefix=False, interrupt=False
+            inherit=False,
+            create=None,
+            resume=None,
+            approval=False,
+            prefix=False,
+            interrupt=False,
+            desktop_steer=False,
         )
     elif field == "approval" and settings["approval"]:
         settings.update(approval=False, prefix=False)
@@ -769,6 +783,10 @@ def review_permissions(cfg, name, cwd, old, new, rotate):
         confirm = "WRITE"
     if input(f"应用以上变更请输入 {confirm}，其他输入取消  ") != confirm:
         return False
+    if new["desktop_steer"] and not old["desktop_steer"]:
+        print("允许已验证的手机向本项目正在执行的电脑原回合追加文字，将沿用该回合的实际权限。")
+        if input("确认电脑回合追加请输入 LIVE，其他输入取消全部变更  ") != "LIVE":
+            return False
     if new["interrupt"] and not old["interrupt"]:
         print("持有项目验证码的手机可停止此目录正在跟踪的手机或电脑回合，可能留下部分修改。")
         if input("接受上述范围请输入 STOP，其他输入取消全部变更  ") != "STOP":
@@ -832,6 +850,7 @@ def write_permissions(db, profile, cwd, name, row, old, new, rotate):
         "approval",
         "prefix",
         "interrupt",
+        "desktop_steer",
     ):
         if old[field] == new[field]:
             continue
@@ -877,6 +896,11 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
     require(
         "workspace" not in (new["create"], new["resume"]) or new["inherit"],
         "项目写入需要先明确授权继承电脑权限。",
+    )
+    require(
+        not new["desktop_steer"]
+        or (new["sync"] and new["steer"] and new["inherit"] and new["reply"]),
+        "电脑回合追加需要手机追问、追加和继承电脑权限。",
     )
     require(
         not new["interrupt"] or (new["sync"] and new["reply"] and new["inherit"]),
@@ -954,9 +978,9 @@ def quota_file(cfg):
     return config_file().with_name(f"quota-{profile_id(cfg)}-{node_label()}")
 
 
-MENU_GROUPS = (("内容同步", "12378"), ("对话操作", "4590"), ("权限与审批", "6afx"))
+MENU_GROUPS = (("内容同步", "12378"), ("对话操作", "4590"), ("权限与审批", "6afxl"))
 MENU_KEYS = "".join(keys for _, keys in MENU_GROUPS)
-MENU_FIELDS = dict(zip("1234567890afx", PERMISSIONS, strict=True))
+MENU_FIELDS = dict(zip("1234567890afxl", PERMISSIONS, strict=True))
 MENU_HINTS = {
     "1": "同步最终回答。关闭会一并撤销本项目的其他权限。",
     "2": "将电脑端输入的提问同步到手机。",
@@ -964,7 +988,8 @@ MENU_HINTS = {
     "7": "允许手机按需查询该项目的历史对话。",
     "8": "旧版附件通道。使用加密文件请按 G。",
     "4": "在手机上继续电脑端的原对话。",
-    "5": "任务运行时，可从手机补充指令。需开启手机追问。",
+    "5": "手机发起的回合可追加说明。电脑回合另需 L。",
+    "l": "向电脑发起的运行中回合追加指令。需开启 4、5、6。",
     "9": "切换新对话权限。项目写入需开启继承电脑权限。",
     "0": "允许在当前节点恢复原会话。需开启手机追问。",
     "6": "手机操作可继承电脑权限，可能超出项目目录。",
@@ -1019,7 +1044,7 @@ HOME_TIPS = (
     MENU_HINTS["x"],
     "单独管理加密目录、上传和设备配对。旧附件在高级设置中。",
     "本机所有项目共用此开关。更改前单独确认。",
-    "逐项调整 13 项权限，保留当前草稿。",
+    "逐项调整 14 项权限，保留当前草稿。",
 )
 
 
@@ -1061,7 +1086,7 @@ def home_values(new, files, quota):
         permission_label("interrupt", new["interrupt"]),
         files,
         "开启" if quota else "关闭",
-        "13 项权限",
+        "14 项权限",
     ]
 
 
@@ -1381,7 +1406,6 @@ def menu_frame(cfg, name, cwd, old, new, focus, message, width, color):
             lines.append(row)
     lines.extend(
         [
-            "",
             paint(
                 "  " + menu_text(message or MENU_HINTS[focus], width - 5), "33" if message else "36"
             ),
@@ -1520,9 +1544,9 @@ def permission_menu(cfg, name, cwd, old, new):
     groups = (
         ("内容同步", "12378"),
         ("对话操作", "4590"),
-        ("权限与审批", "6AFX"),
+        ("权限与审批", "6AFXL"),
     )
-    fields = dict(zip("1234567890AFX", PERMISSIONS, strict=True))
+    fields = dict(zip("1234567890AFXL", PERMISSIONS, strict=True))
     wide = shutil.get_terminal_size().columns >= 72
     for group, keys in groups:
         print(f"── {group}")
@@ -1600,7 +1624,9 @@ def manage_permissions(mode=None):
                 print("A 需开启 4 和 6，并单独安装和信任同步审批 Hook。")
                 print("F 需先开启并保存 A。永久命令前缀可能影响其他项目。")
                 print("X 需开启 4 和 6，仅中断指定回合，独立后台任务可能仍在运行。")
-                print("电脑端发起的回合需安装并信任 hooks prompts，不要求开启输入同步。")
+                print(
+                    "L 允许向电脑回合追加，需开启 4、5、6。自动跟踪需信任 hooks prompts，也可手动连接历史对话。"
+                )
                 print("G 加密文件   在当前项目目录运行 mobile files 管理，独立于旧版图片授权。")
                 print("V 仅控制本机账号摘要。手机端在设置中查看 Codex 账号与额度。")
                 continue
@@ -1648,9 +1674,10 @@ def manage_permissions(mode=None):
             elif action == "d":
                 bridge_control()
                 start_hooks(
-                    new["prompt"] or new["progress"] or new["interrupt"], approvals=new["approval"]
+                    new["prompt"] or new["progress"] or new["interrupt"] or new["desktop_steer"],
+                    approvals=new["approval"],
                 )
-            elif action in ("x", "a", "f"):
+            elif action in ("x", "a", "f", "l"):
                 error = toggle_menu_item(action, old, new)
                 if error:
                     print(error)
@@ -2934,6 +2961,14 @@ class LocalCodex:
         )
         latest = self.latest_turn("notLoaded")
         flags = info["status"].get("activeFlags") or []
+        # An active thread doesn't reveal its sandbox. Never infer authority
+        # from the running flag alone, including on older daemon versions.
+        self.direct_input = (
+            info.get("canAcceptDirectInput") is True
+            and not flags
+            and not info.get("archived")
+            and original_thread(info, row)
+        )
         state = None
         if info["status"]["type"] == "active" and latest.get("status") == "inProgress":
             state = "approval" if "waitingOnApproval" in flags else "running"
@@ -3817,6 +3852,10 @@ def heartbeat(cfg, tasks, *, probe=False, progress_only=False):
         data["progress_only"] = True
     code, result = api(cfg[0], "/api/messages", cfg[1], data)
     if code == 422 and not probe:
+        if not progress_only and any("desktop_link" in item for item in tasks):
+            return heartbeat(
+                cfg, [{k: v for k, v in item.items() if k != "desktop_link"} for item in tasks]
+            )
         if not progress_only and any("progress" in item for item in tasks):
             plain = [{k: v for k, v in item.items() if k != "progress"} for item in tasks]
             return heartbeat(cfg, plain)
@@ -4110,16 +4149,147 @@ def heartbeat_batches(tasks):
         yield batch
 
 
+def desktop_target(cfg, expected):
+    """Resolve only an original, currently observed desktop turn on this node."""
+    with mobile_db() as db:
+        if db is None or configuration() != cfg:
+            return None
+        row = db.execute(
+            """SELECT d.*,p.cwd,p.project,p.reply,p.steer,i.project_key,l.desktop_steer_epoch
+               FROM desktop_runs d JOIN projects p USING(scope)
+               JOIN inherited_grants i USING(scope) JOIN desktop_steer_grants l USING(scope)
+               WHERE p.profile=? AND p.reply=1 AND p.steer=1 AND d.session=?
+               AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.session=d.session AND r.turn=d.turn)
+               AND NOT EXISTS(SELECT 1 FROM tracking t JOIN runs r USING(id) WHERE r.session=d.session)
+               AND NOT EXISTS(SELECT 1 FROM recovery_receipts c WHERE c.session=d.session)""",
+            (profile_id(cfg), expected["session"]),
+        ).fetchone()
+    if (
+        not row
+        or any(
+            row[k] != expected[k]
+            for k in (
+                "session",
+                "scope",
+                "thread",
+                "turn",
+                "mid",
+                "cwd",
+                "project",
+                "desktop_steer_epoch",
+            )
+        )
+        or session_key(row["scope"], row["thread"]) != row["session"]
+        or stop_id(cfg, row["thread"], row["turn"]) != row["mid"]
+    ):
+        return None
+    return row
+
+
+def desktop_steer(cfg, expected):
+    # Unlike a phone turn there is no continuation binding yet. The signed
+    # target and running_id are both the desktop Stop UUID, never a raw thread.
+    row = desktop_target(cfg, expected)
+    if not row:
+        return
+    mid = row["mid"]
+    job = post(cfg, dict(action="claim", sessions=[row["session"]], running_id=mid, source=cfg[2]))[
+        "job"
+    ]
+    if not job:
+        return
+    try:
+        require(
+            valid_job_id(job)
+            and job.get("mode") == "steer"
+            and job.get("parent_id") == mid
+            and job.get("running_id") == mid
+            and job.get("session") == row["session"]
+            and job.get("project") == row["project"]
+            and isinstance(job.get("text"), str)
+            and 1 <= len(job["text"]) <= 4000
+            and job["text"].strip()
+            and FILE_MARKER not in job["text"]
+            and not job.get("after_turn"),
+            "电脑回合已变化，未追加。",
+        )
+        verify_permission(row, job, "steer", mid)
+        with mobile_db() as db:
+            # Durable reservation also covers a dropped turn/steer response.
+            require(
+                db.execute(
+                    "INSERT OR IGNORE INTO runs VALUES(?,?,NULL,?)",
+                    (job["id"], row["session"], int(time.time())),
+                ).rowcount
+                == 1,
+                "已处理相同消息，请在电脑核对。",
+            )
+        with daemon() as conn:
+            agent = LocalCodex(conn, row["thread"])
+            agent.initialize()
+            require(content_policy(cfg, row, job_id=job["id"])[1], "追加请求已失效。")
+            latest, state = agent.snapshot(row)
+            require(
+                state == "running"
+                and latest["id"] == row["turn"]
+                and agent.direct_input
+                and desktop_target(cfg, row) == row,
+                "电脑回合已结束、等待操作或授权已变化。",
+            )
+            agent.submit(row, job, row["turn"])
+    except Exception as exc:
+        report_failure(cfg, job, exc)
+    else:
+        receipt(cfg, job, "completed")
+
+
+def finish_watch(cfg, row, agent):
+    """An explicit mid-turn link can predate Hook installation."""
+    try:
+        answer = agent.final_text(row["turn"])
+    except TurnEnded:
+        # The exact turn completed without a public answer. Close the activity
+        # via the normal generic Stop, without creating a reply binding.
+        answer = None
+    with mobile_db() as db:
+        if (
+            configuration() != cfg
+            or not db.execute(
+                """SELECT 1 FROM live_watches w JOIN desktop_runs d USING(session,scope,turn)
+               JOIN history_grants h USING(scope,history_epoch) JOIN projects p USING(scope)
+               WHERE p.profile=? AND p.reply=1 AND d.mid=? AND d.session=? AND d.turn=?
+               AND NOT EXISTS(SELECT 1 FROM delivered_turns WHERE session=d.session AND mid=d.mid)
+               AND NOT EXISTS(SELECT 1 FROM tracking JOIN runs USING(id) WHERE session=d.session)""",
+                (profile_id(cfg), row["mid"], row["session"], row["turn"]),
+            ).fetchone()
+        ):
+            return
+    # The regular Stop and this fallback share the same idempotency key.
+    deliver(
+        dict(
+            hook_event_name="Stop",
+            session_id=row["thread"],
+            turn_id=row["turn"],
+            cwd=row["cwd"],
+            last_assistant_message=answer,
+        ),
+        "Stop",
+    )
+
+
 def observe_desktop(cfg, *, refresh=True, sent=None):
-    """Only observe exact desktop turns reported by a local Hook."""
+    """Observe exact turns from a local Hook or an explicit verified live link."""
     with mobile_db() as db:
         if db is None:
             return
         rows = db.execute(
-            """SELECT d.*,p.cwd,p.project,r.id AS share FROM desktop_runs d JOIN projects p USING(scope)
+            """SELECT d.*,p.cwd,p.project,r.id AS share,w.turn AS watched,l.desktop_steer_epoch
+               FROM desktop_runs d JOIN projects p USING(scope)
+               LEFT JOIN live_watches w USING(session,scope,turn)
+               LEFT JOIN desktop_steer_grants l USING(scope)
                LEFT JOIN progress_runs r ON r.scope=p.scope AND r.session=d.session
                  AND r.id=d.mid AND r.kind='desktop'
-               WHERE p.profile=? AND d.started>? AND (? OR r.id IS NOT NULL)
+               WHERE p.profile=? AND d.started>? AND (? OR r.id IS NOT NULL OR w.turn IS NOT NULL OR l.scope IS NOT NULL)
                ORDER BY d.started DESC""",
             (profile_id(cfg), int(time.time()) - 30 * 86400, refresh),
         ).fetchall()
@@ -4144,6 +4314,11 @@ def observe_desktop(cfg, *, refresh=True, sent=None):
                 continue
             if latest["id"] == row["turn"] and latest["status"] in ("failed", "interrupted"):
                 ended.append(row)
+            elif latest["id"] == row["turn"] and latest["status"] == "completed" and row["watched"]:
+                try:
+                    finish_watch(cfg, row, agent)
+                except BRIDGE_ERRORS:
+                    continue
             elif latest["id"] != row["turn"] or latest["status"] == "completed":
                 # An asynchronous submit hook can arrive before the turn is visible.
                 if time.time() - row["started"] > HEARTBEAT:
@@ -4155,7 +4330,14 @@ def observe_desktop(cfg, *, refresh=True, sent=None):
                     forget_review(row, row["turn"])
                 current = grant(cfg, row["cwd"])
                 if current and current["scope"] == row["scope"]:
-                    task = task_ref(row, row["mid"], "desktop", state if refresh else None)
+                    full = refresh or row["watched"] or row["desktop_steer_epoch"]
+                    task = task_ref(row, row["mid"], "desktop", state if full else None)
+                    if row["desktop_steer_epoch"] and desktop_target(cfg, row):
+                        task["desktop_link"] = dict(
+                            permission_mode="inherit",
+                            key_id=digest(current["project_key"].encode())[:24],
+                            steerable=state == "running" and getattr(agent, "direct_input", False),
+                        )
                     observations.append((row, task))
         # Status checks have priority. An optional read failure or an oversized
         # item must not prevent heartbeats for the other active conversations.
@@ -4172,15 +4354,34 @@ def observe_desktop(cfg, *, refresh=True, sent=None):
                 # A WebSocket size error may have closed this optional read.
                 # Keep the statuses already collected on the same connection.
                 continue
-    tasks = []
+    tasks, updates, pending = [], [], []
+    targets = {
+        row["mid"]: row
+        for row, task in observations
+        if task.get("desktop_link", {}).get("steerable")
+    }
     for row, task in observations:
         if "progress" in task and not progress_active(row, task["id"], "desktop"):
             task.pop("progress")
-        if refresh or "progress" in task:
+        if "state" in task:
             tasks.append(task)
-    for batch in heartbeat_batches(tasks):
+        elif "progress" in task:
+            updates.append(task)
+    for batch in (*heartbeat_batches(tasks), *heartbeat_batches(updates)):
         require(configuration() == cfg, "配置已变化。")
-        result = heartbeat(cfg, batch) if refresh else heartbeat(cfg, batch, progress_only=True)
+        result = (
+            heartbeat(cfg, batch)
+            if "state" in batch[0]
+            else heartbeat(cfg, batch, progress_only=True)
+        )
+        if result and isinstance(result.get("desktop_pending"), list):
+            pending.extend(
+                task["id"]
+                for task in batch
+                if task["id"] in targets
+                and task["id"] in result["active"]
+                and task["id"] in result["desktop_pending"]
+            )
         for task in batch:
             if "progress" not in task:
                 continue
@@ -4192,6 +4393,11 @@ def observe_desktop(cfg, *, refresh=True, sent=None):
                     db.execute(
                         "DELETE FROM progress_runs WHERE id=? AND kind='desktop'", (task["id"],)
                     )
+    for mid in pending:
+        try:
+            desktop_steer(cfg, targets[mid])
+        except BRIDGE_ERRORS:
+            continue
     # Interrupt hooks may never run after a daemon failure. Close only the
     # exact observed activity. Keep it for retry if the cloud is unavailable.
     for row in ended:
@@ -4421,7 +4627,7 @@ def linked_replies(job):
         )
 
 
-def saved_turns(agent, cfg, row, job):
+def saved_turns(agent, cfg, row, job, *, hint=None):
     limit = job.get("limit", 10)
     start, end = job.get("from_ts"), job.get("to_ts")
     require(
@@ -4431,7 +4637,13 @@ def saved_turns(agent, cfg, row, job):
         and (start is None or end is None or start < end),
         "历史范围无效。",
     )
-    thread = saved_thread(agent, row, job.get("session"))["id"]
+    info = saved_thread(agent, row, job.get("session"))
+    thread = info["id"]
+    status = info.get("status") or {}
+    if hint is not None and status.get("type") == "active" and not info.get("archived"):
+        hint["live_state"] = (
+            "approval" if "waitingOnApproval" in (status.get("activeFlags") or []) else "running"
+        )
     replies = linked_replies(job)
     returned = set()
     # Summary includes the final answer, but can omit later user inputs.
@@ -4563,7 +4775,7 @@ def history_generation(row, resume_epoch):
     return digest(material.encode())[:32]
 
 
-def connection_slot(db, cfg, task):
+def connection_slot(db, cfg, task, *, active_turn=None):
     """Compare local consent and the parent before staging and committing."""
     if configuration() != cfg:
         raise HistoryError("access")
@@ -4577,10 +4789,10 @@ def connection_slot(db, cfg, task):
     ):
         raise HistoryError("access")
     if db.execute(
-        """SELECT 1 FROM desktop_runs WHERE session=:session
+        """SELECT 1 FROM desktop_runs WHERE session=:session AND (:active IS NULL OR turn!=:active)
            UNION ALL SELECT 1 FROM recovery_receipts WHERE session=:session
            UNION ALL SELECT 1 FROM tracking JOIN runs USING(id) WHERE session=:session""",
-        dict(session=task["session"]),
+        dict(session=task["session"], active=active_turn),
     ).fetchone():
         raise HistoryError("connect_busy")
     old = db.execute("SELECT * FROM bindings WHERE session=?", (task["session"],)).fetchone()
@@ -4652,6 +4864,8 @@ class HistoryUpload:
         if time.monotonic() >= self.check_at:
             with history_step("policy"):
                 policy = desktop_policy(self.cfg, self.row)
+                self.progress_allowed = policy.get("progress_sync") is True
+                self.hints_enabled = policy.get("supports_desktop_live") is True
             if not (
                 policy.get("sync") is True
                 and (self.job["kind"] not in ("recover", "connect") or allowed(self.row, policy)[1])
@@ -4709,6 +4923,100 @@ class HistoryUpload:
         if batch:
             self.send("history_batch", **{key: batch})
 
+    def watch(self, agent, task):
+        # The most recent completed turn must still be the one visible on
+        # the phone. Never treat an imported answer as a new model request.
+        cfg, row = self.cfg, self.row
+        page = agent.call(
+            "thread/turns/list",
+            threadId=agent.thread,
+            itemsView="summary",
+            limit=2,
+            sortDirection="desc",
+        )["data"]
+        if (
+            len(page) != 2
+            or page[0].get("status") != "inProgress"
+            or not canonical_id(page[0].get("id"))
+        ):
+            raise HistoryError("connect_latest")
+        prior = page[1]
+        if (
+            not canonical_id(prior.get("id"))
+            or prior.get("status") != "completed"
+            or not final_answer(prior["items"])
+        ):
+            raise HistoryError("connect_latest")
+        turn = page[0]["id"]
+        mid = stop_id(cfg, agent.thread, turn)
+        started = page[0].get("startedAt")
+        if type(started) is not int or started <= 0:
+            started = int(time.time())
+
+        def check_slot(db):
+            project, old = connection_slot(db, cfg, task, active_turn=turn)
+            if (
+                db.execute(
+                    "SELECT 1 FROM runs WHERE session=? AND turn=?", (task["session"], turn)
+                ).fetchone()
+                or db.execute(
+                    "SELECT 1 FROM delivered_turns WHERE session=? AND mid=?",
+                    (task["session"], mid),
+                ).fetchone()
+                or db.execute(
+                    "SELECT 1 FROM connection_receipts WHERE session=?", (task["session"],)
+                ).fetchone()
+            ):
+                raise HistoryError("connect_busy")
+            return project, old
+
+        with mobile_db() as db:
+            project, old = check_slot(db)
+        self.check_at = 0
+        self.check()
+        latest, state = agent.snapshot(row)
+        if latest["id"] != turn or not state:
+            raise HistoryError("connect_changed")
+        data = dict(
+            source=cfg[2],
+            latest_id=stop_id(cfg, agent.thread, prior["id"]),
+            permission_mode=permission_mode(row),
+            live_id=mid,
+            started_at=started,
+            state=state,
+            steerable=bool(
+                state == "running"
+                and agent.direct_input
+                and project["desktop_steer_epoch"]
+                and project["steer"]
+                and row["project_key"]
+            ),
+        )
+        if row["project_key"]:
+            data["key_id"] = digest(row["project_key"].encode())[:24]
+        try:
+            receipt = self.send("history_connect", **data)
+        except HistoryError as exc:
+            if exc.args[0] != "upload":
+                raise
+            receipt = post(cfg, dict(action="history_connect_status", id=task["id"], source=cfg[2]))
+        if receipt.get("ok") is not True or receipt.get("live_id") != mid:
+            return
+        with mobile_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if check_slot(db) != (project, old):
+                return
+            db.execute(
+                "INSERT OR IGNORE INTO desktop_runs VALUES(?,?,?,?,?,?)",
+                (task["session"], task["scope"], agent.thread, turn, mid, started),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO live_watches VALUES(?,?,?,?)",
+                (task["session"], task["scope"], turn, row["history_epoch"]),
+            )
+            if project["progress"] and self.progress_allowed:
+                register_progress(db, task["scope"], task["session"], mid, "desktop")
+
     def connect(self, agent):
         """Prepare an independent composer. No thread/resume or model calls here."""
         cfg, row, job = self.cfg, self.row, self.job
@@ -4718,7 +5026,9 @@ class HistoryUpload:
             or not re.fullmatch("[0-9a-f]{64}", session)
             or not valid_job_id({"id": job.get("latest_id")})
             or job.get("prompts")
-            or set(job) - {"id", "project", "kind", "session", "prompts", "latest_id", "limit"}
+            or type(job.get("live", False)) is not bool
+            or set(job)
+            - {"id", "project", "kind", "session", "prompts", "latest_id", "limit", "live"}
         ):
             raise HistoryError("connect_changed")
 
@@ -4733,6 +5043,8 @@ class HistoryUpload:
             generation=self.generation,
             stamp=int(time.time()),
         )
+        if job.get("live") and (info.get("status") or {}).get("type") == "active":
+            return self.watch(agent, task)
         with mobile_db() as db:
             project, task["prior"] = connection_slot(db, cfg, task)
 
@@ -4878,6 +5190,7 @@ class HistoryUpload:
             if self.job["kind"] == "connect":
                 with history_step("connect_changed"):
                     return self.connect(agent)
+            hint = {}
             if self.job["kind"] == "discover":
                 with history_step("list"):
                     entries = discover_history(
@@ -4889,8 +5202,10 @@ class HistoryUpload:
                     self.batches("entries", entries)
             else:
                 with history_step("turns"):
-                    self.batches("turns", saved_turns(agent, self.cfg, self.row, self.job))
-        self.send("history_finish", status="completed")
+                    self.batches(
+                        "turns", saved_turns(agent, self.cfg, self.row, self.job, hint=hint)
+                    )
+        self.send("history_finish", status="completed", **(hint if self.hints_enabled else {}))
 
 
 def history_once(cfg):
@@ -4946,7 +5261,14 @@ def history_once(cfg):
         )
         for label, row in rows.items()
     ]
-    job = post(cfg, dict(action="history_claim", source=cfg[2], projects=projects))["job"]
+    claim = dict(action="history_claim", source=cfg[2], projects=projects)
+    try:
+        job = post(cfg, dict(claim, live=True))["job"]
+    except AgentNoteError as exc:
+        # Older services reject the optional capability before claiming a job.
+        if "HTTP 422" not in str(exc):
+            raise
+        job = post(cfg, claim)["job"]
     if not rows:
         with mobile_db() as db:
             db.execute(
@@ -5581,7 +5903,7 @@ def observe_worker(cfg, watch):
             observe_desktop(cfg, refresh=refresh, sent=sent)
         except BRIDGE_ERRORS:
             print("暂时无法确认电脑任务状态，将稍后重试。", file=sys.stderr)
-        time.sleep(PROGRESS_INTERVAL)
+        time.sleep(4)
 
 
 def handle_task(cfg, job, row, recovery):
@@ -5936,7 +6258,7 @@ def bridge(once=False, check=False, *, background=False):
             create_count = len(create_projects(db, profile_id(cfg)))
         require(
             not history_count or compatible_service(data["version"], 7),
-            "历史同步需要 v0.7 至 v0.13 云端。",
+            "历史同步需要 v0.7 至 v0.14 云端。",
         )
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
         require(code == 404, f"发送端权限检查失败，HTTP {code}。")
@@ -6498,7 +6820,7 @@ def start():
     with start_guard(cfg):
         version = check_start()
         if old is None:
-            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.13 云端。")
+            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.14 云端。")
             require(
                 post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
                 "服务器不支持继承电脑权限，请先升级。",

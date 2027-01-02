@@ -803,9 +803,12 @@ def connect_history_loopback(page, origin, tokens, http, output=None):
         return post_api(http, origin, "messages", tokens["agent"], action=action, **body)
 
     def claim():
-        return send("history_claim", source=source, projects=[dict(project=project, prompts=True)])[
-            "job"
-        ]
+        return send(
+            "history_claim",
+            source=source,
+            live=True,
+            projects=[dict(project=project, prompts=True)],
+        )["job"]
 
     def request(kind, **options):
         result = post_api(
@@ -914,7 +917,12 @@ def connect_history_loopback(page, origin, tokens, http, output=None):
         assert job["kind"] == "connect" and job["id"] == issued.value.json()["id"]
         assert job["latest_id"] == latest
         assert connects[-1] == dict(
-            action="history_request", kind="connect", session=session, latest_id=latest, **scope
+            action="history_request",
+            kind="connect",
+            session=session,
+            latest_id=latest,
+            live=True,
+            **scope,
         )
         return job["id"]
 

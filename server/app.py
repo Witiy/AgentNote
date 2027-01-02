@@ -1,4 +1,4 @@
-"""AgentNote v0.13. All inbox and conversation operations use authenticated account scope.
+"""AgentNote v0.14. All inbox and conversation operations use authenticated account scope.
 
 The existing HTTPS gateway accepts a narrow list of paths. Actions share those paths
 and their original phone/agent role boundaries, including on migrated installations.
@@ -149,7 +149,15 @@ def setup(db):
         for table, fields in (
             (
                 "an_history_jobs",
-                ("titles INTEGER NOT NULL DEFAULT 0", "recover_id TEXT", "latest_id TEXT"),
+                (
+                    "titles INTEGER NOT NULL DEFAULT 0",
+                    "recover_id TEXT",
+                    "latest_id TEXT",
+                    "live INTEGER NOT NULL DEFAULT 0",
+                    "live_id TEXT",
+                    "live_digest TEXT",
+                    "live_state TEXT",
+                ),
             ),
             ("an_history_entries", ("title TEXT", "preview TEXT")),
             ("an_history_turns", ("past_reply_id TEXT",)),
@@ -170,6 +178,7 @@ def setup(db):
                     "terminal INTEGER NOT NULL DEFAULT 0",
                     "claim_expired INTEGER NOT NULL DEFAULT 0",
                     "phone_stopped INTEGER NOT NULL DEFAULT 0",
+                    "desktop_key TEXT",
                 ),
             ),
             (
@@ -179,6 +188,7 @@ def setup(db):
                     "approval_at INTEGER",
                     "progress TEXT",
                     "stopped_mid TEXT",
+                    "desktop_key TEXT",
                 ),
             ),
             (
@@ -215,6 +225,16 @@ def setup(db):
                       AFTER UPDATE OF mid ON an_activity
                       WHEN OLD.mid IS NOT NEW.mid AND NEW.progress IS NOT NULL BEGIN
                         UPDATE an_activity SET progress=NULL WHERE rowid=NEW.rowid;
+                      END""")
+        # An activity row can be reused. Never transfer a grant or pending
+        # instructions from a previous turn to its successor.
+        db.execute("""CREATE INDEX IF NOT EXISTS an_activity_mid ON an_activity(uid,mid)""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS an_reset_desktop_link
+                      AFTER UPDATE OF mid,state ON an_activity
+                      WHEN OLD.mid IS NOT NEW.mid OR NEW.state!='running' BEGIN
+                        UPDATE an_activity SET desktop_key=NULL WHERE rowid=NEW.rowid;
+                        DELETE FROM an_jobs WHERE uid=OLD.uid AND mid=OLD.mid
+                            AND desktop_key IS NOT NULL;
                       END""")
         db.execute("""CREATE TRIGGER IF NOT EXISTS an_reset_job_progress
                       AFTER UPDATE OF status ON an_jobs
@@ -261,10 +281,17 @@ def cleanup(db, t, uid):
     life = mobile_settings(db, uid).retention * 86400
     db.execute("DELETE FROM messages WHERE created_at<=?", (t - life,))
     db.execute("DELETE FROM an_chunks WHERE uid=? AND stamp<=?", (uid, t - 600))
-    for table in ("an_jobs", "an_notes"):
-        db.execute(
-            f"DELETE FROM {table} WHERE uid=? AND mid NOT IN (SELECT id FROM messages)", (uid,)
-        )
+    db.execute("DELETE FROM an_notes WHERE uid=? AND mid NOT IN (SELECT id FROM messages)", (uid,))
+    # Desktop steers precede their real Stop message. Keep only those for
+    # a still-active turn until Stop takes ownership of the transcript.
+    db.execute(
+        """DELETE FROM an_jobs WHERE uid=? AND mid NOT IN (SELECT id FROM messages)
+           AND (desktop_key IS NULL OR NOT EXISTS (
+             SELECT 1 FROM an_activity a WHERE a.uid=an_jobs.uid AND a.mid=an_jobs.mid
+             AND a.device=an_jobs.device AND a.session=an_jobs.session AND a.project=an_jobs.project
+             AND a.state='running' AND a.stamp>? AND a.last_heartbeat>?))""",
+        (uid, t - life, t - RUN_IDLE_LIMIT),
+    )
     # A project-level pause is a privacy preference. Retain its opaque scope
     # even after the last message ages out, never the deleted content or title.
     purge_inputs(db, uid, t)
@@ -649,6 +676,15 @@ def cancel_blocked_replies(db, uid, cfg, policy):
         for key, ticket in list(pending_approvals.items()):
             if key[0] == uid and not accepts_reply(cfg, policy, ticket.request.project):
                 pending_approvals.pop(key)
+    for row in db.execute(
+        "SELECT mid,project FROM an_activity WHERE uid=? AND desktop_key IS NOT NULL", (uid,)
+    ).fetchall():
+        project = row["project"]
+        if not cfg.allowed(project)["sync"] or not accepts_reply(cfg, policy, project):
+            cancel_desktop_steers(db, uid, row["mid"], now())
+            db.execute(
+                "UPDATE an_activity SET desktop_key=NULL WHERE uid=? AND mid=?", (uid, row["mid"])
+            )
     # Only unclaimed follow-ups are known not to have been submitted.
     # A subsequent change to the settings must not release a queued turn.
     for (project,) in db.execute(
@@ -1034,7 +1070,7 @@ def followups(db, uid, mids):
              updated,started_at,last_heartbeat,approval_at,not_submitted,phone,terminal,claim_expired,after_turn,model,effort,phone_stopped,
              (SELECT h.mid FROM an_history_turns h WHERE h.uid=an_jobs.uid
               AND h.past_reply_id=an_jobs.id AND h.imported>?) AS history_result_id
-         FROM an_jobs WHERE uid=? AND mid IN ({marks}) ORDER BY rowid""",
+         FROM an_jobs WHERE uid=? AND desktop_key IS NULL AND mid IN ({marks}) ORDER BY rowid""",
         (now() - HISTORY_TTL, uid, *mids),
     )
     result = {}
@@ -1182,7 +1218,10 @@ def cards(db, rows, cfg, uid, detail=False):
     ]
     mids = [r["id"] for r in result if r["session"] and r["category"] == "stop"]
     titles = notice_titles(db, uid, mids, now() - cfg.retention * 86400)
+    steers = desktop_steers(db, uid, mids) if detail else {}
     for item in result:
+        if item["id"] in steers:
+            item["desktop_steers"] = steers[item["id"]]
         if item["id"] in titles:
             item["notice_title"] = titles[item["id"]]
         if item["category"] == "stop" and item["project"] in disabled:
@@ -1327,6 +1366,104 @@ def organize(db, uid, data):
     return {"ok": True}
 
 
+def desktop_turn(db, uid, mid):
+    return db.execute("SELECT * FROM an_activity WHERE uid=? AND mid=?", (uid, mid)).fetchone()
+
+
+def desktop_steers(db, uid, mids):
+    """A desktop turn owns its steers before and after its genuine Stop."""
+    if not mids:
+        return {}
+    marks = ",".join("?" for _ in mids)
+    result = {}
+    for row in db.execute(
+        f"""SELECT mid,id,mode,status,text,error,created_at FROM an_jobs WHERE uid=?
+            AND desktop_key IS NOT NULL AND mid IN ({marks}) ORDER BY rowid""",
+        (uid, *mids),
+    ):
+        item = dict(row)
+        result.setdefault(item.pop("mid"), []).append(item)
+    return result
+
+
+def desktop_can_steer(db, row, cfg, t):
+    """Revalidate the exact live grant at enqueue, claim and pre-submission."""
+    if not (
+        row
+        and row["desktop_key"]
+        and row["state"] == "running"
+        and row["after_seq"] >= 0
+        and row["last_heartbeat"]
+        and row["last_heartbeat"] > t - HEARTBEAT_STALE
+        and row["approval_at"] is None
+        and row["stamp"] > t - cfg.retention * 86400
+        and cfg.allowed(row["project"])["sync"]
+        and accepts_reply(cfg, prefs.read(db), row["project"])
+        and device_enabled(row["uid"], row["device"], db)
+    ):
+        return False
+    scope = history_scope(row)
+    if db.execute(
+        """SELECT 1 FROM an_jobs j JOIN messages m ON m.id=j.mid
+           WHERE j.uid=? AND j.device=? AND (j.device!='owner' OR m.source=?)
+           AND j.project=? AND j.session=? AND j.mode='reply'
+           AND j.status IN ('queued','received','running') LIMIT 1""",
+        (*scope, row["session"]),
+    ).fetchone():
+        return False
+    control = interrupt_list(row["uid"]).get((*scope, row["session"], "desktop", row["mid"]))
+    if control and control["state"] in ("queued", "checking", "stopping", "interrupted"):
+        return False
+    return not desktop_approval(db, scope, row["session"])
+
+
+def desktop_approval(db, scope, session):
+    # A fresh native request can race a heartbeat sampled in the previous phase.
+    uid, device, origin, project = scope
+    with approval_lock:
+        return any(
+            key[0] == uid
+            and ticket.device == device
+            and ticket.request.project == project
+            and ticket.request.session == session
+            and (device != "owner" or ticket.request.source == origin)
+            and approval_valid(db, key, ticket)
+            for key, ticket in pending_approvals.items()
+        )
+
+
+def desktop_live(db, uid, cfg, entry, t):
+    if entry["state"] == "running" or entry["task"] not in ("running", "approval", "disconnected"):
+        return None
+    scope = project_scope(uid, entry["device"], entry["source"], entry["project"])
+    row = db.execute(
+        f"""SELECT * FROM an_activity WHERE {CHAT_KEY} AND state='running'
+            AND started=? AND after_seq>=0 AND stamp>? AND coalesce(last_heartbeat,stamp)>?""",
+        (
+            *scope,
+            entry["session"],
+            entry["started_at"],
+            t - cfg.retention * 86400,
+            t - RUN_IDLE_LIMIT,
+        ),
+    ).fetchone()
+    if not row:
+        return None
+    mid = row["mid"]
+    result = dict(id=mid, steerable=False, steers=desktop_steers(db, uid, [mid]).get(mid, []))
+    if entry["task"] == "running" and desktop_can_steer(db, row, cfg, t):
+        result.update(steerable=True, permission_mode="inherit", key_id=row["desktop_key"])
+    return result
+
+
+def cancel_desktop_steers(db, uid, mid, t):
+    db.execute(
+        """UPDATE an_jobs SET status='failed',error='本轮已结束或授权已变化，未确认追加。',updated=?,proof=NULL
+           WHERE uid=? AND mid=? AND desktop_key IS NOT NULL AND status IN ('queued','received')""",
+        (t, uid, mid),
+    )
+
+
 def activity(db, actor, data):
     t = now()
     uid = actor.uid
@@ -1334,6 +1471,16 @@ def activity(db, actor, data):
     mid = str(data.id)
     scope = project_scope(uid, actor.device, data.source, data.project)
     started = data.started_at if data.started_at is not None else t
+    existing = desktop_turn(db, uid, mid)
+    collision = existing and (
+        history_scope(existing) != scope or existing["session"] != data.session
+    )
+    if (
+        (collision and (existing["state"] != "running" or existing["after_seq"] >= 0))
+        or db.execute("SELECT 1 FROM an_jobs WHERE uid=? AND id=?", (uid, mid)).fetchone()
+        or create_row(db, uid, mid)
+    ):
+        return {"ok": True}
     # Never manufacture an active turn from an old terminal event. An exact
     # interrupt can still close a long turn after sharing was switched off.
     closing = (
@@ -1384,6 +1531,8 @@ def activity(db, actor, data):
     after_seq = latest_row["seq"] if latest_row else (0 if preview else -1)
     if data.state == "interrupted" and not closing:
         after_seq = -1
+    if collision and after_seq < 0:
+        return {"ok": True}
     if db.execute(
         """SELECT 1 FROM an_jobs j JOIN messages original ON original.id=j.mid
         WHERE j.uid=? AND j.device=? AND j.project=? AND j.session=?
@@ -1425,6 +1574,13 @@ def activity(db, actor, data):
         ),
     )
     if saved.rowcount and after_seq >= 0:
+        # A hidden, unconfirmed first Hook from another credential must not
+        # reserve the ID of an established chat. It has no prompt or steers.
+        if collision:
+            db.execute(
+                "DELETE FROM an_activity WHERE uid=? AND mid=? AND after_seq<0",
+                (uid, mid),
+            )
         set_topic(db, scope, "", prompt_allowed=data.prompt_allowed)
     return {"ok": True}
 
@@ -2332,8 +2488,10 @@ def erase_records(db, scope, row, mode, ids, t):
         parents = {r["parent_id"] for r in actual if r["mid"] in native and r["parent_id"]}
         native.update(r["mid"] for r in actual if r["mobile_start"] and r["mid"] in parents)
         db.executemany(
-            "DELETE FROM an_jobs WHERE uid=? AND mid=?", [(uid, mid) for mid in parents | native]
+            "DELETE FROM an_jobs WHERE uid=? AND mid=? AND desktop_key IS NULL",
+            [(uid, mid) for mid in parents - native],
         )
+        db.executemany("DELETE FROM an_jobs WHERE uid=? AND mid=?", [(uid, mid) for mid in native])
         remove_messages(db, uid, device, native)
     if mode in ("all", "delete") or (mode == "selected" and len(native) == len(actual)):
         db.execute(f"DELETE FROM an_activity WHERE {CHAT_KEY}", key)
@@ -2666,6 +2824,21 @@ def inbox_snapshot(request, id, session, device, archived, source, catalog, chat
             extra["history_revision"] = scopes[0]["history_revision"] if scopes else None
             if not before:
                 extra["pending_input"] = pending_input(db, uid, cfg, extra["conversation"], t)
+                if scopes and (live := desktop_live(db, uid, cfg, scopes[0], t)):
+                    scopes[0]["desktop_live"] = live
+                elif scopes and scopes[0].get("stub"):
+                    # A snapshot from an explicit sync is descriptive only. It
+                    # never acts as a binding, heartbeat or permission ticket.
+                    entry = scopes[0]
+                    scope = project_scope(uid, entry["device"], entry["source"], entry["project"])
+                    hint = db.execute(
+                        f"""SELECT live_state FROM an_history_jobs WHERE {CHAT_KEY}
+                        AND kind='sync' AND status='completed' AND stamp>?
+                        ORDER BY stamp DESC,rowid DESC LIMIT 1""",
+                        (*scope, entry["session"], t - 120),
+                    ).fetchone()
+                    if hint and hint[0] and history_grant(db, cfg, scope) is not None:
+                        entry["live_hint"] = hint[0]
                 steps = pending_progress(db, uid, cfg, extra["conversation"], t)
                 if steps:
                     extra["pending_progress"] = steps
@@ -2735,6 +2908,7 @@ def inbox_snapshot(request, id, session, device, archived, source, catalog, chat
             "media_actions": True,
             "file_actions": True,
             "history_connect": True,
+            "desktop_live": True,
             "inbox_actions": True,
             "settings_revision": prefs.read(db).revision,
             "mobile": {"expanded": cfg.expanded, "reply": cfg.reply, "revision": cfg.revision},
@@ -3002,7 +3176,7 @@ def heartbeat(db, actor, data):
                 continue
             key = (*scope, task.session, mid)
             row = db.execute(
-                f"""SELECT approval_at,progress FROM an_activity WHERE {CHAT_KEY} AND mid=?
+                f"""SELECT approval_at,progress,desktop_key FROM an_activity WHERE {CHAT_KEY} AND mid=?
                     AND state='running' AND coalesce(last_heartbeat,stamp)>? AND stamp>?""",
                 (*key, t - RUN_IDLE_LIMIT, t - cfg.retention * 86400),
             ).fetchone()
@@ -3072,10 +3246,16 @@ def heartbeat(db, actor, data):
         elif task.state == "running":
             approval = None
         if task.kind == "desktop":
+            if approval is None and desktop_approval(db, scope, task.session):
+                approval = row["approval_at"] or t
+            link = task.desktop_link
+            grant = link.key_id if link and link.steerable and allowed["reply"] else None
+            if row["desktop_key"] and row["desktop_key"] != grant:
+                cancel_desktop_steers(db, uid, mid, t)
             db.execute(
-                f"""UPDATE an_activity SET last_heartbeat=?,approval_at=?,after_seq=max(0,after_seq)
-                    WHERE {CHAT_KEY} AND mid=?""",
-                (t, approval, *key),
+                f"""UPDATE an_activity SET last_heartbeat=?,approval_at=?,after_seq=max(0,after_seq),
+                    desktop_key=? WHERE {CHAT_KEY} AND mid=?""",
+                (t, approval, grant, *key),
             )
         else:
             db.execute(
@@ -3088,9 +3268,21 @@ def heartbeat(db, actor, data):
         if expired:
             result["expired"] = expired
         return result
+    result = dict(active=active)
     if any(task.progress for task in data.tasks):
-        return dict(active=active, progress_received=progress_received)
-    return dict(active=active)
+        result["progress_received"] = progress_received
+    if active and any(task.kind == "desktop" for task in data.tasks):
+        marks = ",".join("?" for _ in active)
+        pending = db.execute(
+            f"""SELECT DISTINCT j.mid FROM an_jobs j JOIN an_activity a
+                ON a.uid=j.uid AND a.mid=j.mid AND a.desktop_key=j.desktop_key
+                WHERE j.uid=? AND j.device=? AND j.status='queued' AND j.mid IN ({marks})
+                AND a.approval_at IS NULL AND a.last_heartbeat>?""",
+            (uid, actor.device, *active, t - HEARTBEAT_STALE),
+        ).fetchall()
+        if pending:
+            result["desktop_pending"] = [r[0] for r in pending]
+    return result
 
 
 def job_valid(db, actor, request, cfg):
@@ -3131,6 +3323,18 @@ def job_valid(db, actor, request, cfg):
         or not device_enabled(actor.uid, job["phone"], db)
     ):
         return False
+    if job["desktop_key"]:
+        row = desktop_turn(db, actor.uid, job["mid"])
+        return bool(
+            row
+            and request.source
+            and inherited
+            and row["session"] == job["session"]
+            and history_scope(row)
+            == project_scope(actor.uid, actor.device, request.source, request.project)
+            and row["desktop_key"] == job["desktop_key"]
+            and desktop_can_steer(db, row, cfg, t)
+        )
     if job["mode"] == "steer":
         parent = job_for(db, actor, job["running_id"])
         if (
@@ -3199,6 +3403,59 @@ def replace_unsubmitted(db, uid, previous, row, data):
     db.execute("DELETE FROM an_jobs WHERE uid=? AND id=?", (uid, previous["id"]))
 
 
+def enqueue_desktop(db, turn, data, actor, t):
+    uid, mid, jid = actor.uid, turn["mid"], str(data.id)
+    if (
+        str(data.running_id) != mid
+        or data.permission_mode != "inherit"
+        or create_row(db, uid, jid)
+        or desktop_turn(db, uid, jid)
+        or request_retired(db, uid, jid)
+        or not desktop_can_steer(db, turn, mobile_settings(db, uid), t)
+    ):
+        raise HTTPException(409, "当前电脑回合无法接收补充，请刷新后核对。")
+    old = db.execute("SELECT * FROM an_jobs WHERE uid=? AND id=?", (uid, jid)).fetchone()
+    if old:
+        if (
+            old["mid"] != mid
+            or old["desktop_key"] != turn["desktop_key"]
+            or old["phone"] != actor.device
+            or old["text"] != data.text
+            or old["proof"] != data.proof
+        ):
+            raise HTTPException(409, "该追问编号已用于其他内容。")
+        return {"ok": True, "status": old["status"]}
+    if (
+        db.execute(
+            "SELECT count(*) FROM an_jobs WHERE uid=? AND mid=? AND desktop_key IS NOT NULL",
+            (uid, mid),
+        ).fetchone()[0]
+        >= 8
+    ):
+        raise HTTPException(429, "每轮最多补充八次。")
+    db.execute(
+        """INSERT INTO an_jobs(uid,id,device,mid,session,project,mode,running_id,text,
+           created_at,status,updated,phone,permission_mode,proof,desktop_key)
+           VALUES(?,?,?,?,?,?,'steer',?,?,?,'queued',?,?,'inherit',?,?)""",
+        (
+            uid,
+            jid,
+            turn["device"],
+            mid,
+            turn["session"],
+            turn["project"],
+            mid,
+            data.text,
+            t,
+            t,
+            actor.device,
+            data.proof,
+            turn["desktop_key"],
+        ),
+    )
+    return {"ok": True, "status": "queued"}
+
+
 def enqueue(db, row, data, actor, t):
     mid = row["id"]
     uid = actor.uid
@@ -3214,12 +3471,13 @@ def enqueue(db, row, data, actor, t):
         raise HTTPException(409, "权限模式不匹配，请刷新收件箱并核对原消息。")
     if create_row(db, uid, jid) or (mode == "reply" and row["mobile_start"] and not after):
         raise HTTPException(409, "不能将新建请求重复用于续聊。")
-    if request_retired(db, uid, jid):
+    if desktop_turn(db, uid, jid) or request_retired(db, uid, jid):
         raise HTTPException(409, "追问编号已失效，请核对本轮最新状态。")
     existing = db.execute("SELECT * FROM an_jobs WHERE uid=? AND id=?", (uid, jid)).fetchone()
     if existing:
         if (
-            existing["mid"] != mid
+            existing["desktop_key"]
+            or existing["mid"] != mid
             or existing["text"] != data.text
             or existing["mode"] != mode
             or existing["running_id"] != running
@@ -3323,6 +3581,55 @@ def enqueue(db, row, data, actor, t):
     return {"ok": True, "status": "queued"}
 
 
+def receive_job(db, actor, cfg, row, t, note=None):
+    uid = actor.uid
+    db.execute(
+        "UPDATE an_jobs SET status='received',updated=? WHERE uid=? AND id=?",
+        (t, uid, row["id"]),
+    )
+    return {
+        "job": {
+            "id": row["id"],
+            "mode": row["mode"],
+            "session": row["session"],
+            "parent_id": row["mid"],
+            "text": row["text"],
+            "project": row["project"],
+            "permission_mode": row["permission_mode"],
+            "proof": row["proof"],
+            "running_id": row["running_id"],
+            **{k: row[k] for k in ("continue_after", "after_turn", "model", "effort") if row[k]},
+            "progress_sync": row["mode"] == "reply"
+            and live_enabled(
+                db, cfg, project_scope(uid, actor.device, note["source"], row["project"])
+            ),
+        }
+    }
+
+
+def claim_desktop(db, actor, data, turn, t):
+    uid = actor.uid
+    cfg = mobile_settings(db, uid)
+    if (
+        turn["device"] != actor.device
+        or turn["session"] not in data.sessions
+        or (actor.device == "owner" and turn["origin"] != data.source)
+        or not desktop_can_steer(db, turn, cfg, t)
+    ):
+        return {"job": None}
+    rows = db.execute(
+        """SELECT * FROM an_jobs WHERE uid=? AND device=? AND session=? AND project=?
+            AND mid=? AND running_id=mid AND desktop_key=? AND status='queued' ORDER BY rowid""",
+        (uid, actor.device, turn["session"], turn["project"], turn["mid"], turn["desktop_key"]),
+    ).fetchall()
+    for row in rows:
+        if not device_enabled(uid, row["phone"], db):
+            finish(db, uid, row["id"], "failed", "手机已解绑。", t=t)
+            continue
+        return receive_job(db, actor, cfg, row, t)
+    return {"job": None}
+
+
 def claim(db, actor, data):
     # Transactions use BEGIN IMMEDIATE. One worker, one delivery even on simultaneous polls.
     t = now()
@@ -3334,6 +3641,9 @@ def claim(db, actor, data):
     expire(db, uid, t)
     running = str(data.running_id) if data.running_id else None
     if running:
+        turn = desktop_turn(db, uid, running)
+        if turn:
+            return claim_desktop(db, actor, data, turn, t)
         primary = job_for(db, actor, running)
         if not can_steer(primary, t) or not device_enabled(uid, primary["phone"], db):
             return {"job": None}
@@ -3341,7 +3651,7 @@ def claim(db, actor, data):
     marks = ",".join("?" for _ in data.sessions)
     rows = db.execute(
         f"""SELECT q.* FROM an_jobs q WHERE q.uid=? AND q.device=? AND q.status='queued'
-        AND q.running_id IS ? AND q.session IN ({marks})
+        AND q.desktop_key IS NULL AND q.running_id IS ? AND q.session IN ({marks})
         AND (q.mode='steer' OR NOT EXISTS (
             SELECT 1 FROM an_jobs busy WHERE busy.uid=q.uid AND busy.device=q.device
             AND busy.session=q.session AND busy.status='running' AND busy.mode='reply'))
@@ -3386,30 +3696,7 @@ def claim(db, actor, data):
         ):
             finish(db, uid, row["id"], "failed", "原会话已更新或续聊已关闭。")
             continue
-        db.execute(
-            "UPDATE an_jobs SET status='received',updated=? WHERE uid=? AND id=?",
-            (t, uid, row["id"]),
-        )
-        return {
-            "job": {
-                "id": row["id"],
-                "mode": row["mode"],
-                "session": row["session"],
-                "parent_id": row["mid"],
-                "text": row["text"],
-                "project": row["project"],
-                "permission_mode": row["permission_mode"],
-                "proof": row["proof"],
-                "running_id": row["running_id"],
-                **{
-                    k: row[k] for k in ("continue_after", "after_turn", "model", "effort") if row[k]
-                },
-                "progress_sync": row["mode"] == "reply"
-                and live_enabled(
-                    db, cfg, project_scope(uid, actor.device, note["source"], row["project"])
-                ),
-            }
-        }
+        return receive_job(db, actor, cfg, row, t, note)
     return {"job": None}
 
 
@@ -3501,6 +3788,11 @@ def reply(mid: UUID4, data: Reply | wire.Followup):
     with connect(True) as db:
         row = lookup(db, str(mid))
         if not row:
+            if isinstance(data, wire.Followup) and data.action == "steer":
+                actor = identity()
+                turn = desktop_turn(db, actor.uid, str(mid))
+                if turn:
+                    return enqueue_desktop(db, turn, data, actor, now())
             raise HTTPException(404, "问题不存在。")
         if isinstance(data, wire.Followup):
             return enqueue(db, row, data, identity(), now())
@@ -3750,9 +4042,11 @@ def phone_create(db, actor, data):
     # Keep only an anonymous replay marker after clearing a chat. An old
     # signed first message must not start another thread after deletion.
     marker = digest("agentnote.create.v1:" + jid)
-    if db.execute(
-        "SELECT 1 FROM an_jobs WHERE uid=? AND id=?", (uid, jid)
-    ).fetchone() or request_retired(db, uid, jid):
+    if (
+        db.execute("SELECT 1 FROM an_jobs WHERE uid=? AND id=?", (uid, jid)).fetchone()
+        or desktop_turn(db, uid, jid)
+        or request_retired(db, uid, jid)
+    ):
         raise HTTPException(409, "该请求已处理，请核对原对话。")
     scope = project_scope(uid, data.device, data.source, data.project)
     cfg = mobile_settings(db, uid)
@@ -4032,7 +4326,7 @@ def recovery_target(db, scope, session, recover_id):
     return parent
 
 
-def check_connection(db, cfg, scope, session, latest_id, t):
+def check_connection(db, cfg, scope, session, latest_id, t, *, live=False):
     """Only a still-visible, history-only conversation may get a new anchor."""
     uid, device, origin, project = scope
     if not accepts_reply(cfg, prefs.read(db), project):
@@ -4040,23 +4334,39 @@ def check_connection(db, cfg, scope, session, latest_id, t):
     chats = conversation_catalog(
         db, uid, t - cfg.retention * 86400, (device, project, session, origin)
     )
-    if len(chats) != 1 or not chats[0].get("stub"):
+    # The submit Hook or a permission notice can win the race with connect.
+    # It is still the same historical anchor only if there is no native Stop.
+    if len(chats) != 1 or (
+        not chats[0].get("stub")
+        and (
+            not live
+            or db.execute(
+                """SELECT 1 FROM an_notes n JOIN messages m ON m.id=n.mid
+            JOIN an_delivery d ON d.mid=m.id WHERE n.uid=? AND n.device=?
+            AND (n.device!='owner' OR m.source=?) AND n.project=? AND n.session=?
+            AND d.category='stop' AND m.created_at>?""",
+                (*scope, session, t - cfg.retention * 86400),
+            ).fetchone()
+        )
+    ):
         raise HTTPException(409, "对话已有更新或正在工作，请刷新后从最新回答继续。")
     # Same ordering as mixed_page. Never silently switch to another turn,
     # including when another phone refreshed the cache before this request.
     last = db.execute(
-        """SELECT mid FROM an_history_turns WHERE uid=? AND chat=? AND imported>?
+        f"""SELECT mid,created_at FROM an_history_turns WHERE uid=?
+           AND chat=(SELECT id FROM an_history_chats WHERE {CHAT_KEY}) AND imported>?
            AND full_text!='' ORDER BY created_at DESC,position,seq LIMIT 1""",
-        (uid, chats[0]["id"], t - HISTORY_TTL),
+        (uid, *scope, session, t - HISTORY_TTL),
     ).fetchone()
     if not last or last["mid"] != latest_id:
         raise HTTPException(409, HISTORY_FAILURES["connect_latest"])
     if db.execute(
         """SELECT 1 FROM an_jobs WHERE uid=? AND device=? AND project=? AND session=?
-           AND status IN ('queued','received','running') LIMIT 1""",
+           AND desktop_key IS NULL AND status IN ('queued','received','running') LIMIT 1""",
         (uid, device, project, session),
     ).fetchone():
         raise HTTPException(409, HISTORY_FAILURES["connect_busy"])
+    return last["created_at"]
 
 
 def request_history(db, actor, data):
@@ -4077,7 +4387,7 @@ def request_history(db, actor, data):
     if data.kind == "recover":
         recovery_target(db, scope, data.session, data.recover_id)
     if data.kind == "connect":
-        check_connection(db, cfg, scope, data.session, str(data.latest_id), t)
+        check_connection(db, cfg, scope, data.session, str(data.latest_id), t, live=data.live)
     if data.kind == "sync":
         known = conversation_catalog(
             db,
@@ -4114,8 +4424,8 @@ def request_history(db, actor, data):
     jid = str(uuid4())
     db.execute(
         """INSERT INTO an_history_jobs(uid,id,device,origin,project,session,phone,
-           kind,n,from_ts,to_ts,prompts,titles,status,stamp,recover_id,latest_id)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)""",
+           kind,n,from_ts,to_ts,prompts,titles,status,stamp,recover_id,latest_id,live)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
         (
             uid,
             jid,
@@ -4131,6 +4441,7 @@ def request_history(db, actor, data):
             t,
             str(data.recover_id) if data.recover_id else None,
             str(data.latest_id) if data.latest_id else None,
+            data.live,
         ),
     )
     return {"id": jid, "status": "queued"}
@@ -4175,6 +4486,8 @@ def history_status(db, uid, data):
     if not job:
         raise HTTPException(404, "请求已过期，请重新查找。")
     result = {k: job[k] for k in ("id", "kind", "status", "count", "error")}
+    if job["live_id"] and job["status"] == "completed":
+        result["watching"] = True
     if job["kind"] == "recover" and job["status"] == "failed":
         row = db.execute(
             "SELECT mid FROM an_jobs WHERE uid=? AND id=? AND mode='reply' AND terminal>0",
@@ -4268,19 +4581,24 @@ def claim_history(db, actor, data):
     expire_history(db, uid, t)
     cancel_blocked_history(db, uid)
     row = db.execute(
-        """SELECT id,kind,project,session,n AS 'limit',from_ts,to_ts,prompts,titles,recover_id,latest_id
+        """SELECT id,kind,project,session,n AS 'limit',from_ts,to_ts,prompts,titles,recover_id,latest_id,live
                FROM an_history_jobs WHERE uid=? AND device=? AND origin=? AND status='queued'
                ORDER BY rowid LIMIT 1""",
         source,
     ).fetchone()
     if not row:
         return {"job": None}
+    # An old Bridge keeps its original idle-only contract, including the
+    # exact request shape. A live handoff requires opt-in at both ends.
+    live = data.live and bool(row["live"])
     db.execute(
-        """UPDATE an_history_jobs SET status='running',stamp=?
+        """UPDATE an_history_jobs SET status='running',stamp=?,live=?
                  WHERE uid=? AND id=?""",
-        (t, uid, row["id"]),
+        (t, live, uid, row["id"]),
     )
-    payload = {k: v for k, v in dict(row).items() if v is not None}
+    payload = {k: v for k, v in dict(row).items() if v is not None and k != "live"}
+    if live:
+        payload["live"] = True
     payload["prompts"] = bool(row["prompts"])
     if row["kind"] == "connect":
         payload.pop("limit")
@@ -4292,6 +4610,7 @@ def claim_history(db, actor, data):
                 row["session"],
                 row["latest_id"],
                 t,
+                live=live,
             )
         except HTTPException as exc:
             db.execute(
@@ -4582,6 +4901,79 @@ def recover_answer(db, actor, request, data, t):
     return {"ok": True, "recovered_id": mid}
 
 
+def watch_desktop(db, job, data, previous, t):
+    """Attach to a verified active turn, without synthesizing a Stop or a binding."""
+    scope = history_scope(job)
+    uid, device, _, _ = scope
+    key = (*scope, job["session"])
+    mid = str(data.live_id)
+    alias = history_alias(key, mid)
+    # The short-lived claim verifies a fresh observation. The original
+    # start can precede the idle timeout for a still-running long task.
+    cutoff = t - mobile_settings(db, uid).retention * 86400
+    if (
+        not job["live"]
+        or data.started_at < previous
+        or data.started_at <= cutoff
+        or data.started_at > t + 60
+        or lookup(db, mid)
+        or prefs.suppressed(mid, t)
+        or erased(db, uid, device, mid)
+        or erased(db, uid, device, alias)
+        or create_row(db, uid, mid)
+        or db.execute("SELECT 1 FROM an_jobs WHERE uid=? AND id=?", (uid, mid)).fetchone()
+        or db.execute(
+            "SELECT 1 FROM an_history_turns WHERE uid=? AND mid IN (?,?)", (uid, mid, alias)
+        ).fetchone()
+        or db.execute("SELECT 1 FROM an_history_jobs WHERE uid=? AND id=?", (uid, mid)).fetchone()
+        or db.execute("SELECT 1 FROM an_history_chats WHERE uid=? AND id=?", (uid, mid)).fetchone()
+    ):
+        raise HTTPException(409, HISTORY_FAILURES["connect_changed"])
+    row = db.execute(f"SELECT * FROM an_activity WHERE {CHAT_KEY}", key).fetchone()
+    grant = data.key_id if data.steerable else None
+    approval = (
+        t if data.state == "approval" or desktop_approval(db, scope, job["session"]) else None
+    )
+    if row:
+        if row["mid"] != mid or row["state"] != "running" or row["stamp"] <= cutoff:
+            raise HTTPException(409, HISTORY_FAILURES["connect_changed"])
+        if row["desktop_key"] and row["desktop_key"] != grant:
+            cancel_desktop_steers(db, uid, mid, t)
+        db.execute(
+            f"""UPDATE an_activity SET after_seq=max(0,after_seq),last_heartbeat=?,
+                approval_at=?,desktop_key=? WHERE {CHAT_KEY}""",
+            (t, approval, grant, *key),
+        )
+    else:
+        if desktop_turn(db, uid, mid):
+            raise HTTPException(409, HISTORY_FAILURES["connect_changed"])
+        db.execute(
+            """INSERT INTO an_activity(uid,device,origin,project,session,mid,state,started,
+               stamp,after_seq,last_heartbeat,approval_at,desktop_key)
+               VALUES(?,?,?,?,?,?,'running',?,?,0,?,?,?)""",
+            (*key, mid, min(t, data.started_at), t, t, approval, grant),
+        )
+    db.execute(
+        """UPDATE an_history_jobs SET status='completed',live_id=?,live_digest=?,stamp=?
+           WHERE uid=? AND id=?""",
+        (mid, digest(data.model_dump_json()), t, uid, job["id"]),
+    )
+    return {"ok": True, "live_id": mid}
+
+
+def live_receipt(db, job, t):
+    turn = desktop_turn(db, job["uid"], job["live_id"])
+    return (
+        turn
+        and history_scope(turn) == history_scope(job)
+        and turn["session"] == job["session"]
+        and turn["state"] == "running"
+        and turn["last_heartbeat"]
+        and turn["last_heartbeat"] > t - RUN_IDLE_LIMIT
+        and accepts_reply(mobile_settings(db, job["uid"]), prefs.read(db), job["project"])
+    )
+
+
 def connect_history(db, actor, job, data, t):
     """A separate, silent continuation point. No cached text becomes a live Stop."""
     uid, jid = actor.uid, job["id"]
@@ -4591,7 +4983,19 @@ def connect_history(db, actor, job, data, t):
         or project_scope(uid, actor.device, data.source, job["project"]) != scope
     ):
         raise HTTPException(404, "未找到本机连接请求。")
-    check_connection(db, mobile_settings(db, uid), scope, job["session"], job["latest_id"], t)
+    if job["status"] == "completed":
+        if job["live_digest"] == digest(data.model_dump_json()) and live_receipt(db, job, t):
+            return {"ok": True, "live_id": job["live_id"]}
+        raise HTTPException(409, HISTORY_FAILURES["connect_changed"])
+    previous = check_connection(
+        db,
+        mobile_settings(db, uid),
+        scope,
+        job["session"],
+        job["latest_id"],
+        t,
+        live=bool(data.live_id and job["live"]),
+    )
     actual = str(data.latest_id)
     if job["latest_id"] not in (actual, history_alias((*scope, job["session"]), actual)):
         db.execute(
@@ -4599,6 +5003,8 @@ def connect_history(db, actor, job, data, t):
             (HISTORY_FAILURES["connect_latest"], t, uid, jid),
         )
         return {"ok": True, "connected_id": None, "error": "connect_latest"}
+    if data.live_id:
+        return watch_desktop(db, job, data, previous, t)
     if lookup(db, jid) or erased(db, uid, actor.device, jid):
         raise HTTPException(409, "原会话连接编号已失效。")
     # Use the server-generated request ID, not an imported ID or local thread
@@ -4653,6 +5059,14 @@ def connection_receipt(db, actor, data):
             (HISTORY_FAILURES["connect_changed"], uid, jid),
         )
     cfg = mobile_settings(db, uid)
+    if (
+        job["live_id"]
+        and job["status"] == "completed"
+        and live_receipt(db, job, now())
+        and device_enabled(uid, job["phone"], db)
+        and history_grant(db, cfg, history_scope(job)) is not None
+    ):
+        return {"ok": True, "connected_id": None, "live_id": job["live_id"]}
     note = lookup(db, jid)
     valid = (
         job["status"] == "completed"
@@ -4677,8 +5091,15 @@ def submit_history(db, actor, data):
     jid = str(data.id)
     job = db.execute(
         """SELECT * FROM an_history_jobs WHERE uid=? AND device=? AND id=?
-              AND status='running' AND stamp>?""",
-        (uid, actor.device, jid, t - 300),
+              AND (status='running' OR (? AND status='completed' AND live_id IS NOT NULL))
+              AND stamp>?""",
+        (
+            uid,
+            actor.device,
+            jid,
+            isinstance(data, wire.HistoryConnect) and bool(data.live_id),
+            t - 300,
+        ),
     ).fetchone()
     if not job:
         raise HTTPException(404, "未找到本机有效的历史请求。")
@@ -4727,8 +5148,15 @@ def submit_history(db, actor, data):
                 fallback = "请确认电脑端已升级到 v0.9.4 或以上并重启 Bridge，再检查项目授权。"
             error = HISTORY_FAILURES.get(data.error, fallback)
         db.execute(
-            "UPDATE an_history_jobs SET status=?,error=?,stamp=? WHERE uid=? AND id=?",
-            (data.status, error, t, uid, jid),
+            "UPDATE an_history_jobs SET status=?,error=?,stamp=?,live_state=? WHERE uid=? AND id=?",
+            (
+                data.status,
+                error,
+                t,
+                data.live_state if job["kind"] == "sync" and data.status == "completed" else None,
+                uid,
+                jid,
+            ),
         )
         return {"ok": True}
     count = 0
@@ -4814,6 +5242,14 @@ def publish(db, actor, msg, tasks, *, recovered=False, approval_kind=None):
             # A delayed Hook retry must not replace a newer local binding.
             result["stale"] = True
         return result
+    turn = desktop_turn(db, uid, mid)
+    if turn and (
+        history_scope(turn) != scope
+        or turn["session"] != msg.session
+        or category != "stop"
+        or msg.job_id
+    ):
+        raise HTTPException(409, "当前电脑回合的来源或会话不一致。")
     if erased(db, uid, actor.device, mid) or (alias and erased(db, uid, actor.device, alias)):
         return prefs.remember(mid, "off", t)
     if (
@@ -4899,6 +5335,12 @@ def publish(db, actor, msg, tasks, *, recovered=False, approval_kind=None):
         current = clear_activity(db, scope, msg.session, mid, msg.job_id)
         if current and not msg.job_id:
             start, beat, revoked, progress = current
+            cancel_desktop_steers(db, uid, mid, t)
+            if mode == "off":
+                db.execute(
+                    "DELETE FROM an_jobs WHERE uid=? AND mid=? AND desktop_key IS NOT NULL",
+                    (uid, mid),
+                )
     if mode == "off":
         if msg.job_id:
             finish(
@@ -5287,6 +5729,7 @@ def dispatch(request: Request, data: dict, tasks: BackgroundTasks):
                     supports_approvals=result["reply"],
                     supports_native_approvals=True,
                     supports_heartbeat=True,
+                    supports_desktop_live=True,
                     supports_progress=True,
                     progress_sync=sharing,
                     supports_prompts=True,

@@ -26,6 +26,7 @@ python3 -m venv .venv
 .venv/bin/python -IB tests/workspace_smoke.py
 .venv/bin/python -IB tests/directory_ui_smoke.py
 .venv/bin/python -IB tests/conversation_ui_smoke.py
+.venv/bin/python -IB tests/desktop_live_ui_smoke.py
 .venv/bin/python -IB tests/settings_ui_smoke.py
 ```
 
@@ -34,6 +35,15 @@ python3 -m venv .venv
 登录回归覆盖脚本未加载、连接超时、设备存储受限、通知定位失败、退出后的迟到响应和重试。安装 Playwright WebKit 后，可用 `tests/login_smoke.py --webkit --screenshots /临时目录` 生成 390 × 844、3 倍像素密度的预览。可用 `WEBKIT_PATH` 指定可执行文件。
 
 工作台回归使用虚构数据和本机临时服务，涵盖多设备、通知定位、空项目置顶、新建签名、丢失提交响应和草稿隔离。使用 `tests/workspace_smoke.py --screenshots /临时目录` 生成 390 × 844、3 倍像素密度的预览。新建协议改动请同时检查 `test_mobile_manage.py`、`test_creation.py`、`test_create_bridge.py`。
+
+### 电脑任务与手机续聊
+
+本机需有支持 App Server、直接输入和 Hook 的 Codex CLI、Chromium 与 Playwright。使用两个独立连接、临时用户目录、本地模型响应和手机视口。第一条命令验证历史连接，第二条让 Codex 实际触发开始和完成 Hook。检查公开进展、同一轮的签名追加、最终回复去重和原会话下一轮。GitHub 的浏览器测试使用模拟状态，两项原生检查在本地单独运行。
+
+```bash
+.venv/bin/python -IB tests/native_desktop_smoke.py
+.venv/bin/python -IB tests/native_desktop_smoke.py --hook
+```
 
 ### 图表、运行过程和文件预览
 

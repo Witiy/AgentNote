@@ -1367,7 +1367,8 @@ function currentProgress(container, active) {
     return false;
   }
   const key = JSON.stringify(entries);
-  const identity = [active.info?.started_at, active.pending?.id, items[0]?.followup?.id].join('.');
+  const identity = [active.info?.started_at, active.info?.desktop_live?.id,
+    active.pending?.id, items[0]?.followup?.id].join('.');
   if (previous && previous.identity === identity && previous.events === key) return false;
   const block = element('section', 'turn live-progress', '');
   const label = element('div', 'author', '');
@@ -1748,6 +1749,8 @@ function conversationKey(item, steering = false, targetId = steering ? item.foll
     permissionMode(item),
     item.key_id,
   ];
+  // An activity ID identifies a desktop turn, not a mobile follow-up.
+  if (item.desktopRun) return 'desktop:' + JSON.stringify([...target, deviceId(item)]);
   if (targetId) target.push(targetId);
   return (steering ? 'steer:' : 'continue:') + JSON.stringify(target);
 }
@@ -2996,6 +2999,12 @@ function conversationInput(item, tools, root, steering) {
   let submitted = false;
   function update() {
     input.disabled = submitted || sending.has(key);
+    const uncertain = item.desktopRun && retryIds.has(key) && !input.disabled;
+    input.readOnly = !!uncertain;
+    if (uncertain) {
+      error.textContent = desktopUnconfirmed;
+      error.hidden = false;
+    }
     if (fileAdd) fileAdd.disabled = input.disabled;
     if (edit) edit.disabled = input.disabled || !!input.value;
     if (picker) picker.controls.disabled = input.disabled;
@@ -3003,7 +3012,8 @@ function conversationInput(item, tools, root, steering) {
       send.hidden = !verifier.action.hidden;
       verifier.action.disabled = input.disabled;
     }
-    send.disabled = input.disabled || picker?.invalid() || !input.value.trim() || (inherit && !verifier.ready());
+    send.disabled = input.disabled || uncertain || picker?.invalid() || !input.value.trim() ||
+      (inherit && !verifier.ready());
   }
   form.addEventListener('submission', ({ detail }) => {
     if (detail.key !== key) return;
@@ -3063,7 +3073,7 @@ function conversationInput(item, tools, root, steering) {
       text:outgoing,
       ...choice,
       ...(inherit ? { permission_mode: 'inherit' } : {}),
-      ...(steering ? { running_id: item.followup.id } : {}),
+      ...(steering ? { running_id: item.desktopRun ? item.id : item.followup.id } : {}),
       ...(after ? { continue_after: after.id } : {}),
     };
     sending.add(key);
@@ -3073,20 +3083,34 @@ function conversationInput(item, tools, root, steering) {
       if (fileAdd && !(await prepareFiles(item,key,request,item.id))) return;
       if (inherit && !(await verifier.sign(request))) return;
       if (!form.isConnected || auth !== token) return;
+      const active = item.desktopRun && desktopActivity();
+      if (item.desktopRun && (navigator.onLine === false || failedReads ||
+          !desktopCanSteer(active) || conversationKey(active) !== key)) {
+        show('无法确认电脑上的回合或权限，未提交。请刷新后核对。');
+        return;
+      }
       retryIds.set(key, request);
       persistDraft(key);
       posted = true;
-      await api('questions/' + encodeURIComponent(item.id) + '/reply', request);
+      const reply = await api('questions/' + encodeURIComponent(item.id) + '/reply', request);
+      if (item.desktopRun && reply.ok !== true) throw new Error('未确认补充');
       if (auth !== token) return;
       updateReply(item, key, request);
       show('已提交，等待发送端接收。');
     } catch (err) {
       if (auth !== token || (posted && !retryIds.has(key))) return;
-      const hint = err.status
+      // A lost desktop steer may already be running. Preserve the signed
+      // request ID until its receipt arrives instead of offering another send.
+      const unknown = item.desktopRun && posted && (!err.status || err.status >= 500 || err.status === 408);
+      if (item.desktopRun && !unknown) {
+        retryIds.delete(key);
+        persistDraft(key);
+      }
+      const hint = unknown ? desktopUnconfirmed : err.status
         ? err.message
         : '未确认发送结果。请先刷新，重试相同内容会沿用原编号。';
       updateReply(item, key, null, hint);
-      show(hint);
+      if (!unknown || !form.isConnected) show(hint);
     } finally {
       if (auth === token) {
         sending.delete(key);
@@ -3148,6 +3172,45 @@ function reconcileDrafts(item) {
     if (request?.id === entry.id) updateReply(item, key, request);
   }
 }
+const desktopUnconfirmed = '未确认这条补充是否送达，请刷新或到电脑核对，不要重复发送。';
+function desktopActivity() {
+  const row = thread?.info, live = row?.desktop_live;
+  if (!thread?.desktopLive || thread.fromCache || !live || !activeChat(row) ||
+      !row.device || !row.project || !row.session ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(live.id) ||
+      !['running', 'approval', 'disconnected', 'unknown'].includes(row.task)) return null;
+  // Only the chat detail can supply this capability. Do not inherit a previous
+  // answer's permission, key, attachment references, model or mobile job.
+  return {
+    ...scopeOf(row), desktopRun: true, id: live.id, permission_mode: live.permission_mode,
+    key_id: live.key_id, steerable: live.steerable, steers: Array.isArray(live.steers) ? live.steers : [],
+  };
+}
+function desktopCanSteer(active) {
+  return active?.steerable === true && permissionMode(active) === 'inherit' &&
+    thread.info.task === 'running' && !items.some(actionable);
+}
+function* desktopDrafts(row) {
+  if (!row) return;
+  for (const key of drafts.keys()) {
+    if (!key.startsWith('desktop:')) continue;
+    try {
+      const [id, device, session, project, , , scope] = JSON.parse(key.slice(8));
+      if (device === row.device && session === row.session && project === row.project && scope === deviceId(row))
+        yield { key, id };
+    } catch { /* Ignore malformed local storage. */ }
+  }
+}
+function reconcileDesktop(row) {
+  const active = desktopActivity();
+  for (const { key, id } of desktopDrafts(row)) {
+    const pending = retryIds.get(key);
+    if (!pending) continue;
+    const steers = active?.id === id ? active.steers :
+      items.find(i => !i.history && i.category === 'stop' && i.id === id && sameChat(i,row))?.desktop_steers;
+    if (steers?.some(entry => entry.id === pending.id)) updateReply({id}, key, pending);
+  }
+}
 function staleDraft(item, root) {
   const step = item.followup;
   // A new desktop turn or disabled project can arrive while this phone is typing.
@@ -3160,22 +3223,27 @@ function staleDraft(item, root) {
     if (turn !== step || !canContinue(item)) keys.push(conversationKey(item, false, turn.id));
   }
   const staleKey = keys.find((key) => drafts.has(key) && !sending.has(key));
-  if (staleKey) {
-    const note = element('div', 'answer', drafts.get(staleKey));
-    note.prepend(element('b', '', '本轮已无法提交，请核对后再发送'));
-    const controls = element('div', 'row', '');
-    controls.append(
-      copyControl(drafts.get(staleKey), '复制草稿'),
-      button('清除', 'plain', () => {
-        drafts.delete(staleKey);
-        modelChoices.delete(staleKey);
-        persistDraft(staleKey);
-        note.remove();
-      }),
-    );
-    note.append(controls);
-    root.append(note);
-  }
+  if (staleKey) showStaleDraft(staleKey, root);
+}
+function showStaleDraft(staleKey, root) {
+  const note = element('div', 'answer', drafts.get(staleKey));
+  const desktop = staleKey.startsWith('desktop:');
+  note.prepend(element('b', '', desktop
+    ? retryIds.has(staleKey) ? desktopUnconfirmed : '电脑回合或权限已变化，保留了原草稿。'
+    : '本轮已无法提交，请核对后再发送'));
+  const controls = element('div', 'row', '');
+  controls.append(
+    copyControl(drafts.get(staleKey), '复制草稿'),
+    button('清除', 'plain', () => {
+      drafts.delete(staleKey);
+      if (desktop) retryIds.delete(staleKey);
+      modelChoices.delete(staleKey);
+      persistDraft(staleKey);
+      note.remove();
+    }),
+  );
+  note.append(controls);
+  root.append(note);
 }
 $('readAll').onclick = async () => {
   const auth = token, folder = archived;
@@ -3513,11 +3581,16 @@ function tickBridges() {
       label = '桥接离线';
       hint = '可在原节点运行 ~/.local/bin/agentnote-client bridge --start。';
       state = 'offline';
+    } else if (desktopActivity()) {
+      label = '已连接';
+      hint = '正在跟踪电脑上的原回合，操作前会再次核对。';
+      state = 'online';
     } else if (row.stub) {
       const connect = historyConnect && row.history_count > 0;
       label = connect ? '尚未连接' : '仅供查看';
       hint = connect
-        ? '连接原会话后可从最新一轮继续，已导入的记录仍为只读。'
+        ? thread.desktopLive ? '连接后可查看运行进展，已导入的历史仍为只读。'
+          : '连接原会话后可从最新一轮继续，已导入的记录仍为只读。'
         : '同步的历史记录为只读。';
     } else if (status === 'loaded') {
       label = '已加载';
@@ -3562,7 +3635,7 @@ const taskLabels = {
   empty: '云端已清空',
 };
 function taskState(row) {
-  if (row?.stub) return row.count ? 'stored' : 'empty';
+  if (row?.stub && !['running','approval','disconnected'].includes(row.task)) return row.count ? 'stored' : 'empty';
   const state = row?.task || row?.state;
   return Object.hasOwn(taskLabels, state) ? state : 'unknown';
 }
@@ -4528,6 +4601,7 @@ async function requestHistory(row, opts, back) {
   if (isDiscovery) delete scope.session;
   const recovering = opts.kind === 'recover';
   const linking = opts.kind === 'connect';
+  if (linking && thread?.desktopLive) opts = { ...opts, live: true };
   const key = historyKey(row, isDiscovery, linking ? 'connect:' + opts.latest_id : opts.recover_id);
   const missing = new Set();
   if (opts.kind === 'sync')
@@ -4548,7 +4622,8 @@ async function requestHistory(row, opts, back) {
   content.append(
     progress,
     note(linking
-      ? '电脑会核对项目权限和最新一轮，不会发送消息。关闭此窗口后仍会继续核对。'
+      ? opts.live ? '电脑将核对授权和最新回合。若正在运行，将连接到这一轮查看进展，不会发送消息。'
+        : '电脑会核对项目权限和最新一轮，不会发送消息。关闭此窗口后仍会继续核对。'
       : '请保持电脑端 Bridge 在线。关闭此窗口不会取消已提交的请求。', 'desktop'),
   );
   const auth = token;
@@ -4586,16 +4661,20 @@ async function requestHistory(row, opts, back) {
       }
       pendingHistory.delete(key);
       if (linking) {
-        if (s.status !== 'completed' || s.count !== 1)
+        const watching = opts.live && s.watching === true;
+        if (s.status !== 'completed' || (!watching && s.count !== 1))
           throw { status: 409, message: s.error || '未能连接原会话，请刷新后核对。' };
         const current = thread;
-        await sync();
+        const synced = await sync();
         if (id !== sheetID || auth !== token || current !== thread) return;
         // A receipt alone never unlocks the composer. It needs the current
         // authorized server row, just like a live desktop answer.
-        if (!items.some((item) => item.id === jobID && item.connected && sameChat(item, row)))
+        if (!synced || !activeChat(row) || (watching
+          ? !desktopActivity()
+          : !items.some((item) => item.id === jobID && item.connected && sameChat(item, row))))
           throw { status: 409, message: '电脑已确认连接，请刷新对话以查看最新状态。' };
         closeHistory();
+        if (watching) show('已连接电脑上的当前回合。');
         requestAnimationFrame(() => {
           if (thread === current) jumpToEnd();
         });
@@ -4679,7 +4758,7 @@ async function requestHistory(row, opts, back) {
     if (id !== sheetID) return;
     if (linking) {
       content.replaceChildren(
-        note('请确认电脑端已升级到 v0.9.4 或以上，Bridge 在线，且项目已开启历史读取和手机追问。', 'desktop'),
+        note('请检查 Bridge 是否在线、项目是否开启历史读取和手机追问。连接运行中的回合需要电脑和云端都支持此功能。', 'desktop'),
         toolRow('同步历史记录', 'history', () => syncOptions(row, back), '先查看电脑上的最新回答'),
       );
       primary('返回对话', back);
@@ -5226,7 +5305,7 @@ function restoreWork() {
   cleanWorkStores(false);
   localWork((work) => {
     for (const { key, text, id, model, effort } of work.drafts) {
-      if (typeof key !== 'string' || !/^(continue|steer):\[/.test(key) || !safeDraft(text)) continue;
+      if (typeof key !== 'string' || !/^(continue|steer|desktop):\[/.test(key) || !safeDraft(text)) continue;
       drafts.set(key, text);
       if (key.startsWith('continue:') && typeof model === 'string' &&
           /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(model) && (!effort || Object.hasOwn(effortLabels, effort)))
@@ -6388,6 +6467,8 @@ function otherDrafts() {
   // Explicit copy only. Never restore another window's pending request ID.
   if (!workStore || !thread?.chat || cacheStore !== 'localStorage') return [];
   const keys = new Set();
+  const desktop = desktopActivity();
+  if (desktop) keys.add(conversationKey(desktop));
   for (const item of items) {
     keys.add(conversationKey(item));
     for (const { entry } of followupEntries(item.followup)) {
@@ -6485,6 +6566,7 @@ function beside(row) {
   layout();
 }
 function sideEditor(pane, data, swap) {
+  if (pane.row.desktop_live) return swap;
   const latest = data.items.find(item => item.category === 'stop' && !item.history);
   const {allowed, steering, resume} = composerState(latest, pane.row);
   if (!allowed || data.items.some(actionable) || !sameChat(latest,pane.row)) return swap;
@@ -6545,6 +6627,8 @@ async function refreshOtherPane() {
       const turn = element('article', 'side-turn', '');
       turn.dataset.id = msg.id;
       if (msg.desktop_prompt) turn.append(element('div', 'user-message', msg.desktop_prompt));
+      if (!msg.history)
+        for (const entry of msg.desktop_steers || []) appendChatInput(turn, entry, true);
       if (msg.category === 'permission') {
         const notice = element('div', 'side-approval', '');
         if (actionable(msg)) {
@@ -6564,6 +6648,7 @@ async function refreshOtherPane() {
       body.append(turn);
     }
     if (data.pending_input?.text) body.append(element('div', 'user-message', data.pending_input.text));
+    for (const entry of data.conversation?.desktop_live?.steers || []) appendChatInput(body, entry, true);
     if (data.pending_progress?.length) body.append(progressPanel(data.pending_progress, true));
     if (data.has_more) body.prepend(element('p', 'note', '切换到此对话可查看更早的消息'));
     if (!body.childElementCount) body.append(element('p', 'note', '正在等待消息'));
@@ -7029,6 +7114,21 @@ function compactAction(control, symbol) {
   control.replaceChildren(icon(symbol), element('span', 'sr', control.title));
   return control;
 }
+function appendChatInput(block, entry, steering) {
+  const user = element('div', 'user-message', '');
+  user.dataset.job = entry.id;
+  if (steering) user.append(element('b', '', '补充说明'));
+  user.append(element('div', '', entry.text));
+  const state = entry.history_result_id ? 'stored' : entry.status;
+  const line = element('div', 'user-status ' + state, stamp(entry.created_at));
+  if (entry.model && state !== 'completed')
+    line.append(document.createTextNode(' · ' + modelLabel(entry.model, entry.effort)));
+  if (state === 'completed') line.append(icon('check'));
+  else line.append(document.createTextNode(' · ' + receiptLabel(entry)));
+  if (entry.error && !entry.history_result_id)
+    line.append(document.createTextNode(' · ' + entry.error));
+  block.append(user, line);
+}
 // The history contains synced final answers and follow-ups from AgentNote.
 // Never infer a missing desktop prompt from model output.
 function chatTurn(item, previousText) {
@@ -7042,6 +7142,11 @@ function chatTurn(item, previousText) {
     notice.append(icon('check'), document.createTextNode('已连接原会话'));
     block.append(notice);
   } else if (!item.mobile_start && (item.category === 'stop' || item.category === 'live')) {
+    if (item.desktopStatus) {
+      const status = element('div', 'desktop-live-status', '');
+      status.append(icon('desktop'), document.createTextNode(item.desktopStatus));
+      block.append(status);
+    }
     if (item.desktop_prompt) {
       const prompt = element('div', 'user-message desktop-prompt', '');
       const label = element('b', '', item.history ? '历史输入' : '电脑端输入');
@@ -7052,6 +7157,8 @@ function chatTurn(item, previousText) {
       if (item.category === 'live') prompt.classList.add('live-prompt');
       block.append(prompt);
     }
+    if (!item.history)
+      for (const entry of item.desktop_steers || []) appendChatInput(block, entry, true);
     if (item.category === 'live') return block;
     const header = element('div', 'author', '');
     const mark = element('img', '', '');
@@ -7103,21 +7210,7 @@ function chatTurn(item, previousText) {
     if (item.status === 'pending') block.append(formFor(item));
     if (item.answer) block.append(element('div', 'user-message', item.answer));
   }
-  for (const { entry, steering } of followupEntries(item.followup)) {
-    const user = element('div', 'user-message', '');
-    user.dataset.job = entry.id;
-    if (steering) user.append(element('b', '', '补充说明'));
-    user.append(element('div', '', entry.text));
-    const state = entry.history_result_id ? 'stored' : entry.status;
-    const line = element('div', 'user-status ' + state, stamp(entry.created_at));
-    if (entry.model && state !== 'completed')
-      line.append(document.createTextNode(' · ' + modelLabel(entry.model, entry.effort)));
-    if (state === 'completed') line.append(icon('check'));
-    else line.append(document.createTextNode(' · ' + receiptLabel(entry)));
-    if (entry.error && !entry.history_result_id)
-      line.append(document.createTextNode(' · ' + entry.error));
-    block.append(user, line);
-  }
+  for (const { entry, steering } of followupEntries(item.followup)) appendChatInput(block, entry, steering);
   staleDraft(item, block);
   return block;
 }
@@ -7162,16 +7255,31 @@ function chatComposer(latest) {
   const recover = !busy && canRecover(latest);
   const retry = !busy && canRetry(latest);
   const row = thread.info;
+  const desktop = desktopActivity();
+  const canSteer = desktopCanSteer(desktop);
   const approval = items.find(actionable) ||
     (task === 'approval' && items.find((i) => i.category === 'permission' && !i.history));
   const approvalHint = approval && (approval.approval || approval.approval_handled || approval.approval_kind)
     ? actionable(approval) ? '请核对本轮的权限申请。' : approvalStatus(approval)
     : '等待电脑端审批，请在原会话中确认。';
-  const linkTarget = historyConnect && !latest && !busy && row?.stub && row.history_count > 0 &&
-    items[0]?.history && sameChat(items[0], row) && items[0].id;
+  // A desktop notification can precede the first activity heartbeat. Retain
+  // the historical anchor until the server reports a live turn or a real Stop.
+  const watchable = thread.desktopLive && (task === 'running' || task === 'approval');
+  const linkTarget = historyConnect && !latest && !row?.desktop_live && row?.history_count > 0 &&
+    ((!busy && row.stub) || watchable) && items.find(i => i.history && sameChat(i, row))?.id;
+  // A sync-time snapshot can explain the next step. Only a fresh desktop_live
+  // record can identify an active turn or authorize a steer.
+  const liveHint = linkTarget && row.stub && thread.desktopLive && !thread.fromCache &&
+    (row.live_hint === 'running' ? '同步时正在运行' : row.live_hint === 'approval' ? '同步时等待审批' : '');
   const next = JSON.stringify([
     task,
     linkTarget,
+    liveHint,
+    // A fresh capabilities response must not rebuild an unrelated draft
+    // editor restored from the local page cache.
+    !!linkTarget && thread.desktopLive,
+    desktop && conversationKey(desktop),
+    canSteer,
     approvalHint,
     approval?.id,
     (retry || resume) && [step.id, step.text],
@@ -7189,20 +7297,30 @@ function chatComposer(latest) {
   composerSignature = next;
   root.replaceChildren();
   $('threadPermission').replaceChildren();
-  if (latest) $('threadPermission').append(permissionBadge(latest));
+  if (desktop || latest) $('threadPermission').append(permissionBadge(desktop || latest));
   if (actionable(approval)) {
     const open = button('核对权限申请', 'approval-open', () =>
       reviewApproval(items.find((i) => i.id === approval.id)));
     open.prepend(icon('lock'));
     root.append(open);
+  } else if (canSteer) {
+    conversationInput(desktop, null, root, true);
+  } else if (desktop) {
+    const message = task === 'approval' ? approvalHint :
+      task !== 'running' ? '无法确认电脑上的本轮状态，请在原会话核对，不要重复发送。' :
+        '本轮暂不可追加。可在电脑端 anc manage → H → L 核对「电脑回合追加」。';
+    root.append(element('p', 'chat-state', message));
   } else if (allowed) {
     conversationInput(latest, null, root, steering);
   } else if (linkTarget) {
-    const action = button('连接原会话', 'connect-turn', () =>
+    const action = button(liveHint ? '连接并查看进展' : '连接原会话', 'connect-turn', () =>
       requestHistory(row, { kind: 'connect', latest_id: linkTarget }, closeHistory),
     );
     action.prepend(icon('chat'));
-    root.append(action, element('p', 'recover-hint', '按现有权限核对最新一轮，不会发送消息。'));
+    const hint = liveHint ? liveHint + '。连接后核对当前状态，不会发送消息。' :
+      thread.desktopLive ? '可查看正在运行的回合，连接不会发送消息。' :
+        '按现有权限核对最新一轮，不会发送消息。';
+    root.append(action, element('p', 'recover-hint', hint));
   } else if (!busy && latest?.stop_disabled) {
     root.append(element('p', 'chat-state', stopDisabledHint));
   } else if (retry) {
@@ -7384,22 +7502,29 @@ function drawChat(prepend = false) {
   // The pending input shares its ID with the final answer. It is never a
   // message, read receipt, reply target or history cursor.
   const ordered = [...items].reverse();
-  const pending = current.pending;
-  if (pending && !items.some((item) => item.id === pending.id)) {
+  const desktop = desktopActivity();
+  const pending = !desktop || current.pending?.id === desktop.id ? current.pending : null;
+  const activeId = desktop?.id || pending?.id;
+  if (activeId && !items.some((item) => item.id === activeId)) {
     ordered.push({
-      id: pending.id,
+      id: activeId,
       category: 'live',
-      created_at: pending.created_at,
+      created_at: pending?.created_at || current.info?.started_at,
       read: true,
-      desktop_prompt: pending.text,
-      prompt_truncated: pending.truncated,
+      desktop_prompt: pending?.text,
+      prompt_truncated: pending?.truncated,
+      desktopStatus: desktop && (task === 'running' ? '已连接电脑回合 · 运行中' :
+        task === 'approval' ? '已连接电脑回合 · 等待审批' : '电脑回合 · 状态待确认'),
+      desktop_steers: desktop?.steers,
     });
   }
+  const lastSteer = desktop?.steers.at(-1)?.id;
   const moved =
     items[0]?.id !== current.newest ||
     current.lastMessage !== items[0]?.followup?.id ||
-    current.lastPending !== pending?.id;
-  current.lastPending = pending?.id;
+    current.lastPending !== activeId || current.lastSteer !== lastSteer;
+  current.lastPending = activeId;
+  current.lastSteer = lastSteer;
   current.newest = items[0]?.id;
   current.lastMessage = items[0]?.followup?.id;
   const visible = new Set(ordered.map((i) => i.id));
@@ -7426,6 +7551,8 @@ function drawChat(prepend = false) {
       item.history,
       visibleFollowup(item.followup),
       item.desktop_prompt,
+      item.desktopStatus,
+      item.desktop_steers,
       item.prompt_truncated,
       item.can_reply,
       item.stop_disabled,
@@ -7463,6 +7590,18 @@ function drawChat(prepend = false) {
     if (jump.parentNode !== $('threadBar')) $('chatRefresh').before(jump);
   } else if (jump.parentNode === $('threadBar')) $('composer').before(jump);
   const advanced = currentProgress(container, current);
+  const stale = [...desktopDrafts(current.info)].filter(({key}) =>
+    !sending.has(key) && (!desktop || key !== conversationKey(desktop) || !desktopCanSteer(desktop)));
+  const draftTag = JSON.stringify(stale.map(({key}) => [key, retryIds.has(key), drafts.get(key)]));
+  if (draftTag !== current.desktopDraftTag) {
+    current.desktopDraftTag = draftTag;
+    container.querySelector('.desktop-drafts')?.remove();
+    if (stale.length) {
+      const section = element('aside', 'desktop-drafts', '');
+      for (const {key} of stale) showStaleDraft(key, section);
+      container.append(section);
+    }
+  }
   discardStaleMedia();
   $('empty').hidden = !!ordered.length || !!current.progress?.length;
   $('empty').querySelector('p').textContent = current.info?.temporary
@@ -7897,6 +8036,7 @@ async function sync(onConnected, automatic = false) {
     historyConnect = result.history_connect === true;
     if (thread?.chat) {
       thread.fromCache = false;
+      thread.desktopLive = result.desktop_live === true && !!result.conversation && activeChat(result.conversation);
       thread.bridges = groupBy(Array.isArray(result.bridges) ? result.bridges : [], deviceId);
       const resetHistory = thread.historyRevision !== result.history_revision;
       thread.historyRevision = result.history_revision;
@@ -7964,7 +8104,10 @@ async function sync(onConnected, automatic = false) {
       restoreWork();
       restoreTabs();
     }
-    if (retryIds.size) for (const item of items) reconcileDrafts(item);
+    if (retryIds.size) {
+      for (const item of items) reconcileDrafts(item);
+      if (thread?.chat) reconcileDesktop(thread.info);
+    }
     if (result.catalog) cacheDirectory();
     if (
       Number.isInteger(result.settings_revision) &&
@@ -10573,9 +10716,9 @@ async function versions(check) {
         'v' + version + (version === data.version ? ' · 与云端一致' : ' · 与云端版本不同');
       rows.append(deviceRow(item.source + ' · ' + item.node, (item.online ? '在线 · ' : '上次上报 · ') + status));
     }
-    if (versionOrder(data.version, '0.13.0') >= 0 &&
-        nodes.some(item => !item.version || versionOrder(item.version,'0.13.0') < 0))
-      rows.append(note('检测到旧版或未报告版本的电脑。请先升级电脑端到 v0.13.0，以免重启时无法连接。'));
+    if (versionOrder(data.version, '0.14.0') >= 0 &&
+        nodes.some(item => !item.version || versionOrder(item.version,'0.14.0') < 0))
+      rows.append(note('检测到旧版或未报告版本的电脑。连接运行中的回合，请先将电脑端升级到 v0.14.0。'));
     const command = (label, cmd) => {
       const row = deviceRow(label, cmd);
       row.append(copyControl(cmd));

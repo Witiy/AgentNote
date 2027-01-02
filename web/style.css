@@ -2290,6 +2290,18 @@ body:has(#inbox.chatting:not([hidden]) #composer) #message {
   width: 17px;
   height: 17px;
 }
+.desktop-live-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 13px;
+  margin: 12px 0;
+}
+.desktop-live-status svg { width: 17px; color: var(--green); }
+.desktop-drafts .answer { overflow-wrap: anywhere; white-space: pre-wrap; }
+.desktop-drafts .answer > b { display: block; margin-bottom: 6px; }
+#composer .continue textarea[readonly] { color: var(--muted); }
 #composer .recover-hint {
   text-align: center;
   font-size: 13px;

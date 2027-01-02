@@ -1,6 +1,6 @@
 # AgentNote 架构与数据流
 
-本文覆盖 [v0.13.0 及其对旧版本的兼容处理](CHANGELOG.md)。第一次接手可先读[开发指南](AGENTS.md)。字段、错误码和版本差异以 [API 文档](docs/api.md) 及对应版本的实现为准。
+本文覆盖 [v0.14.0 及其对旧版本的兼容处理](CHANGELOG.md)。第一次接手可先读[开发指南](AGENTS.md)。字段、错误码和版本差异以 [API 文档](docs/api.md) 及对应版本的实现为准。
 
 ### 终端和额度数据流
 
@@ -84,6 +84,21 @@ flowchart TD
 3. `validate_job`、`LocalCodex.attach` 等检查项目授权、原始会话、工作目录和最近回合。默认要求原会话已加载且空闲。授权恢复的会话可在确认最后一轮后按本机策略恢复，恢复后必须再次确认空闲。提交前持久化防重与跟踪记录。`turn/start` 携带 `clientUserMessageId`，明确追加走 `turn/steer`。
 4. `receipt` 报告执行状态。结果由 `publish` 入箱并关联原任务。运行期间 Bridge 核对实际任务后约每分钟发一次心跳。心跳只带必要的代号和状态，省去正文、路径及原始 Codex 标识。
 
+### v0.14.0 跟踪电脑发起的回合
+
+| 路径 | 建立跟踪的条件 |
+| --- | --- |
+| 自动跟踪 | 原电脑安装并信任[输入与中断 Hook](docs/mobile-client.md)。已授权项目的 `UserPromptSubmit` 向本机 `desktop_runs` 登记原会话和回合，用本轮 Stop 编号上报 `activity`。输入同步另需授权 |
+| 手动连接 | 项目已开启全文、手机追问和历史读取。手机同步历史后主动连接，原电脑 Bridge 复核项目、目录、原会话和授权。空闲时沿用原续聊入口。活动中只跟踪最新回合，紧邻的上轮回答必须与手机最新历史匹配 |
+
+1. 普通同步只导入已完成的回合。详情中的 `live_hint` 最多显示 120 秒。手机主动连接活动会话时，`HistoryUpload.watch` 两次核对原回合，排除手机任务冲突。云端 `watch_desktop` 按范围和 Stop 编号创建或复用 `an_activity`。电脑确认 `live_id` 后写入 `desktop_runs` 和 `live_watches`，保留原历史授权代次。连接本身不恢复会话、不生成消息或新绑定，也不提交模型输入。
+2. `observe_desktop` 核对同节点原回合。常规状态约每分钟更新，显式连接或已授权电脑追加的任务约每 4 秒核对一次。手机从 `conversation.task` 读取状态，从 `conversation.desktop_live` 读取回合编号和追加权限。运行过程、审批和停止分别使用原有的项目授权。
+3. `anc manage → H → L` 需先开启 4、5、6，并输入 `LIVE` 确认。旧项目和三种预设均不自动开启 L。电脑用 `desktop_steer_grants` 记录单独的授权代次。云端用 `an_jobs.desktop_key` 区分电脑追加和手机追问，父编号及运行编号都取本轮 Stop 编号。Bridge 核验签名、登记防重、复查云端策略和本机授权，确认 Codex 允许直接输入且没有等待标志，才向原回合调用 `turn/steer`。
+4. 真实 Stop 沿用正常投递和绑定流程。显式连接的回合若缺少 Hook 投递，`finish_watch` 可在原授权仍有效时读取同轮最终回答，用相同编号补交。未确认的追加标为失败，追加文字随对应回答保留和删除。中断或换轮清除旧追加授权和无回答的追加记录。撤销历史授权会清除本机显式跟踪。撤销 L 后，Bridge 停止领取电脑追加，下一次常规心跳使云端待处理的追加失效。
+5. 手机设置的保留期内，运行超过 24 小时的回合仍可经原电脑重新核验后连接。失联 180 秒后暂停追加，连续 24 小时无联系或超过保留期的无回答追加记录由定期清理移除。导入历史仍独立保留 24 小时。
+
+云端启动时幂等补齐 `an_history_jobs` 的连接与状态字段、`an_activity.desktop_key` 和 `an_jobs.desktop_key`。电脑按需建表。旧 Bridge 只能连接空闲会话。旧服务以 HTTP 422 拒收扩展字段时，新 Bridge 可按原格式重试历史领取或常规心跳。先升级电脑，再升级云端，回退顺序相反。详见[接口与兼容处理](docs/api.md#v0140-电脑回合跟踪与追加)。
+
 ### v0.9.1 后台启动与原会话恢复
 
 - 电脑端 `bridge --start` 复用启动锁、节点核验、daemon 握手和后台 Bridge。可选 systemd 用户单元只在指定节点和配置目录运行。已验证的任务在建立本机连接时遇到 `DaemonOffline` 可启动一次 daemon。启动失败退避 30 秒。连接后的协议错误不会触发重放。重启后的任务探测只查原回合。
@@ -118,10 +133,11 @@ flowchart TD
 | 刷新页面 | `sync()` 从云端重新读取目录和消息，不向电脑请求历史 |
 | 查找电脑端对话 | `discover` 请求已授权项目的目录，可带 Codex 标题。查看首条提问开头还需输入授权和本次明确选择 |
 | 同步历史记录 | `sync` 读取已完成回合，默认只取回答。可选轮数或日期范围。只读历史不扩大权限 |
+| 连接原会话 | `connect` 校验最新历史回答。空闲时建立续聊入口，支持活动连接时可跟踪当前电脑回合 |
 | 找回最新失败追问的回答 | `recover` 仅读取匹配的原回合，成功后关联原任务并保留原有续聊能力 |
 | 新追问 | `continue` 经 Bridge 校验后启动一轮新的 Codex 工作 |
 
-手机通过 `POST /api/preferences` 提交 `history_request`，用 `history_status` 查进度。Bridge 通过 `/api/messages` 的 `history_claim` 领取任务，按需发送 `history_part`、`history_batch` 和 `history_finish`。单次找回成功时在提交批次内完成。请求、领取和写入均需复核作用域与授权。
+手机通过 `POST /api/preferences` 提交 `history_request`，用 `history_status` 查进度。Bridge 通过 `/api/messages` 的 `history_claim` 领取任务，按需发送 `history_part`、`history_batch` 和 `history_finish`。连接通过 `history_connect` 单独确认，单次找回成功时在提交批次内完成。请求、领取和写入均需复核作用域与授权。
 
 - **最新追问失败**　`followup.recoverable` 表示可以请求核对。`recovery_target`、`recovery_run` 和 `HistoryUpload.recover` 验证追问及历史权限、本地绑定和原回合。仅当结果匹配时，`recover_answer` 通过 `publish(recovered=True)` 补回一条回答。`resolve_receipt` 处理本地回执。缺少证据时不猜测、不重跑。
 - **已产生更新的回合**　普通历史同步可用 `past_reply_id` 将旧回答放回原问题下。`history_result_id` 随缓存清理。最新续聊位置保持不变。遇到授权前旧通知占用编号时，`history_alias` 为对应范围的只读历史生成独立编号。
@@ -153,7 +169,7 @@ flowchart TD
 ### v0.9.4 附件、连接与审批
 
 - 附件的等待、电脑分片上传和手机流式读取分别计时。手机收到 200 后，以实际字节更新进度和 30 秒停滞计时器，核对类型、长度和大小上限。中断只提示手动重试。仍为一次性下载。
-- `connect` 使用历史任务通道，要求导入的可见最新消息和本机最新完成回合匹配。手机不能提交原始会话编号。Bridge 核对授权、节点、目录、空闲状态并写入本地 `connection_receipts`。服务端生成独立、静默且已读的续聊入口，`connected_turn` 仅用于去重，不复制历史正文或文件资格。收到确认后电脑才写绑定，回执不明时只查结果。发送仍须经过正常追问校验。
+- 空闲会话的 `connect` 使用历史任务通道，要求导入的可见最新消息和本机最新完成回合匹配。手机不能提交原始会话编号。Bridge 核对授权、节点、目录、空闲状态并写入本地 `connection_receipts`。服务端生成独立、静默且已读的续聊入口，`connected_turn` 仅用于去重，不复制历史正文或文件资格。收到确认后电脑才写绑定，回执不明时只查结果。发送仍须经过正常追问校验。
 - 同步 PermissionRequest Hook 核对本机 `approval_grants`、项目密钥、云端策略和操作字段。支持的命令或补丁由服务端单进程内存短暂中转。仅在有效申请期间轮询。手机签名绑定申请、项目、会话、操作及决定。Hook 核验并确认消费后才向 Codex 返回单次决定。旧客户端、重启、超时和撤权都不代答。
 - 服务端启动幂等补齐 `an_notes.connected_turn`、`an_notes.approval_handled` 和 `an_history_jobs.latest_id`。既有记录均为空。电脑端按需建表，原项目不自动获得审批权。
 
@@ -177,7 +193,7 @@ flowchart TD
 
 ### v0.8 运行过程
 
-- 本地 `progress_grants` 和 `progress_runs` 记录项目授权及本轮资格。桌面端用 UserPromptSubmit 绑定的原会话与回合，每隔约 15 秒只读查询最近的 `thread/items/list` 项。接口不可用时尝试 `thread/turns/list` 的单轮摘要，严格核对正在运行的同一轮。手机追问复用原连接的事件。观察本身不会恢复会话、发起新回合或提交审批。
+- 本地 `progress_grants` 和 `progress_runs` 记录项目授权及本轮资格。桌面端按提交 Hook 或显式连接确认的原会话与回合，只读查询最近的 `thread/items/list` 项。接口不可用时尝试 `thread/turns/list` 的单轮摘要，严格核对正在运行的同一轮。手机追问复用原连接的事件。观察本身不会恢复会话、发起新回合或提交审批。
 - Bridge 只提取公开 `commentary` 和预设工具类别。去重、限制条数与长度，随心跳或单独上报有变化的进展。单独上报不续期，观察失败不影响正式回答。手机复用对话刷新，不新增逐秒请求或推送。
 - `an_activity.progress` 与 `an_jobs.progress` 分别暂存桌面和手机回合的进展，完成时按回合移到 `an_notes.progress`。空字符串表示本轮已禁止再同步，防止暂停后迟到的包恢复内容。旧服务回退后仍会写这张库，SQLite 触发器在换轮或结束时清除旧进度。历史导入不补进展。
 

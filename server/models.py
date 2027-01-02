@@ -245,6 +245,7 @@ class Presence(Strict):
 
 
 class Claim(Strict):
+    source: Source | None = None
     model_node: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{12}$")] | None = None
     action: Literal["claim"]
     sessions: list[Session] = Field(max_length=100)
@@ -346,7 +347,14 @@ class InterruptResult(InterruptConsume):
     status: Literal["interrupted", "failed", "unknown"]
 
 
+class DesktopLink(Strict):
+    permission_mode: Literal["inherit"]
+    key_id: KeyID
+    steerable: Flag
+
+
 class TrackedTask(Strict):
+    desktop_link: DesktopLink | None = None
     kind: Literal["reply", "desktop"]
     id: UUID4
     session: Session
@@ -366,6 +374,14 @@ class Heartbeat(Strict):
     def unique(self):
         if len({item.id for item in self.tasks}) != len(self.tasks):
             raise ValueError("请勿重复提交任务")
+        if any(
+            "desktop_link" in item.model_fields_set
+            and (
+                not item.desktop_link or item.kind != "desktop" or self.probe or self.progress_only
+            )
+            for item in self.tasks
+        ):
+            raise ValueError("只有电脑端常规心跳可更新追加权限")
         if self.probe and (self.progress_only or any(item.progress for item in self.tasks)):
             raise ValueError("只读核对不能上报运行过程")
         if self.progress_only and any(not item.progress or item.state for item in self.tasks):
@@ -532,6 +548,7 @@ class HistoryProject(Strict):
 
 
 class HistoryClaim(Strict):
+    live: Flag = False
     action: Literal["history_claim"]
     source: Source
     projects: list[HistoryProject] = Field(max_length=100)
@@ -595,6 +612,7 @@ class HistoryPart(Strict):
 
 
 class HistoryFinish(Strict):
+    live_state: Literal["running", "approval"] | None = None
     action: Literal["history_finish"]
     id: UUID4
     status: Literal["completed", "failed"]
@@ -609,6 +627,7 @@ class HistoryFinish(Strict):
 
 
 class HistoryRequest(Strict):
+    live: Flag = False
     action: Literal["history_request"]
     device: Device
     source: Source
@@ -629,6 +648,8 @@ class HistoryRequest(Strict):
             raise ValueError("同步需指定对话，查找只需指定项目")
         if (self.kind == "recover") != bool(self.recover_id):
             raise ValueError("找回回答需要原追问编号")
+        if self.kind != "connect" and "live" in self.model_fields_set:
+            raise ValueError("只有连接原会话可请求跟踪当前回合")
         if (self.kind == "connect") != bool(self.latest_id):
             raise ValueError("连接原会话需要当前显示的最新历史回答")
         if self.kind == "connect" and self.model_fields_set & {
@@ -662,6 +683,10 @@ class HistoryStatus(Strict):
 
 
 class HistoryConnect(Strict):
+    live_id: UUID4 | None = None
+    started_at: Timestamp | None = None
+    state: Literal["running", "approval"] | None = None
+    steerable: Flag | None = None
     action: Literal["history_connect"]
     id: UUID4
     source: Source
@@ -673,6 +698,13 @@ class HistoryConnect(Strict):
     def check_mode(self):
         if (self.permission_mode == "inherit") != bool(self.key_id):
             raise ValueError("项目验证标识与权限模式不符")
+        fields = ("live_id", "started_at", "state", "steerable")
+        if self.model_fields_set.intersection(fields) and (
+            any(getattr(self, name) is None for name in fields)
+            or self.live_id in (self.latest_id, self.id)
+            or (self.steerable and self.permission_mode != "inherit")
+        ):
+            raise ValueError("当前回合信息或追加权限无效")
         return self
 
 

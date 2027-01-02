@@ -65,6 +65,16 @@ def cancel_queued(db, uid, mode=None, device=None):
         )
         if mode != "phone":
             db.execute("DELETE FROM an_create_sources WHERE uid=?" + where, params)
+    if "desktop_key" in columns:
+        where = {"agent": " AND device=?", "phone": " AND phone=?"}.get(mode, "")
+        db.execute(
+            """UPDATE an_jobs SET status='failed',proof=NULL,error='账户或设备已停用，未确认追加。'
+               WHERE uid=? AND desktop_key IS NOT NULL AND status='received'"""
+            + where,
+            params,
+        )
+        if mode != "phone":
+            db.execute("UPDATE an_activity SET desktop_key=NULL WHERE uid=?" + where, params)
     if "progress" in columns:
         # A disabled account or revoked device cannot leave a live preview
         # behind, or have it restored by a late completion after reactivation.

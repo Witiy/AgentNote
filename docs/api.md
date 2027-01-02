@@ -1,8 +1,8 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.13.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.14.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
 
-v0.13.0 沿用 v0.12.0 的请求和响应字段。目录分组使用浏览器本地日期，文件分组使用已验证的回合记录。并排起草不发送消息，也不新增审批或访问权限。
+v0.14.0 可跟踪电脑发起的回合，另经授权后可从手机追加文字。沿用已有路径，详见[电脑回合跟踪与追加](#v0140-电脑回合跟踪与追加)。
 
 ### v0.12.0 可选的 Codex 额度摘要
 
@@ -210,7 +210,7 @@ v0.7.1 的 `history_finish` 在失败时通过 `error` 发送固定代号。可�
 1. 发送端向 `/api/messages` 提交 `action=policy` 和项目简称 `project`，取回 `sync`、`reply`。v0.5 还返回 `supports_inherit=true`，仅表示服务器支持继承模式的消息格式。仅在本机也允许时同步。普通消息也可使用 `project` 关联通知规则。
 2. 已授权的最终回答使用 `kind=notify`、`category=stop`，包含本机生成的 `session` 代号、`project`、摘要 `body`、`full_text` 和 `can_reply`。超长正文先提交多次 `action=chunk`，含同一消息 `id`、`project`、从 0 开始的 `index` 和 `text`，最后用分段数 `chunks` 代替 `full_text`。单段最多 6,000 字符，总上限 120,000 字符，截断时明确传 `truncated=true`。片段组装有效期十分钟。
 3. 手机调用 `POST /api/questions/{消息编号}/reply`，发送 `{"action":"continue","id":"新 UUID v4","text":"追问"}`。追问最多 4,000 字符。相同内容重试复用相同编号。每个可回复的最终回答只保留一个追问位置，必须是该设备和会话的最新回答。
-4. 原发送设备提交 `action=claim` 和 `sessions` 代号列表（最多 100 个）。响应 `job` 为空或含 `id`、`parent_id`、`session`、`project`、`text`、`mode`、`permission_mode`、`running_id` 和 `proof`。普通追问的 `running_id` 为 null，补充说明的 `running_id` 为本次追问编号。任务只领取一次。领取前的等待期限为 15 分钟。领取后五分钟仍未收到开始回执时标记超时，不自动重发。
+4. 原发送设备提交 `action=claim` 和 `sessions` 代号列表（最多 100 个）。响应 `job` 为空或含 `id`、`parent_id`、`session`、`project`、`text`、`mode`、`permission_mode`、`running_id` 和 `proof`。普通追问的 `running_id` 为 null，向手机发起的回合补充说明时为本次追问编号。任务只领取一次。领取前的等待期限为 15 分钟。领取后五分钟仍未收到开始回执时标记超时，不自动重发。
 5. 启动成功后用 `action=receipt`、追问 `id` 和 `status=running` 更新状态，失败传 `failed` 和不含敏感信息的 `error`。新答案按步骤 2 发出，同时携带 `job_id`，完成上一轮。手机在 `followup` 中查看处理状态、`result_id` 和补充说明。
 6. 开启补充说明的客户端在运行回执中增加 `steerable=true`。手机只在该轮运行时用 `action=steer` 和 `running_id` 追加。客户端只在领取时指定同一 `running_id` 才能取回，提交补充后发送 `completed` 或 `failed` 回执。每轮最多八次补充。
 
@@ -218,10 +218,10 @@ v0.7.1 的 `history_finish` 在失败时通过 `error` 发送固定代号。可�
 
 每张会话卡片的 `permission_mode` 由发送端根据[本机项目授权](mobile-client.md)确定。可选值为 `readonly`（默认只读）和 `inherit`（沿用原会话当前的权限和审批设置）。旧消息和缺少该字段的请求按只读处理，已有记录不能通过重试更换模式。
 
-- 发送端只在服务端明确返回 `supports_inherit=true` 且本机已授权时，才能声明 `inherit`。该模式仅用于可回复的 `stop` 通知，必须包含 `project`、`session`、`can_reply=true`、`key_id` 以及 `full_text` 或 `chunks`。分段时在最后一条通知中声明模式和标识。`key_id` 是对完整项目验证码的 UTF-8 字节计算 SHA-256 所得的小写十六进制字符串的前 24 个字符。验证码本身不上传。
+- 发送端只在服务端明确返回 `supports_inherit=true` 且本机已授权时，才能声明 `inherit`。发送 `stop` 通知时，该模式仅用于可回复的通知，必须包含 `project`、`session`、`can_reply=true`、`key_id` 以及 `full_text` 或 `chunks`。分段时在最后一条通知中声明模式和标识。`key_id` 是对完整项目验证码的 UTF-8 字节计算 SHA-256 所得的小写十六进制字符串的前 24 个字符。验证码本身不上传。
 - 手机在收件箱、详情和会话历史中读取卡片的 `permission_mode` 和 `key_id`。发起 `continue` 或 `steer` 时回传原模式，继承模式还需发送 `proof`。只读消息不提交 `key_id`，只读追问和补充说明不提交 `proof`。服务端核对模式和签名格式，保留原始签名供发送端验证。相同编号的重试应保持内容、模式和签名不变。模式冲突返回 409，缺少必需的签名或格式错误返回 422。手机接口不返回签名。
 - 发送端领取任务后须再次核对本机授权和会话绑定。任务的 `mode` 区分 `reply` 与 `steer`，`permission_mode` 仅供校验。继承模式须由本机使用项目验证码重新计算签名并做常量时间比较，验证失败不得提交给 Codex。禁止把服务端传入的值当作修改本机权限的指令。
-- 在连接 Codex 之后、提交继承模式的追问或补充说明之前，再向 `/api/messages` 提交 `action=policy`、`project` 和刚领取的 `job_id`（UUID v4）。只有带任务编号的请求才返回 `job_valid`。服务端复查发送设备、项目、提交手机、回复开关、任务时效和最新消息。补充说明还要求原追问仍在运行且允许追加。仅在 `job_valid=true` 时继续，字段缺失或请求失败均停止提交。
+- 在连接 Codex 之后、提交继承模式的追问或补充说明之前，再向 `/api/messages` 提交 `action=policy`、`project` 和刚领取的 `job_id`（UUID v4）。只有带任务编号的请求才返回 `job_valid`。服务端复查发送设备、项目、提交手机、回复开关、任务时效和最新消息。补充说明还要求目标回合仍在运行且允许追加。仅在 `job_valid=true` 时继续，字段缺失或请求失败均停止提交。
 
 **签名采用标准 HMAC-SHA256**，密钥为完整的项目验证码（含 `anp_` 前缀）的 UTF-8 字节。签名输入为以下 JavaScript 表达式输出的 UTF-8 字节，不加换行。将结果编码为 64 个小写十六进制字符。
 
@@ -330,11 +330,31 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 
 ## v0.9.4 连接导入对话
 
-使用现有路径及角色。收件箱 `history_connect: true` 表明云端支持连接。普通 `sync`、`recover` 语义保持不变。
+收件箱 `history_connect: true` 表明云端支持连接。以下为空闲会话的连接流程。
 
 1. 手机向 `POST /api/preferences` 发 `history_request`，指定 `kind=connect`、设备、来源、项目、会话代号及 `latest_id`（正在查看的最新历史消息 UUID）。禁止携带同步范围、输入、标题和找回参数。用 `history_status` 查进度。
 2. 发送端从 `POST /api/messages` 的 `history_claim` 取得请求。校验项目、原会话、最新完成回合与授权后，提交 `history_connect`，包含任务 `id`、`source`、本机最新回合的消息 `latest_id`、`permission_mode`，仅继承模式携带 `key_id`。服务器核对当前最新历史及别名，只能为仅有历史的对话创建独立续聊入口。
 3. `connected_id` 等于任务编号时才确认绑定。回执不明可提交 `history_connect_status` 和 `id`、`source` 查询，未提交的连接关闭并返回空编号，不重放。连接不会提交模型输入。后续消息使用原追问流程。
+
+## v0.14.0 电脑回合跟踪与追加
+
+手机从 `GET /api/inbox` 读取顶层 `desktop_live=true`，发送端从带 `source` 的 `policy` 读取 `supports_desktop_live=true`。能力标志只说明服务端支持协议。原始 Codex 会话号、回合号和工作目录留在电脑。
+
+### 确认当前回合
+
+- **自动跟踪**　已授权项目的 `UserPromptSubmit` Hook 发送 `activity`，Bridge 核对同一回合后发送 `kind=desktop` 心跳。两者使用该轮最终 Stop 的 UUID v4。跟踪状态无需开启输入同步或历史读取。
+- **同步提示**　支持此能力时，`sync` 成功的 `history_finish` 可带 `live_state`，取 `running` 或 `approval`。仅有历史的对话在同步完成后 120 秒内可在详情最新页收到 `conversation.live_hint`。这只是同步时的快照，不能用于追加、审批或停止。
+- **手动连接**　原电脑需已授权全文、历史读取和手机追问。仅 `kind=connect` 的 `history_request` 可加 `live=true`。Bridge 在 `history_claim` 声明 `live=true`，双方都声明时才收到 `job.live=true`。空闲时仍走原连接流程。活动中须确认最新回合正在运行，紧邻的上一轮已完成且有真实回答，并复核手机所见的最新历史记录。本轮开始时间须在保留期内，不早于上一轮历史时间，也不能超前服务器超过 60 秒。
+- **确认结果**　沿用 `history_connect` 的 `id`、`source`、`permission_mode` 和继承模式的 `key_id`。`latest_id` 取上一轮的 Stop 编号。另须同时传本轮 Stop 编号 `live_id`、开始时间 `started_at`（Unix 秒）、`state`（`running` 或 `approval`）和布尔值 `steerable`。成功返回 `{"ok":true,"live_id":"本轮编号"}`，手机查 `history_status` 得到 `status=completed`、`watching=true`。这表示连接请求完成，回合状态仍看对话详情。回执不明用 `history_connect_status` 核对同一 `live_id`，不重发输入。
+- **兼容**　缺少任一端的 `live` 声明时仅支持空闲连接。旧服务以 HTTP 422 拒绝扩展字段时，新 Bridge 可省略 `history_claim.live` 或常规心跳的 `desktop_link` 重试。旧授权和预设均不自动开启电脑回合追加。
+
+### 向正在运行的电脑回合追加文字
+
+1. 在原电脑 `anc manage → H → L` 单独开启「电脑回合追加」，需先开启全文、手机追问、运行时追加和继承电脑权限。仅常规 `desktop` 心跳可在任务中带 `desktop_link`，包含 `permission_mode="inherit"`、`key_id` 和布尔值 `steerable`。省略、关闭或更换密钥会使旧的待处理追加失效。`probe` 和 `progress_only` 均禁止带此字段。
+2. 精确定位的 `chat=1` 最新页可返回 `conversation.desktop_live`，含 `id`、`steerable`、`steers`。允许追加时另有 `permission_mode="inherit"` 和 `key_id`。仅使用当前详情中的授权，忽略旧回答或缓存的权限。运行过程仍看 `pending_progress`，审批和停止各需独立授权及有效请求。
+3. 手机向 `POST /api/questions/{mid}/reply` 提交 `action=steer`、新 UUID v4 `id`、`running_id`、`text`、`permission_mode="inherit"` 和 `proof`。按[原签名规则](#v05-项目权限)签署，`mid` 和 `running_id` 都取 `desktop_live.id`。每轮最多 8 条，每条最多 4,000 字符。仅支持文字。
+4. 心跳响应中的可选 `desktop_pending` 列出有排队追加的电脑回合编号，单独上报进度时也可返回。Bridge 用 `claim` 携带 `source`、`sessions=[session]` 和 `running_id` 领取。核对 `mode=steer`、`parent_id=running_id=mid`、项目、授权和签名。提交前带 `source`、`project`、`job_id` 查询 `policy`，仅 `job_valid=true` 且原回合仍可接收输入时调用 `turn/steer`，再发送 `completed` 或 `failed` 回执。
+5. 失联达到 180 秒、待审批或正在停止时禁止追加。排队超过 15 分钟或领取后 5 分钟未确认会过期。真实 Stop 入箱时，仍在排队或已领取但未确认的追加标为失败。记录随回答在详情的 `desktop_steers` 展示。后续 `continue` 仍须有可回复的最终回答。
 
 ## 手机审批与权限提醒
 

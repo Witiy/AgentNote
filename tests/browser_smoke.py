@@ -924,7 +924,8 @@ MATH_REPLY += "\n$$\n" + "+".join(f"x_{{{i}}}" for i in range(60)) + "\n$$\n"
 def check_math(reply):
     """Check native layout, not just the presence of the TeX in an annotation."""
     blocks = reply.locator('math[display="block"]')
-    assert blocks.count() == 2
+    # The initial markdown can be visible before the local KaTeX script loads.
+    expect(blocks).to_have_count(2)
     fraction = blocks.first.locator("mfrac")
     assert fraction.evaluate("""f => {
         const [top, bottom] = f.children;

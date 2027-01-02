@@ -379,6 +379,23 @@ def mobile_db(create=False):
             db.execute("""CREATE TABLE IF NOT EXISTS desktop_runs (
                 session TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES projects(scope) ON DELETE CASCADE,
                 thread TEXT NOT NULL, turn TEXT NOT NULL, mid TEXT NOT NULL, started INTEGER NOT NULL)""")
+            # Authorizing steers for phone jobs never grants desktop control.
+            db.execute("""CREATE TABLE IF NOT EXISTS desktop_steer_grants (
+                scope TEXT PRIMARY KEY REFERENCES inherited_grants(scope) ON DELETE CASCADE,
+                desktop_steer_epoch TEXT NOT NULL)""")
+            # Only explicit live links can supply the missing desktop Stop.
+            # Invalidate a watch if a later Hook replaces its exact turn.
+            db.execute("""CREATE TABLE IF NOT EXISTS live_watches (
+                session TEXT PRIMARY KEY REFERENCES desktop_runs(session) ON DELETE CASCADE,
+                scope TEXT NOT NULL, turn TEXT NOT NULL, history_epoch TEXT NOT NULL)""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS forget_live_watch
+                AFTER UPDATE OF turn ON desktop_runs WHEN NEW.turn!=OLD.turn
+                BEGIN DELETE FROM live_watches WHERE session=OLD.session; END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS revoke_live_watch
+                BEFORE DELETE ON history_grants BEGIN
+                DELETE FROM desktop_runs WHERE session IN
+                    (SELECT session FROM live_watches WHERE scope=OLD.scope);
+                END""")
             stale = (int(time.time()) - 3600,)
             if db.execute("SELECT 1 FROM prompt_turns WHERE stamp<=? LIMIT 1", stale).fetchone():
                 db.execute("DELETE FROM prompt_turns WHERE stamp<=?", stale)
@@ -402,13 +419,14 @@ def management_rows(db, profile, cwd=None):
     """Take a consistent snapshot for review and compare it again before saving."""
     return db.execute(
         f"""SELECT p.*, r.scope AS progress, m.media_epoch, c.create_epoch, c.access,
-            a.resume_epoch, a.resume_node, a.resume_access, v.approval_epoch, f.prefix_epoch, x.interrupt_epoch
+            d.desktop_steer_epoch, a.resume_epoch, a.resume_node, a.resume_access, v.approval_epoch, f.prefix_epoch, x.interrupt_epoch
             FROM ({PROJECTS} AND (? IS NULL OR cwd=?)) AS p
             LEFT JOIN progress_grants r USING(scope)
             LEFT JOIN media_grants m USING(scope)
             LEFT JOIN create_grants c USING(scope)
             LEFT JOIN resume_grants a USING(scope)
             LEFT JOIN approval_grants v USING(scope)
+            LEFT JOIN desktop_steer_grants d USING(scope)
             LEFT JOIN interrupt_grants x USING(scope)
             LEFT JOIN prefix_grants f ON f.scope=v.scope AND f.approval_epoch=v.approval_epoch
             ORDER BY p.project""",
