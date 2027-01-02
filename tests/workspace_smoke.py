@@ -1296,10 +1296,25 @@ def wide_loopback(page, origin, tokens, http):
     field.wait_for()
     assert field.input_value() == "第一份报告的草稿"
 
-    page.route("**/api/inbox?catalog=1", lambda route: route.abort(), times=1)
-    page.click("#dirRefresh")
-    page.wait_for_selector("#dirOffline")
-    page.click("#dirRefresh")
+    # Opening the cached chat also refreshes the sidebar. Keep the directory
+    # offline through the manual refresh so neither request can mask the other.
+    catalog = "**/api/inbox?catalog=1"
+
+    def offline(route):
+        route.abort()
+
+    page.route(catalog, offline)
+    try:
+        with page.expect_event(
+            "requestfailed", predicate=lambda req: req.url.endswith("/api/inbox?catalog=1")
+        ):
+            page.click("#dirRefresh")
+        page.wait_for_selector("#dirOffline")
+        assert field.input_value() == "第一份报告的草稿"
+    finally:
+        page.unroute(catalog, offline)
+    with page.expect_response(lambda res: res.url.endswith("/api/inbox?catalog=1") and res.ok):
+        page.click("#dirRefresh")
     page.wait_for_selector("#dirOffline", state="hidden")
     assert field.input_value() == "第一份报告的草稿"
     resize(834, 1194, True)

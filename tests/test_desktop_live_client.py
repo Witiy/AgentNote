@@ -15,7 +15,7 @@ common, manage = connect.common, connect.manage
 
 
 class DesktopConsent(unittest.TestCase):
-    def test_old_grants_and_presets_never_enable_desktop_steering(self):
+    def test_old_grants_stay_off_and_only_full_preset_proposes_desktop_steering(self):
         fx = menus.ManageTests("test_runtime_status_checks_only_saved_permissions")
         self.addCleanup(fx.doCleanups)
         fx.setUp()
@@ -24,9 +24,11 @@ class DesktopConsent(unittest.TestCase):
         old = fx.row()
         self.assertIsNone(old["desktop_steer_epoch"])
         for index in range(3):
-            self.assertFalse(
-                manage.preset_values(index, manage.permission_settings(old))["desktop_steer"]
+            self.assertEqual(
+                manage.preset_values(index, manage.permission_settings(old))["desktop_steer"],
+                index == 2,
             )
+        self.assertEqual(fx.row(), old)
         fx.cli("l", "s", "SAVE", "no", "q")
         self.assertEqual(fx.row(), old)
         fx.cli("l", "s", "SAVE", "LIVE", "q")

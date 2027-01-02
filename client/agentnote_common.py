@@ -419,7 +419,8 @@ def management_rows(db, profile, cwd=None):
     """Take a consistent snapshot for review and compare it again before saving."""
     return db.execute(
         f"""SELECT p.*, r.scope AS progress, m.media_epoch, c.create_epoch, c.access,
-            d.desktop_steer_epoch, a.resume_epoch, a.resume_node, a.resume_access, v.approval_epoch, f.prefix_epoch, x.interrupt_epoch
+            d.desktop_steer_epoch, a.resume_epoch, a.resume_node, a.resume_access, v.approval_epoch, f.prefix_epoch, x.interrupt_epoch,
+            g.epoch AS file_epoch, g.node AS file_node, g.roots AS file_dirs, g.upload AS file_upload
             FROM ({PROJECTS} AND (? IS NULL OR cwd=?)) AS p
             LEFT JOIN progress_grants r USING(scope)
             LEFT JOIN media_grants m USING(scope)
@@ -427,6 +428,7 @@ def management_rows(db, profile, cwd=None):
             LEFT JOIN resume_grants a USING(scope)
             LEFT JOIN approval_grants v USING(scope)
             LEFT JOIN desktop_steer_grants d USING(scope)
+            LEFT JOIN file_grants g USING(scope)
             LEFT JOIN interrupt_grants x USING(scope)
             LEFT JOIN prefix_grants f ON f.scope=v.scope AND f.approval_epoch=v.approval_epoch
             ORDER BY p.project""",

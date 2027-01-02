@@ -53,7 +53,7 @@ def desktop_live(page):
         desktop_live=True,
         history_connect=True,
         server_now=SECONDS,
-        version="0.14.0",
+        version="0.15.0",
         items=[past],
     )
     live = dict(id=mid, steerable=False, steers=[])

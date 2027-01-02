@@ -41,7 +41,7 @@ def check(page):
             return route.fulfill(
                 json=dict(
                     server_now=SECONDS,
-                    version="0.14.0",
+                    version="0.15.0",
                     items=[],
                     catalog=[],
                     bridges=[node],

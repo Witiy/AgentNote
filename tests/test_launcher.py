@@ -71,6 +71,8 @@ class LauncherTests(unittest.TestCase):
                 "0.13.5",
                 "0.14.0",
                 "0.14.5",
+                "0.15.0",
+                "0.15.5",
             ):
                 with patch.object(
                     manage, "api", side_effect=[(200, {"version": number}), (404, {})]
@@ -82,7 +84,7 @@ class LauncherTests(unittest.TestCase):
                 "0.8.evil",
                 "0.8.01",
                 "0.9.01",
-                "0.15.0",
+                "0.16.0",
                 "0.010.1",
                 "0.10.01",
                 "1.0.0",

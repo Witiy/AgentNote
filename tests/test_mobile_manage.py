@@ -86,7 +86,7 @@ class ManageTests(unittest.TestCase):
         old = manage.permission_settings(None)
         status = ("运行中", "已连接", "缺配置", "未连接")
         frame = manage.grouped_frame(
-            self.cfg, "test", "/demo", old, old, "preset", "", 68, False, "关闭", False, status
+            self.cfg, "test", "/demo", old, old, "preset", "", 68, False, False, status
         )
         self.assertEqual(len(frame), 22)
         self.assertIn("按 U 复查", frame[-4])
@@ -101,14 +101,16 @@ class ManageTests(unittest.TestCase):
         for i in range(3):
             draft = manage.preset_values(i, old)
             self.assertEqual(manage.matched_preset(draft), i)
-            self.assertTrue(draft["media"])
+            self.assertEqual(draft["media"], i == 0)
+            self.assertEqual(draft["files"], [None, "readonly", "upload"][i])
+            self.assertEqual(draft["desktop_steer"], i == 2)
             self.assertFalse(draft["prefix"])
             self.assertEqual(draft["interrupt"], i == 2)
             self.assertEqual(draft["create"], [None, "readonly", "workspace"][i])
         self.assertFalse(old["reply"])
         manage.toggle_menu_item("0", old, draft)
         self.assertIsNone(manage.matched_preset(draft))
-        self.assertEqual(manage.home_values(draft, "关闭", False)[3], "自定义")
+        self.assertEqual(manage.home_values(draft, False)[3], "自定义")
         before = draft.copy()
         self.assertTrue(manage.cycle_home("sessions", old, draft))
         self.assertEqual(before, draft)
@@ -385,7 +387,7 @@ class ManageTests(unittest.TestCase):
         self.cli("4", "s", "SAVE", "q")
         self.assertIsNone(self.row()["approval_epoch"])
         self.cli("46", "a", "s", "INHERIT", "APPROVE", "q")
-        self.cli("p", "2", "s", "SAVE", "q")
+        self.cli("p", "2", "g", "4", "s", "SAVE", "q")
         self.assertIsNone(self.row()["approval_epoch"])
 
     def test_permanent_prefix_needs_saved_approval_and_separate_confirmation(self):
@@ -444,8 +446,8 @@ class ManageTests(unittest.TestCase):
         other = self.home / "Demo"
         other.mkdir()
         with contextlib.chdir(other):
-            self.cli("p", "2", "s", "SAVE", "q")
-        text = self.cli("p", "3", "t", "s", "SAVE", "t", "2", "9", "s", "SAVE", "q")
+            self.cli("p", "2", "g", "4", "9", "s", "SAVE", "q")
+        text = self.cli("p", "2", "g", "4", "9", "t", "s", "SAVE", "t", "2", "9", "s", "SAVE", "q")
         self.assertIn("请先保存", text)
         self.assertNotIn("Foreign", text)
         self.assertIsNone(self.row()["access"])

@@ -1,6 +1,8 @@
 # 接入其他 Agent
 
-`GET /api/version` 返回应用版本，例如 `{"version":"0.14.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+`GET /api/version` 返回应用版本，例如 `{"version":"0.15.0"}`。v0.7 兼容 v0.2 至 v0.6 的消息接口。若只使用 Codex CLI，优先参考[现成客户端](codex.md)。自行接入时只需实现发送端，不需要访问手机接口或数据库。
+
+v0.15.0 的[一键预设](mobile-client.md#终端菜单和预设)只改变原电脑上的授权流程。无新增协议字段。文件访问仍须独立配对，电脑回合追加仍须核对 `desktop_live.steerable`、项目签名和目标回合。
 
 v0.14.0 可跟踪电脑发起的回合，另经授权后可从手机追加文字。沿用已有路径，详见[电脑回合跟踪与追加](#v0140-电脑回合跟踪与追加)。
 
@@ -346,11 +348,11 @@ JSON.stringify(["agentnote.inherit.v1", action, id, mid, session, running_id || 
 - **同步提示**　支持此能力时，`sync` 成功的 `history_finish` 可带 `live_state`，取 `running` 或 `approval`。仅有历史的对话在同步完成后 120 秒内可在详情最新页收到 `conversation.live_hint`。这只是同步时的快照，不能用于追加、审批或停止。
 - **手动连接**　原电脑需已授权全文、历史读取和手机追问。仅 `kind=connect` 的 `history_request` 可加 `live=true`。Bridge 在 `history_claim` 声明 `live=true`，双方都声明时才收到 `job.live=true`。空闲时仍走原连接流程。活动中须确认最新回合正在运行，紧邻的上一轮已完成且有真实回答，并复核手机所见的最新历史记录。本轮开始时间须在保留期内，不早于上一轮历史时间，也不能超前服务器超过 60 秒。
 - **确认结果**　沿用 `history_connect` 的 `id`、`source`、`permission_mode` 和继承模式的 `key_id`。`latest_id` 取上一轮的 Stop 编号。另须同时传本轮 Stop 编号 `live_id`、开始时间 `started_at`（Unix 秒）、`state`（`running` 或 `approval`）和布尔值 `steerable`。成功返回 `{"ok":true,"live_id":"本轮编号"}`，手机查 `history_status` 得到 `status=completed`、`watching=true`。这表示连接请求完成，回合状态仍看对话详情。回执不明用 `history_connect_status` 核对同一 `live_id`，不重发输入。
-- **兼容**　缺少任一端的 `live` 声明时仅支持空闲连接。旧服务以 HTTP 422 拒绝扩展字段时，新 Bridge 可省略 `history_claim.live` 或常规心跳的 `desktop_link` 重试。旧授权和预设均不自动开启电脑回合追加。
+- **兼容**　缺少任一端的 `live` 声明时仅支持空闲连接。旧服务以 HTTP 422 拒绝扩展字段时，新 Bridge 可省略 `history_claim.live` 或常规心跳的 `desktop_link` 重试。旧授权不自动获得电脑回合追加权限。
 
 ### 向正在运行的电脑回合追加文字
 
-1. 在原电脑 `anc manage → H → L` 单独开启「电脑回合追加」，需先开启全文、手机追问、运行时追加和继承电脑权限。仅常规 `desktop` 心跳可在任务中带 `desktop_link`，包含 `permission_mode="inherit"`、`key_id` 和布尔值 `steerable`。省略、关闭或更换密钥会使旧的待处理追加失效。`probe` 和 `progress_only` 均禁止带此字段。
+1. 在原电脑用 `anc manage → H → L` 或 v0.15.0 的「完整交互」预设确认「电脑回合追加」，需先开启全文、手机追问、运行时追加和继承电脑权限。仅常规 `desktop` 心跳可在任务中带 `desktop_link`，包含 `permission_mode="inherit"`、`key_id` 和布尔值 `steerable`。省略、关闭或更换密钥会使旧的待处理追加失效。`probe` 和 `progress_only` 均禁止带此字段。
 2. 精确定位的 `chat=1` 最新页可返回 `conversation.desktop_live`，含 `id`、`steerable`、`steers`。允许追加时另有 `permission_mode="inherit"` 和 `key_id`。仅使用当前详情中的授权，忽略旧回答或缓存的权限。运行过程仍看 `pending_progress`，审批和停止各需独立授权及有效请求。
 3. 手机向 `POST /api/questions/{mid}/reply` 提交 `action=steer`、新 UUID v4 `id`、`running_id`、`text`、`permission_mode="inherit"` 和 `proof`。按[原签名规则](#v05-项目权限)签署，`mid` 和 `running_id` 都取 `desktop_live.id`。每轮最多 8 条，每条最多 4,000 字符。仅支持文字。
 4. 心跳响应中的可选 `desktop_pending` 列出有排队追加的电脑回合编号，单独上报进度时也可返回。Bridge 用 `claim` 携带 `source`、`sessions=[session]` 和 `running_id` 领取。核对 `mode=steer`、`parent_id=running_id=mid`、项目、授权和签名。提交前带 `source`、`project`、`job_id` 查询 `policy`，仅 `job_valid=true` 且原回合仍可接收输入时调用 `turn/steer`，再发送 `completed` 或 `failed` 回执。

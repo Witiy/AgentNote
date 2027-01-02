@@ -28,6 +28,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import unquote
 from uuid import UUID, uuid4
 
@@ -127,7 +128,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.14.0"
+CLIENT_VERSION = "0.15.0"
 
 
 def compatible_service(number, minimum=2):
@@ -136,7 +137,7 @@ def compatible_service(number, minimum=2):
         return False
     if number == "0.2":
         return minimum <= 2
-    match = re.fullmatch(r"0\.([3-9]|1[0-4])\.(?:0|[1-9][0-9]{0,5})", number)
+    match = re.fullmatch(r"0\.([3-9]|1[0-5])\.(?:0|[1-9][0-9]{0,5})", number)
     return bool(match and int(match[1]) >= minimum)
 
 
@@ -157,14 +158,14 @@ def configure(pair=False):
     version = data.get("version")
     require(
         code == 200 and compatible_service(version),
-        f"需要兼容的 AgentNote 服务（0.2 至 0.14.x），HTTP {code}。",
+        f"需要兼容的 AgentNote 服务（0.2 至 0.15.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
             require(
                 compatible_service(version, 4),
-                "配对需要 0.4.x 至 0.14.x 服务。",
+                "配对需要 0.4.x 至 0.15.x 服务。",
             )
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
@@ -656,6 +657,7 @@ PERMISSIONS = {
     "desktop_steer": "电脑回合追加",
 }
 CREATE_LABELS = {None: "关闭", "readonly": "只读", "workspace": "项目写入"}
+FILE_LABELS = {None: "关闭", "readonly": "只读", "upload": "只读与上传"}
 
 
 def permission_settings(row):
@@ -674,6 +676,9 @@ def permission_settings(row):
         prefix=bool(row and row["prefix_epoch"]),
         interrupt=bool(row and row["interrupt_epoch"]),
         desktop_steer=bool(row and row["desktop_steer_epoch"]),
+        files=("upload" if row["file_upload"] else "readonly")
+        if row and row["file_epoch"]
+        else None,
     )
 
 
@@ -682,6 +687,8 @@ def toggle_permission(settings, field):
         settings.update(permission_settings(None))
     elif field != "sync" and not settings["sync"]:
         return "请先用 1 开启同步全文。"
+    elif field == "media" and settings["files"]:
+        return "请先用 G 关闭加密文件，再开启旧版附件。"
     elif field in ("steer", "inherit", "create", "resume", "approval") and not settings["reply"]:
         return "请先用 4 开启手机追问。"
     elif field == "desktop_steer" and not (settings["steer"] and settings["inherit"]):
@@ -730,13 +737,52 @@ def permission_label(field, value):
     return "开启" if value else "关闭"
 
 
-def review_permissions(cfg, name, cwd, old, new, rotate):
+class FilePlan(NamedTuple):
+    roots: list[str]
+    upload: str
+    node: str
+    pins: dict[str, str]
+
+
+def file_plan(cwd, roots, upload):
+    return FilePlan(roots, upload, listener_node(), _file_roots(cwd, roots, upload))
+
+
+def ask_file_plan(cwd, name, row, mode):
+    print(f"加密文件 · {name} · {cwd!r} · {FILE_LABELS[mode]}")
+    print("仅开放指定的已有目录。单独输入 . 将允许读取整个项目内的可访问文件。")
+    previous = json.loads(row["file_dirs"]) if row and row["file_epoch"] else []
+    hint = f"回车沿用 {previous!r}" if previous else "回车取消"
+    raw = input(f"只读相对目录，逗号分隔，例如 results,logs（{hint}）  ").strip()
+    roots = [v.strip() for v in re.split("[,，]", raw) if v.strip()] if raw else previous
+    if not roots:
+        return None
+    upload = ""
+    if mode == "upload":
+        default = row["file_upload"] if row and row["file_epoch"] else ""
+        hint = f"回车沿用 {default!r}" if default else "回车取消"
+        upload = input(f"独立的已有上传子目录，仅新增，例如 uploads（{hint}）  ").strip() or default
+        if not upload:
+            return None
+    return file_plan(cwd, roots, upload)
+
+
+def review_permissions(cfg, name, cwd, old, new, rotate, plan=None):
     print(f"确认变更 · {cfg[2]} / {name} · 仅限 {cwd!r} · 同步至 {cfg[0]}")
     for field, title in PERMISSIONS.items():
         if old[field] != new[field]:
             print(
                 f"  {title}  {permission_label(field, old[field])} → {permission_label(field, new[field])}"
             )
+    if old["files"] != new["files"] or plan:
+        print(f"  加密文件  {FILE_LABELS[old['files']]} → {FILE_LABELS[new['files']]}")
+        if old["files"]:
+            print("将撤销本项目的旧文件配对，已下载的副本不受影响。")
+    if plan:
+        print(f"  节点 {plan.node[:12]} · 只读目录 {plan.roots!r}")
+        if plan.upload:
+            print(f"  上传目录 {plan.upload!r} 可读取和新增，不可覆盖或删除。")
+        print("保存后请用一次性文件配对码在自己的浏览器中配对。")
     if rotate or not new["sync"]:
         print(
             "旧绑定、验证码和附件引用将失效。加密文件授权和配对将清除。请等待进行中的任务结束后再操作。"
@@ -795,15 +841,15 @@ def review_permissions(cfg, name, cwd, old, new, rotate):
         print(f"再次确认手机审批 · {name} · 仅限 {cwd!r} · 同步至 {cfg[0]}")
         print("审批时会向云端发送命令或补丁原文，可能包含密钥和敏感数据，服务器管理员可读取。")
         print("持有项目验证码的手机可人工批准单次操作，包括在沙箱外执行命令。只对可信项目开启。")
-        return (
-            input("接受以上风险并授权手机审批请输入 APPROVE，其他输入取消全部变更  ") == "APPROVE"
-        )
+        if input("接受以上风险并授权手机审批请输入 APPROVE，其他输入取消全部变更  ") != "APPROVE":
+            return False
     if new["prefix"] and not old["prefix"]:
         print(f"再次确认手机批准永久命令前缀 · {name} · {cwd!r}")
         print("持有项目验证码的手机可批准将命令前缀写入 Codex 用户级规则，可能影响其他项目。")
         print("以后匹配该前缀的命令可能无需审批。撤销前缀授权不会删除 Codex 已保存的用户级规则。")
-        return input("接受以上风险请输入 PREFIX，其他输入取消全部变更  ") == "PREFIX"
-    return True
+        if input("接受以上风险请输入 PREFIX，其他输入取消全部变更  ") != "PREFIX":
+            return False
+    return plan is None or input("确认以上文件目录请输入 FILES，其他输入取消全部变更  ") == "FILES"
 
 
 def add_create_grant(db, profile, scope, access):
@@ -878,6 +924,7 @@ def write_permissions(db, profile, cwd, name, row, old, new, rotate):
             )
         else:
             db.execute(f"INSERT INTO {field}_grants VALUES(?,?)", (scope, uuid4().hex))
+    return scope
 
 
 def rotates_binding(old, new):
@@ -914,12 +961,27 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
         not new["prefix"] or (old["approval"] and new["approval"]),
         "永久命令前缀需要先开启并保存 A 手机审批。",
     )
+    require(
+        new["files"] in FILE_LABELS and (not new["files"] or (new["sync"] and not new["media"])),
+        "加密文件需要开启同步全文并关闭旧版附件。",
+    )
     rotate = rotates_binding(old, new)
+    replace_files = old["files"] != new["files"] or (rotate and bool(old["files"]))
+    plan = None
     if revoke_create:
         require(new == dict(old, create=None), "仅允许撤销新建对话。")
     else:
         require_private_terminal("请在交互终端核对并保存授权。")
-        if not review_permissions(cfg, name, cwd, old, new, rotate):
+        if replace_files and new["files"]:
+            try:
+                plan = ask_file_plan(cwd, name, row, new["files"])
+            except FileAccessError as exc:
+                print(f"{exc} 未修改授权。请按 S 重试或用 G 调整文件权限。")
+                return False
+            if plan is None:
+                print("已取消，未修改授权。可按 G 单独调整文件权限。")
+                return False
+        if not review_permissions(cfg, name, cwd, old, new, rotate, plan):
             print("已取消，未修改授权。")
             return False
     require(configuration() == cfg, "发送端配置已变化，请重新核对。")
@@ -929,6 +991,7 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
             "服务器不支持继承电脑权限，请先升级。",
         )
     profile = profile_id(cfg)
+    removed, code = [], None
     with mobile_db(create=True) as db:
         db.execute("BEGIN IMMEDIATE")
         require(
@@ -940,12 +1003,24 @@ def save_permissions(cfg, cwd, name, row, new, *, revoke_create=False):
         if any(new[k] and new[k] != old[k] for k in new):
             path = Path(cwd)
             require(path.is_dir() and path.resolve(strict=True) == path, "目录已变化，请重新核对。")
-        write_permissions(db, profile, cwd, name, row, old, new, rotate)
+        # Pairing, directory pins, the chat binding and all grants commit together.
+        # A failed validation or pairing must leave the previous scope usable.
+        if replace_files and old["files"]:
+            removed = remove_file_grant(db, row["scope"])
+        scope = write_permissions(db, profile, cwd, name, row, old, new, rotate)
+        if plan:
+            require_private_terminal()
+            install_file_grant(db, scope, cwd, plan)
+            code = issue_file_code(db, scope)
+    if removed:
+        file_revoke(cfg, removed)
     if old["media"] and (rotate or not new["media"]):
         stop_media(cfg, row)
     if old["progress"] and (rotate or not new["progress"]):
         stop_progress(cfg, row)
     print("已保存本机授权。已上传内容不受影响。")
+    if code:
+        show_file_code(code, from_menu=True)
     if new["inherit"] and not old["inherit"]:
         print("请在管理菜单按 K 查看项目验证码。仅在自己的手机输入，勿发给 Codex 或他人。")
     if new["interrupt"] and not old["interrupt"]:
@@ -1012,6 +1087,11 @@ def menu_text(text, limit):
 
 
 PRESETS = ("仅接收通知", "日常使用", "完整交互")
+PRESET_DESCRIPTIONS = (
+    "同步最终回答，关闭加密文件和远程操作，旧附件不变。",
+    "文件只读，可看进展、查历史、追问和追加手机回合。",
+    "文件只读与上传、电脑回合追加、项目写入、审批和停止。",
+)
 HOME_SECTIONS = (
     ("快速配置", ("preset",)),
     ("消息与对话", ("messages", "chat", "sessions", "history")),
@@ -1042,7 +1122,7 @@ HOME_TIPS = (
     MENU_HINTS["6"],
     "切换单次审批。永久命令前缀需在高级设置中单独授权。",
     MENU_HINTS["x"],
-    "单独管理加密目录、上传和设备配对。旧附件在高级设置中。",
+    "按 G 调整只读或上传。保存后可管理目录和设备配对。",
     "本机所有项目共用此开关。更改前单独确认。",
     "逐项调整 14 项权限，保留当前草稿。",
 )
@@ -1050,9 +1130,10 @@ HOME_TIPS = (
 
 def preset_values(index, current):
     draft = permission_settings(None)
-    draft.update(sync=True, media=current["media"])
+    draft.update(sync=True, media=current["media"] if index == 0 else False)
     if index:
         draft.update(
+            files="readonly",
             prompt=True,
             progress=True,
             reply=True,
@@ -1063,7 +1144,13 @@ def preset_values(index, current):
         )
     if index == 2:
         draft.update(
-            inherit=True, approval=True, interrupt=True, create="workspace", resume="workspace"
+            files="upload",
+            desktop_steer=True,
+            inherit=True,
+            approval=True,
+            interrupt=True,
+            create="workspace",
+            resume="workspace",
         )
     return draft
 
@@ -1072,19 +1159,25 @@ def matched_preset(current):
     return next((i for i in range(3) if current == preset_values(i, current)), None)
 
 
-def home_values(new, files, quota):
+def home_values(new, quota):
     selected = matched_preset(new)
     messages = {(False, False): "仅回答", (False, True): "回答与进展", (True, True): "全部同步"}
     return [
         PRESETS[selected] if selected is not None else "自定义",
         messages.get((new["prompt"], new["progress"]), "自定义") if new["sync"] else "关闭",
-        "追问与追加" if new["steer"] else "仅追问" if new["reply"] else "关闭",
+        "追问与双端追加"
+        if new["desktop_steer"]
+        else "追问与手机追加"
+        if new["steer"]
+        else "仅追问"
+        if new["reply"]
+        else "关闭",
         CREATE_LABELS[new["create"]] if new["create"] == new["resume"] else "自定义",
         permission_label("history", new["history"]),
         "继承电脑" if new["inherit"] else "只读" if new["reply"] else "未启用",
         "含永久前缀" if new["prefix"] else "单次审批" if new["approval"] else "关闭",
         permission_label("interrupt", new["interrupt"]),
-        files,
+        FILE_LABELS[new["files"]],
         "开启" if quota else "关闭",
         "14 项权限",
     ]
@@ -1237,9 +1330,7 @@ def status_line(values, width, color):
     return "  " + (" " * min(5, (width - 63) // 3)).join(cells)
 
 
-def grouped_frame(
-    cfg, name, cwd, old, new, focus, message, width, color, files, quota, status=None
-):
+def grouped_frame(cfg, name, cwd, old, new, focus, message, width, color, quota, status=None):
     def paint(text, code):
         return menu_color(text, code, color)
 
@@ -1260,13 +1351,7 @@ def grouped_frame(
     if preset:
         selected = matched_preset(new)
         lines.extend(["", section("选择配置")])
-        for i, description in enumerate(
-            (
-                "只同步最终回答，关闭远程操作。",
-                "同步提问与进展，可追问、追加、查历史。会话只读。",
-                "允许项目写入、继承电脑权限、单次审批和停止任务。",
-            )
-        ):
+        for i, description in enumerate(PRESET_DESCRIPTIONS):
             label = ("❯ " if i == focus else "  ") + f"[{i + 1}]  " + PRESETS[i]
             if i == 1:
                 label += "  ·  推荐"
@@ -1287,6 +1372,8 @@ def grouped_frame(
             ),
         ]
         changes = []
+        if new["files"] != draft["files"]:
+            changes.append(f"加密文件 → {FILE_LABELS[draft['files']]}")
         for field, label in PERMISSIONS.items():
             if draft[field] != new[field]:
                 short = {
@@ -1295,7 +1382,11 @@ def grouped_frame(
                     "interrupt": "停止任务",
                     "inherit": "继承权限",
                 }.get(field, label)
-                changes.append(f"{short} → {permission_label(field, draft[field])}")
+                item = f"{short} → {permission_label(field, draft[field])}"
+                if field == "desktop_steer":
+                    changes.insert(0, item)
+                else:
+                    changes.append(item)
         if not changes:
             changes.append("无需修改")
         if len(changes) > 6:
@@ -1309,12 +1400,13 @@ def grouped_frame(
                 + " " * (31 - sum(1 if c.isascii() else 2 for c in left))
                 + (pair[1] if len(pair) == 2 else "")
             )
+        unpair = old["files"] and (rotates_binding(old, draft) or old["files"] != draft["files"])
         lines += [
             paint(
-                "  更换项目绑定会清除加密文件授权和配对，需重新配置。"
-                if files != "关闭" and rotates_binding(old, draft)
-                else "  文件和额度单独配置。预设不授予永久前缀。",
-                "33" if files != "关闭" and rotates_binding(old, draft) else "90",
+                "  更改文件权限或项目绑定将撤销旧文件配对。"
+                if unpair
+                else "  回车应用后，按 G 调整文件，按 H → L 调整电脑回合追加。",
+                "33" if unpair else "90",
             ),
             paint(
                 "  将关闭已有的永久前缀授权。"
@@ -1327,8 +1419,8 @@ def grouped_frame(
         ]
         return lines
     lines.append(status_line(status or ("检查中",) * 4, width, color))
-    values = home_values(new, files, quota)
-    original = home_values(old, files, quota)
+    values = home_values(new, quota)
+    original = home_values(old, quota)
     for title, keys in HOME_SECTIONS:
         if title != "更多":
             lines.append(section(title))
@@ -1443,7 +1535,7 @@ def toggle_menu_item(key, old, new):
     return toggle_permission(new, MENU_FIELDS[key])
 
 
-def menu_action(cfg, name, cwd, old, new, focus, files="关闭"):
+def menu_action(cfg, name, cwd, old, new, focus, *, warning=""):
     size = shutil.get_terminal_size()
     if (
         not sys.stdin.isatty()
@@ -1456,11 +1548,13 @@ def menu_action(cfg, name, cwd, old, new, focus, files="关闭"):
         or (sys.stdout.encoding or "").lower() not in ("utf8", "utf-8")
     ):
         permission_menu(cfg, name, cwd, old, new)
+        if warning:
+            print(warning)
         return input("数字可多选   S 保存   R 重置   Q 退出项目设置  ").strip().lower(), focus
     quota = quota_file(cfg).is_file()
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
-    message = ""
+    message = warning
     previous = 0
     monitor = MenuStatus(cfg, old)
     try:
@@ -1481,7 +1575,7 @@ def menu_action(cfg, name, cwd, old, new, focus, files="关闭"):
                 "NO_COLOR" not in os.environ,
             )
             status = monitor.refresh() if not advanced and not preset else None
-            lines = menu_frame(*args) if advanced else grouped_frame(*args, files, quota, status)
+            lines = menu_frame(*args) if advanced else grouped_frame(*args, quota, status)
             if previous:
                 print(f"\033[{previous}A", end="")
             print("\r\033[2K" + "\n\r\033[2K".join(lines), end="", flush=True)
@@ -1567,7 +1661,7 @@ def permission_menu(cfg, name, cwd, old, new):
             print(left)
     changes = sum(old[k] != new[k] for k in new)
     print("── 工具")
-    print(" T 切换项目   P 预设   G 加密文件   K 验证码")
+    print(f" T 切换项目   P 预设   G 加密文件 [{FILE_LABELS[new['files']]}]   K 验证码")
     state = "开" if quota_file(cfg).is_file() else "关"
     print(f" D 诊断   V 本机额度同步 [{state}]   ? 帮助")
     if changes:
@@ -1593,16 +1687,11 @@ def manage_permissions(mode=None):
             return
         new = old.copy()
         focus = "preset"
+        warning = ""
+        if old["files"] and row["file_node"] != listener_node():
+            warning = "文件已绑定其他节点。请回原节点使用，或按 G 重新授权。"
         while True:
-            files = "关闭"
-            if row:
-                with mobile_db() as db:
-                    grant = db.execute(
-                        "SELECT upload FROM file_grants WHERE scope=?", (row["scope"],)
-                    ).fetchone()
-                    if grant:
-                        files = "只读与上传" if grant["upload"] else "只读"
-            action, focus = menu_action(cfg, name, cwd, old, new, focus, files)
+            action, focus = menu_action(cfg, name, cwd, old, new, focus, warning=warning)
             if action == "v":
                 path = quota_file(cfg)
                 print(f"本机节点 {node_label()} · 对所有项目生效，单独保存，Q 不撤销。")
@@ -1627,7 +1716,7 @@ def manage_permissions(mode=None):
                 print(
                     "L 允许向电脑回合追加，需开启 4、5、6。自动跟踪需信任 hooks prompts，也可手动连接历史对话。"
                 )
-                print("G 加密文件   在当前项目目录运行 mobile files 管理，独立于旧版图片授权。")
+                print("G 调整加密文件，S 保存时确认目录。保存后用 G 添加设备或更改范围。")
                 print("V 仅控制本机账号摘要。手机端在设置中查看 Codex 账号与额度。")
                 continue
             if action == "q":
@@ -1638,17 +1727,23 @@ def manage_permissions(mode=None):
                 if save_permissions(cfg, cwd, name, row, new):
                     break
             elif action == "p":
-                preset = input(
-                    "1 仅全文   2 全文和只读追问   3 全文、电脑输入与进展   回车取消  "
-                ).strip()
+                for i, label in enumerate(PRESETS):
+                    print(f"  {i + 1} {label} · {PRESET_DESCRIPTIONS[i]}")
+                preset = input("选择预设载入草稿，回车取消  ").strip()
                 if preset in ("1", "2", "3"):
-                    new = permission_settings(None)
-                    new.update(
-                        sync=True, reply=preset == "2", prompt=preset == "3", progress=preset == "3"
-                    )
+                    new = preset_values(int(preset) - 1, new)
             elif action == "g":
-                if not row or new != old:
-                    print("请先保存项目设置。")
+                if not new["sync"]:
+                    print("请先用 1 开启同步全文。")
+                    continue
+                if new != old:
+                    choice = input("文件草稿　1 只读　2 只读与上传　4 关闭　回车返回  ").strip()
+                    if choice in ("1", "2", "4"):
+                        new["files"] = {"1": "readonly", "2": "upload", "4": None}[choice]
+                        if new["files"]:
+                            new["media"] = False
+                    elif choice == "3":
+                        print("请先保存项目设置，再添加配对。")
                     continue
                 action = input(
                     "加密文件　1 只读　2 只读与上传　3 添加配对　4 关闭　回车查看当前授权  "
@@ -1668,7 +1763,10 @@ def manage_permissions(mode=None):
                     if file_mode == "upload":
                         upload = input("仅允许新增文件的已有子目录，例如 uploads  ").strip()
                 file_command(
-                    cfg, row, argparse.Namespace(mode=file_mode, allow=roots, inbox=upload, peer="")
+                    cfg,
+                    row,
+                    argparse.Namespace(mode=file_mode, allow=roots, inbox=upload, peer=""),
+                    from_menu=True,
                 )
                 break
             elif action == "d":
@@ -1712,7 +1810,43 @@ def require_no_files(scope, db=None):
     )
 
 
-def file_command(cfg, row, args):
+def remove_file_grant(db, scope):
+    peers = [
+        row[0]
+        for row in db.execute(
+            """SELECT peer FROM file_peers JOIN file_grants USING(epoch) WHERE scope=?""", (scope,)
+        )
+    ]
+    db.execute("DELETE FROM file_grants WHERE scope=?", (scope,))
+    return peers
+
+
+def install_file_grant(db, scope, cwd, plan):
+    require(listener_node() == plan.node, "授权节点已更改，请重新确认。")
+    db.execute("DELETE FROM media_grants WHERE scope=?", (scope,))
+    db.execute(
+        "INSERT INTO file_grants(scope,epoch,node,roots,upload) VALUES(?,?,?,?,?)",
+        (scope, secrets.token_hex(32), plan.node, json.dumps(plan.roots), plan.upload),
+    )
+    file_pin_roots(db, scope, cwd, plan.roots, plan.upload, reviewed=plan.pins)
+
+
+def issue_file_code(db, scope):
+    return file_pair_code(
+        db, db.execute("SELECT * FROM file_grants WHERE scope=?", (scope,)).fetchone()
+    )
+
+
+def show_file_code(code, *, from_menu):
+    require_private_terminal()
+    print("仅在本人的浏览器文件面板中粘贴，一次有效，10 分钟内完成。请勿发送给 Codex。")
+    print(code)
+    print("请保持此节点的新版 Bridge 在线。添加其他设备请用 G → 3 或 mobile files pair。")
+    if from_menu and os.isatty(0) and os.isatty(1):
+        input("请先记录配对码，按回车返回项目设置  ")
+
+
+def file_command(cfg, row, args, *, from_menu=False):
     """File grants are made locally and never inferred from a chat/media grant."""
     require(row is not None, "请先在当前项目启用手机同步。")
     cwd, scope, mode = row["cwd"], row["scope"], args.mode
@@ -1771,7 +1905,7 @@ def file_command(cfg, row, args):
             roots and (bool(upload) == (mode == "upload")),
             "请用 --allow 指定只读子目录，上传模式还需 --inbox 独立目录。",
         )
-        file_validate_roots(cwd, roots, upload)
+        plan = file_plan(cwd, roots, upload)
     enrolling = mode in ("readonly", "upload", "pair")
     if enrolling:
         require_private_terminal()
@@ -1805,37 +1939,27 @@ def file_command(cfg, row, args):
             == active,
             "项目或授权已改变，请重试。",
         )
-        if active and mode != "pair":
-            removed = [
-                x[0]
-                for x in db.execute("SELECT peer FROM file_peers WHERE epoch=?", (active["epoch"],))
-            ]
-            if mode == "revoke":
-                require(args.peer in removed, "配对编号不存在。")
-                removed = [args.peer]
-                db.execute("DELETE FROM file_peers WHERE peer=?", (args.peer,))
-            else:
-                db.execute("DELETE FROM file_grants WHERE scope=?", (scope,))
+        if mode == "revoke":
+            require(
+                db.execute(
+                    "DELETE FROM file_peers WHERE epoch=? AND peer=?", (active["epoch"], args.peer)
+                ).rowcount
+                == 1,
+                "配对编号不存在。",
+            )
+            removed = [args.peer]
+        elif active and mode != "pair":
+            removed = remove_file_grant(db, scope)
         if mode in ("readonly", "upload"):
-            db.execute("DELETE FROM media_grants WHERE scope=?", (scope,))
-            db.execute(
-                "INSERT INTO file_grants(scope,epoch,node,roots,upload) VALUES(?,?,?,?,?)",
-                (scope, secrets.token_hex(32), listener_node(), json.dumps(roots), upload),
-            )
-            file_pin_roots(db, scope, cwd, roots, upload)
+            install_file_grant(db, scope, cwd, plan)
         if enrolling:
-            code = file_pair_code(
-                db, db.execute("SELECT * FROM file_grants WHERE scope=?", (scope,)).fetchone()
-            )
+            code = issue_file_code(db, scope)
     if removed:
         file_revoke(cfg, removed)
     if row["media_epoch"] and mode in ("readonly", "upload"):
         stop_media(cfg, row)
     if enrolling:
-        require_private_terminal()
-        print("仅在本人的浏览器文件面板中粘贴，一次有效，10 分钟内完成。请勿发送给 Codex。")
-        print(code)
-        print("请保持此节点的新版 Bridge 在线。添加其他设备请用 mobile files pair。")
+        show_file_code(code, from_menu=from_menu)
     else:
         print("已在原电脑撤销文件访问。已下载的副本无法远程收回。")
 
@@ -6258,7 +6382,7 @@ def bridge(once=False, check=False, *, background=False):
             create_count = len(create_projects(db, profile_id(cfg)))
         require(
             not history_count or compatible_service(data["version"], 7),
-            "历史同步需要 v0.7 至 v0.14 云端。",
+            "历史同步需要 v0.7 至 v0.15 云端。",
         )
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
         require(code == 404, f"发送端权限检查失败，HTTP {code}。")
@@ -6820,7 +6944,7 @@ def start():
     with start_guard(cfg):
         version = check_start()
         if old is None:
-            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.14 云端。")
+            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.15 云端。")
             require(
                 post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
                 "服务器不支持继承电脑权限，请先升级。",
@@ -7144,8 +7268,9 @@ def _file_blocks(db, cwd):
     }
 
 
-def file_pin_roots(db, scope, cwd, roots, upload=""):
+def file_pin_roots(db, scope, cwd, roots, upload="", *, reviewed=None):
     pins = _file_roots(cwd, roots, upload)
+    _file_assert(reviewed is None or pins == reviewed, "确认后目录已变化，请重新核对。")
     _file_assert(
         not _file_blocks(db, cwd).intersection(pins), "所选目录包含独立项目，请在子项目内单独授权。"
     )
