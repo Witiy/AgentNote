@@ -154,15 +154,20 @@ def desktop_live(page):
     page.context.set_offline(True)
     send.click()
     expect(page.locator("#message")).to_contain_text("未提交")
-    page.context.set_offline(False)
     assert not sends and draft.is_editable()
+    # The desktop loses contact while the phone is offline. Let the real
+    # online handler fetch the new state, without racing a second manual sync.
     row.update(task="disconnected")
-    page.evaluate("sync()")
-    assert not draft.count()
+    with page.expect_response(lambda r: "/api/inbox?" in r.url and "chat=1" in r.url):
+        page.context.set_offline(False)
     expect(composer).to_contain_text("不要重复发送")
+    expect(draft).to_have_count(0)
+    expect(page.locator(".desktop-drafts")).to_contain_text(text)
+    assert not sends
     row.update(task="approval")
     live.update(steerable=False)
     page.evaluate("sync()")
+    expect(composer).to_contain_text("审批")
     assert not draft.count() and not composer.locator(".approval-open").count()
     expect(page.locator(".desktop-drafts")).to_contain_text(text)
     permission = dict(
