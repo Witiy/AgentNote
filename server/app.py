@@ -1,4 +1,4 @@
-"""AgentNote v0.12. All inbox and conversation operations use authenticated account scope.
+"""AgentNote v0.13. All inbox and conversation operations use authenticated account scope.
 
 The existing HTTPS gateway accepts a narrow list of paths. Actions share those paths
 and their original phone/agent role boundaries, including on migrated installations.

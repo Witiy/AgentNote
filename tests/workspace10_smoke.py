@@ -109,7 +109,16 @@ def workspace(page, origin, tokens, http):
     option(b, "在旁边打开")
     page.locator("#sideChat .side-turn", has_text=b).wait_for()
     assert page.locator("#composer textarea").count() == 1
-    assert page.is_hidden("#directory")
+    assert page.is_visible("#directory")
+    assert page.locator(".tab-split").get_attribute("aria-pressed") == "true"
+    side = page.locator("#sideChat textarea")
+    assert side.input_value() == "第二份草稿"
+    side.fill("并排修改的草稿")
+    assert editor(page, c).input_value() == ""
+    assert not page.locator("#sideChat :is(.compose-send,.compose-stop,.approval-open)").count()
+    page.evaluate("refreshOtherPane()")
+    assert side.input_value() == "并排修改的草稿"
+    assert side.evaluate("field => document.activeElement === field")
     assert page.evaluate("""() => {
       const box=id=>document.getElementById(id).getBoundingClientRect();
       return box('cards').right < box('sideChat').left && box('cards').width >= 440;
@@ -119,10 +128,18 @@ def workspace(page, origin, tokens, http):
     assert page.is_hidden("#workTabs")
     page.set_viewport_size(dict(width=1194, height=834))
     page.click(".side-swap")
-    assert editor(page, b).input_value() == "第二份草稿"
+    assert editor(page, b).input_value() == "并排修改的草稿"
     page.locator("#sideChat .side-turn", has_text=c).wait_for()
     page.get_by_text("关闭并排", exact=True).click()
+    assert page.locator(".tab-split").get_attribute("aria-pressed") == "false"
+    page.click(".tab-split")
+    page.locator("#sideChat .side-turn", has_text=c).wait_for()
+    page.click(".tab-split")
+    assert page.is_hidden("#sideChat")
     page.click("#toggleDirectory")
+    assert page.is_hidden("#directory")
+    page.click("#toggleDirectory")
+    assert page.is_visible("#directory")
     for width in (320, 390, 760, 390):
         page.set_viewport_size(dict(width=width, height=844))
         page.wait_for_selector("#inbox.split" if width >= 740 else "#inbox:not(.split)")
@@ -164,7 +181,7 @@ def workspace(page, origin, tokens, http):
     )
     page.click("#chatRefresh")
     page.locator(".work-tab [aria-current]", has_text=renamed).wait_for()
-    assert editor(page, renamed).input_value() == "第二份草稿"
+    assert editor(page, renamed).input_value() == "并排修改的草稿"
     assert page.evaluate("notificationRank", message_ids[0]) == 1
     assert second.evaluate("notificationRank", message_ids[0]) == 3
     page.click("#settings")

@@ -190,7 +190,7 @@ def test_tasks(page, output):
     snap("tasks")
     page.emulate_media(color_scheme="dark")
     page.wait_for_function("getComputedStyle(document.documentElement).colorScheme === 'dark'")
-    assert page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(16, 27, 25)"
+    assert page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(21, 24, 23)"
     snap("tasks-dark")
     page.emulate_media(color_scheme="light")
     page.click('[data-gate="approval"]')

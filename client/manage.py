@@ -127,7 +127,7 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-CLIENT_VERSION = "0.12.0"
+CLIENT_VERSION = "0.13.0"
 
 
 def compatible_service(number, minimum=2):
@@ -136,7 +136,7 @@ def compatible_service(number, minimum=2):
         return False
     if number == "0.2":
         return minimum <= 2
-    match = re.fullmatch(r"0\.([3-9]|10|11|12)\.(?:0|[1-9][0-9]{0,5})", number)
+    match = re.fullmatch(r"0\.([3-9]|1[0-3])\.(?:0|[1-9][0-9]{0,5})", number)
     return bool(match and int(match[1]) >= minimum)
 
 
@@ -157,14 +157,14 @@ def configure(pair=False):
     version = data.get("version")
     require(
         code == 200 and compatible_service(version),
-        f"需要兼容的 AgentNote 服务（0.2 至 0.12.x），HTTP {code}。",
+        f"需要兼容的 AgentNote 服务（0.2 至 0.13.x），HTTP {code}。",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         if pair:
             require(
                 compatible_service(version, 4),
-                "配对需要 0.4.x 至 0.12.x 服务。",
+                "配对需要 0.4.x 至 0.13.x 服务。",
             )
             secret = getpass.getpass(f"将验证 {url}，输入手机生成的发送端配对码（隐藏）  ").strip()
             require(re.fullmatch(r"an_pair_[A-Za-z0-9_-]{22}", secret), "请检查发送端配对码。")
@@ -5936,7 +5936,7 @@ def bridge(once=False, check=False, *, background=False):
             create_count = len(create_projects(db, profile_id(cfg)))
         require(
             not history_count or compatible_service(data["version"], 7),
-            "历史同步需要 v0.7 至 v0.12 云端。",
+            "历史同步需要 v0.7 至 v0.13 云端。",
         )
         code, _ = api(cfg[0], "/api/questions/" + str(uuid4()), cfg[1])
         require(code == 404, f"发送端权限检查失败，HTTP {code}。")
@@ -6498,7 +6498,7 @@ def start():
     with start_guard(cfg):
         version = check_start()
         if old is None:
-            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.12 云端。")
+            require(compatible_service(version, 7), "按需读取历史需要 v0.7 至 v0.13 云端。")
             require(
                 post(cfg, {"action": "policy", "project": name}).get("supports_inherit") is True,
                 "服务器不支持继承电脑权限，请先升级。",

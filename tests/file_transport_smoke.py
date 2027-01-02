@@ -122,8 +122,11 @@ def main():
                 ready(page)
                 assert page.evaluate(
                     """async p=>{
-                    const pair = await fileConnection(await fileClient(p));
-                    return pair?.key?.extractable===false && await filesPaired(p);
+                    // Opening a file link and loading turn cards can race in a cold tab.
+                    const client = await fileClient(p);
+                    stopFileCalls(client.keyId);
+                    const [pair, other] = await Promise.all([fileConnection(client), fileConnection(client)]);
+                    return pair === other && pair?.key?.extractable===false && await filesPaired(p);
                 }""",
                     project,
                 )
@@ -173,6 +176,16 @@ def main():
                 assert (
                     page.evaluate("async p=>(await fileRPC(p,{op:'status'})).project", project)
                     == project["project"]
+                )
+                assert page.evaluate(
+                    """async p=>{
+                    const client = await fileClient(p);
+                    stopFileCalls(client.keyId);
+                    const pending = fileConnection(client);
+                    stopFileCalls(client.keyId);
+                    return !await pending && !fileKeys.has(client.keyId);
+                }""",
+                    project,
                 )
                 page.evaluate("p=>forgetFiles(p)", project)
                 assert not page.evaluate("p=>filesPaired(p)", project)

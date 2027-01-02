@@ -84,6 +84,10 @@ def main():
                             page.screenshot(path=output / (name + ".png"))
 
                     snap("phone")
+                    card.locator(".turn-more", has_text="本轮文件").click()
+                    groups = page.locator("#appFiles .fd-list .fd-group")
+                    expect(groups).to_have_text(["新增 · 2", "已修改 · 1", "仅引用 · 1"])
+                    page.get_by_role("button", name="关闭文件", exact=True).click()
                     card.locator(".turn-asset", has_text="pca.png").click()
                     page.wait_for_selector("#appFiles .fd-visual")
                     snap("image")
@@ -94,8 +98,23 @@ def main():
                     card.locator(".turn-asset", has_text="qc.tsv").click()
                     page.wait_for_selector("#appFiles table")
                     snap("ipad")
+                    assert page.is_hidden("#sidebar")
+                    assert page.evaluate("""() => {
+                        const rect = id => document.getElementById(id).getBoundingClientRect();
+                        return rect('cards').right <= rect('appFiles').left;
+                    }""")
+                    page.click('#appFiles [aria-label="全屏查看文件"]')
+                    assert page.locator("#inbox").evaluate("el => el.inert")
+                    page.click('#appFiles [aria-label="与对话并排"]')
+                    assert not page.locator("#inbox").evaluate("el => el.inert")
                     page.set_viewport_size({"width": 1440, "height": 900})
                     snap("desktop")
+                    assert page.is_visible("#sidebar")
+                    assert page.evaluate("""() => {
+                        const rect = id => document.getElementById(id).getBoundingClientRect();
+                        return rect('sidebar').right <= rect('cards').left &&
+                            rect('cards').right <= rect('appFiles').left;
+                    }""")
                     page.locator("#appFiles button", has_text="引用到对话").first.click()
                     expect(page.locator("#composer .file-chip")).to_have_count(2, timeout=30000)
                     if page.locator("#appFiles[open]").count():

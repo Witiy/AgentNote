@@ -2,7 +2,7 @@
 
 // Cache only the public application shell. Inbox responses, credentials,
 // arbitrary query strings and media never enter this cache.
-const version = '0.12.0';
+const version = '0.13.0';
 const shellName = 'agentnote.shell.' + version;
 const assets = ['boot.js', 'core.js', 'style.css'].map(name => '/api/version?web=' + name + '&v=' + version);
 const shell = ['/', ...assets];

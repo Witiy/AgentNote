@@ -3,15 +3,15 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f6f3" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#101b19" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f7f6" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151817" />
     <title>AgentNote · 对话</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="icon" href="/icon.svg" />
-    <script src="/api/version?web=boot.js&amp;v=0.12.0" data-early async fetchpriority="high"></script>
-    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.12.0" />
-    <script src="/api/version?web=core.js&amp;v=0.12.0" defer></script>
+    <script src="/api/version?web=boot.js&amp;v=0.13.0" data-early async fetchpriority="high"></script>
+    <link rel="stylesheet" href="/api/version?web=style.css&amp;v=0.13.0" />
+    <script src="/api/version?web=core.js&amp;v=0.13.0" defer></script>
   </head>
   <body>
     <main>
@@ -62,10 +62,15 @@
             <button id="toggleDirectory" class="plain" aria-controls="directory" aria-expanded="true" hidden>
               <span data-icon="sidebar"></span>
             </button>
+            <button id="searchToggle" class="plain" aria-label="搜索对话" aria-controls="searchBar" aria-expanded="false">
+              <span data-icon="search"></span><span class="rail-label">搜索</span>
+            </button>
+            <button id="quickCreate" class="plain" aria-label="新建对话" aria-haspopup="dialog" title="新建对话" hidden>
+              <span data-icon="compose"></span><span class="rail-label">新建对话</span>
+            </button>
             <button id="openInbox" hidden aria-label="通知中心">
               <span data-icon="bell"></span><span class="inbox-label">通知中心</span><span id="inboxCount" hidden></span>
             </button>
-            <button id="settings" aria-label="设置" aria-controls="panel"><span data-icon="sliders"></span><span>设置</span></button>
           </header>
           <section id="directory" aria-label="对话目录" hidden>
             <div id="dirPath" hidden>
@@ -74,10 +79,6 @@
             </div>
             <div class="row" id="dirHeading">
               <h1 id="dirTitle">对话</h1>
-              <button id="recentSwitch" hidden class="plain" aria-label="切换对话" title="切换对话"><span data-icon="history"></span></button>
-              <button id="openFavorites" hidden class="plain" aria-label="我的收藏" title="我的收藏"><span data-icon="bookmark"></span></button>
-              <button id="dirRefresh" class="plain" aria-label="刷新目录"><span data-icon="refresh"></span></button>
-              <button id="searchToggle" class="plain" aria-label="搜索对话" aria-expanded="false"><span data-icon="search"></span></button>
             </div>
             <p id="bridgeNodes" hidden></p>
             <div id="searchBar" hidden>
@@ -85,8 +86,10 @@
               <button id="searchText" hidden class="plain">全文搜索</button>
               <button id="searchClose" class="plain">取消</button>
             </div>
+            <button id="openFavorites" hidden class="plain"><span data-icon="bookmark"></span>我的收藏</button>
+            <button id="quickFiles" class="plain" aria-haspopup="dialog" hidden><span data-icon="project"></span>项目文件</button>
             <button id="openTasks" type="button" hidden>
-              <span data-icon="list"></span>任务<span id="taskSummary"></span><span data-icon="next"></span>
+              <span data-icon="list"></span>任务<span id="taskSummary"></span>
             </button>
             <section id="running" class="home-section" hidden>
               <h2>运行中</h2>
@@ -96,10 +99,10 @@
               <h2>已置顶</h2>
               <div id="pinnedRows" class="dir-list"></div>
             </section>
-            <section id="devices" class="home-section" hidden>
-              <h2>设备</h2>
-              <div id="deviceRows" class="dir-list"></div>
-            </section>
+            <details id="homeProjects" class="home-section" hidden open>
+              <summary>项目<span data-icon="next"></span></summary>
+              <div id="shortcutRows" class="dir-list"></div>
+            </details>
             <div id="projectRows" class="dir-list"></div>
             <button type="button" id="projectFiles" hidden><span data-icon="project"></span>项目文件<span data-icon="next"></span></button>
             <button type="button" id="newChat" class="solid" hidden>
@@ -109,21 +112,31 @@
               <span data-icon="desktop"></span>查找电脑端对话<span data-icon="next"></span>
             </button>
             <div id="sessionRows" class="dir-list"></div>
-            <section id="recent" class="home-section" hidden>
-              <h2>最近对话</h2>
+            <section id="recent" aria-label="最近对话" class="home-section" hidden>
               <div id="recentRows" class="dir-list"></div>
+            </section>
+            <section id="devices" class="home-section" hidden>
+              <h2>设备</h2>
+              <div id="deviceRows" class="dir-list"></div>
             </section>
             <p id="dirEmpty" hidden></p>
           </section>
-          <button type="button" id="quotaRing" aria-label="查看 Codex 额度" aria-haspopup="dialog" aria-expanded="false" hidden>
-            <span class="quota-avatar">
-            <svg viewBox="0 0 48 48" aria-hidden="true" fill="none" stroke-width="3.5">
-              <circle cx="24" cy="24" r="21" stroke="var(--line)"/>
-              <circle id="quotaArc" cx="24" cy="24" r="21" pathLength="100" stroke="currentColor" transform="rotate(-90 24 24)"/>
-            </svg>
-              <span id="quotaInitial"></span>
-            </span>
-          </button>
+          <div id="dirFooter">
+            <button type="button" id="quotaRing" aria-label="查看 Codex 额度" aria-haspopup="dialog" aria-expanded="false" hidden>
+              <span class="quota-avatar">
+                <svg viewBox="0 0 48 48" aria-hidden="true" fill="none" stroke-width="3.5">
+                  <circle cx="24" cy="24" r="21" stroke="var(--line)"/>
+                  <circle id="quotaArc" cx="24" cy="24" r="21" pathLength="100" stroke="currentColor" transform="rotate(-90 24 24)"/>
+                </svg>
+                <span id="quotaInitial"></span>
+              </span>
+            </button>
+            <div class="rail-tools">
+              <button id="recentSwitch" hidden class="plain" aria-label="切换对话" title="切换对话"><span data-icon="history"></span></button>
+              <button id="dirRefresh" class="plain" aria-label="刷新目录" title="刷新目录"><span data-icon="refresh"></span></button>
+              <button id="settings" aria-label="设置" title="设置" class="plain" aria-controls="panel"><span data-icon="gear"></span></button>
+            </div>
+          </div>
           <p id="dirOffline" role="status" hidden>目录未更新，请刷新重试。</p>
         </div>
         <button id="openDirectory" class="plain" hidden><span data-icon="prev"></span>返回对话</button>
@@ -250,215 +263,255 @@
           <h1 id="panelTitle" tabindex="-1">设置</h1>
           <button id="save" class="solid" disabled>保存</button>
         </div>
-        <details class="sheet fold" id="account" hidden>
-          <summary><span data-icon="devices"></span>账户与设备</summary>
-          <div id="accountData"></div>
-          <div id="codeResult" hidden></div>
-        </details>
-        <details class="sheet fold" id="codexQuota">
-          <summary><span data-icon="desktop"></span>Codex 账号与额度</summary>
-          <div id="quotaRows" role="status"></div>
-          <p class="note">电脑端运行 anc manage，按 V 开启。约每分钟采集一次，刷新可查看最新上报。</p>
-          <div class="buttons">
-            <button type="button" id="refreshQuota"><span data-icon="refresh"></span>刷新额度</button>
+        <div class="settings-layout">
+          <div id="settingsIndex">
+            <h2 class="settings-group">账户与连接</h2>
+            <details id="account" class="fold settings-entry" name="settings-page" hidden>
+              <summary><span data-icon="devices"></span>账户与设备</summary>
+              <div class="settings-page">
+                <h2>账户与设备</h2>
+                <p class="settings-scope">管理当前 AgentNote 账户绑定的手机和发送端。</p>
+                <div id="accountData"></div>
+                <div id="codeResult" hidden></div>
+              </div>
+            </details>
+            <details id="codexQuota" class="fold settings-entry" name="settings-page">
+              <summary><span data-icon="desktop"></span>Codex 账号与额度</summary>
+              <div class="settings-page">
+                <h2>Codex 账号与额度</h2>
+                <p class="settings-scope">按电脑节点显示剩余额度。重置时间使用本机时区。</p>
+                <div id="quotaRows" role="status"></div>
+                <p class="note">在电脑运行 anc manage，按 V 开启。约每分钟采集一次，刷新可查看最新上报。</p>
+                <div class="buttons">
+                  <button type="button" id="refreshQuota"><span data-icon="refresh"></span>刷新额度</button>
+                </div>
+              </div>
+            </details>
+            <details id="diagnostics" class="fold settings-entry" name="settings-page">
+              <summary><span data-icon="flow"></span>连接诊断</summary>
+              <div class="settings-page">
+                <h2>连接诊断</h2>
+                <p class="settings-scope">查看本机、云端和电脑节点的连接状态。</p>
+                <div id="checks" role="status"></div>
+                <p id="checkPush" class="note"></p>
+                <div class="buttons">
+                  <button type="button" id="recheck"><span data-icon="refresh"></span>重新检查</button>
+                  <button type="button" id="checkSubscription">查看本机推送</button>
+                </div>
+              </div>
+            </details>
+            <h2 class="settings-group">偏好与数据</h2>
+            <details id="displayPrefs" class="fold settings-entry" name="settings-page">
+              <summary><span data-icon="moon"></span>显示与阅读</summary>
+              <div class="settings-page">
+                <h2>显示与阅读</h2>
+                <p class="settings-scope">仅影响当前浏览器，更改后自动保存。</p>
+                <label>外观
+                  <select id="displayTheme">
+                    <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
+                  </select>
+                </label>
+                <label>正文字号
+                  <select id="displaySize">
+                    <option value="normal">标准</option><option value="small">小</option>
+                    <option value="large">大</option><option value="xl">特大</option>
+                  </select>
+                </label>
+                <label>对话阅读宽度
+                  <select id="displayWidth">
+                    <option value="normal">标准</option><option value="narrow">窄</option><option value="wide">宽</option>
+                  </select>
+                </label>
+                <div id="displaySample">正文预览。已核对 3 份文档，附录里还有两处需要确认。</div>
+                <p class="note" id="displayHint" role="status">自动保存在本机。对话宽度会根据可用空间调整。</p>
+                <button type="button" id="displayReset" class="plain">恢复默认显示</button>
+              </div>
+            </details>
+            <button id="offlineShelf" class="settings-link"><span data-icon="bookmark"></span>离线阅读<span data-icon="next"></span></button>
+            <button id="storageSettings" class="settings-link" hidden><span data-icon="storage"></span>存储空间<span data-icon="next"></span></button>
+            <details id="versions" class="fold settings-entry" name="settings-page" hidden>
+              <summary><span data-icon="refresh"></span>版本与更新</summary>
+              <div class="settings-page">
+                <h2>版本与更新</h2>
+                <p class="settings-scope">核对网页、云端和电脑节点的版本。</p>
+                <div id="versionRows" aria-live="polite"></div>
+                <div class="buttons">
+                  <button type="button" id="stableCheck">检查稳定版</button>
+                  <a href="https://github.com/Witiy/AgentNote/blob/stable/CHANGELOG.md" target="_blank" rel="noreferrer">版本记录</a>
+                  <a href="https://github.com/Witiy/AgentNote/blob/stable/docs/upgrade.md" target="_blank" rel="noreferrer">升级指南</a>
+                </div>
+                <p id="versionResult" role="status" class="note"></p>
+                <p class="note">点检查时由云端向 GitHub 查询。请等待任务结束，先更新电脑端，再更新云端。命令须在对应机器上确认执行。</p>
+                <div id="updateCommands"></div>
+              </div>
+            </details>
+            <h2 class="settings-group">会话与通知</h2>
+            <details id="mobile" class="fold settings-entry" name="settings-page" hidden>
+              <summary><span data-icon="chat"></span>会话与隐私<small id="mobileChanged" hidden>未保存</small></summary>
+              <div class="settings-page">
+                <h2>会话与隐私</h2>
+                <p class="settings-scope">适用于当前账户的所有项目。可在下方单独设置项目例外。</p>
+                <div id="projectScope" hidden></div>
+                <p id="mobileStatus" role="status" class="note"></p>
+                <fieldset id="mobilePrefs" hidden>
+                  <legend class="sr">会话、通知预览和项目例外</legend>
+                  <p class="note">
+                    发送端也需授权项目。同步后，完整回复将保存在你的 AgentNote 服务器上。关闭全文同步也会暂停续聊。
+                  </p>
+                  <label class="check"><input id="syncFull" type="checkbox" />同步本轮全文</label>
+                  <label class="check"><input id="allowReply" type="checkbox" />允许手机继续原会话</label>
+                  <p class="note" id="permissionHelp">
+                    手机续聊默认只读。要沿用电脑上 Codex 的权限，请在电脑上为项目开启「继承电脑权限」。首次回复时在本机输入项目验证码。保持登录可记住验证，退出登录后清除。
+                  </p>
+                  <label class="check"><input id="expandDefault" type="checkbox" />默认展开全文</label>
+                  <label class="field"
+                    >锁屏通知<select id="preview">
+                      <option value="generic">仅提醒</option>
+                      <option value="title">显示标题</option>
+                      <option value="summary">显示摘要</option>
+                    </select></label
+                  >
+                  <p id="previewHint" class="note" hidden>开启摘要后，锁屏会显示项目名和回答要点，旁人也可能看到。</p>
+                  <label class="field"
+                    >消息保留时间<select id="retention">
+                      <option value="1">1 天</option>
+                      <option value="7">7 天</option>
+                      <option value="30">30 天</option>
+                    </select></label
+                  >
+                  <p class="note">归档消息同样会到期。缩短时间可能清除较早的消息。</p>
+                  <h3 class="divided">项目例外</h3>
+                  <p class="note">要停用某个项目的续聊，添加项目规则并取消「允许手机续聊」。全局关闭全文或续聊后，项目内的对应开关不生效。</p>
+                  <div id="rules"></div>
+                  <button type="button" id="addRule" class="plain">＋ 添加项目规则</button>
+                  <datalist id="projects"></datalist>
+                  <button type="button" class="solid" id="saveMobile" disabled>保存会话设置</button>
+                </fieldset>
+                <button type="button" class="plain" id="reloadMobile" hidden>重新加载会话设置</button>
+              </div>
+            </details>
+            <details id="notificationPrefs" class="fold settings-entry" name="settings-page" open>
+              <summary><span data-icon="bell"></span>通知设置<small id="notificationsChanged" hidden>未保存</small></summary>
+              <div class="settings-page">
+                <h2>通知设置</h2>
+                <p class="settings-scope" id="notifyTitle" hidden>分类和免打扰适用于当前账户的所有订阅设备。</p>
+                <div id="prefError" role="alert" hidden>
+                  <span id="prefHint"></span><button id="retry">重新加载</button>
+                </div>
+                <p id="loading" role="status">正在读取服务器设置…</p>
+                <fieldset id="prefs" hidden>
+                  <legend class="sr">所有订阅设备的通知偏好</legend>
+                  <section class="sheet control">
+                    <div class="pair">
+                      <span class="badge" data-icon="bell"></span>
+                      <div>
+                        <h2 id="masterLabel">全局推送</h2>
+                        <p id="masterHint">控制所有已订阅设备的提醒</p>
+                      </div>
+                      <button
+                        id="master"
+                        role="switch"
+                        aria-labelledby="masterLabel"
+                        aria-describedby="masterHint"
+                        aria-checked="true"
+                      ></button>
+                    </div>
+                    <div id="muted" class="notice" hidden></div>
+                  </section>
+                  <div class="subhead">
+                    <h2>快捷模式</h2>
+                    <span id="chosen"></span>
+                  </div>
+                  <div class="presets" id="presets" role="group" aria-label="一键应用分类设置"></div>
+                  <div class="subhead"><h2>消息分类</h2></div>
+                  <div class="sheet list" id="categories"></div>
+                  <p class="note">
+                    推送会保留消息并提醒你。静默只存入通知中心。关闭后，该类新消息不再进入通知中心。已授权的审批仍可在对话中处理。
+                  </p>
+                  <p id="askWarning" class="notice" role="status" hidden>
+                    关闭主动提问后，新问题不会进入通知中心，你也无法在手机上回复。
+                  </p>
+
+                  <div class="subhead">
+                    <h2>免打扰</h2>
+                    <span>北京时间 · UTC+8</span>
+                  </div>
+                  <div class="sheet quiet">
+                    <div class="row">
+                      <h3>暂停推送</h3>
+                      <button id="resume" class="plain" hidden>取消暂停</button>
+                    </div>
+                    <div class="pills" role="group" aria-label="暂停时长">
+                      <button data-pause="30">30 分钟</button><button data-pause="60">1 小时</button
+                      ><button data-pause="morning">至明早 8 点</button>
+                    </div>
+                    <p id="paused" class="note" role="status"></p>
+                    <div class="pair divided">
+                      <div>
+                        <h3 id="quietLabel">每日定时免打扰</h3>
+                        <p>可跨午夜，时段内不推送</p>
+                      </div>
+                      <button
+                        id="quiet"
+                        role="switch"
+                        aria-labelledby="quietLabel"
+                        aria-checked="false"
+                      ></button>
+                    </div>
+                    <div id="times" hidden>
+                      <label>开始<input type="time" id="start" required /></label>
+                      <span data-icon="next"></span>
+                      <label>结束<input type="time" id="end" required /></label>
+                    </div>
+                  </div>
+
+                  <div class="sheet pair">
+                    <div>
+                      <h3 id="dedupLabel">合并重复通知</h3>
+                      <p id="dedupInfo"></p>
+                    </div>
+                    <button
+                      id="dedup"
+                      role="switch"
+                      aria-checked="true"
+                      aria-labelledby="dedupLabel"
+                      aria-describedby="dedupInfo"
+                    ></button>
+                  </div>
+                </fieldset>
+
+                <div id="browserPush">
+                  <div class="subhead"><h2>当前浏览器</h2><span>单独生效</span></div>
+                  <section id="device" class="sheet">
+                    <h3>系统推送</h3>
+                    <p id="pushInfo" class="lead">正在检查订阅状态…</p>
+                    <div class="buttons">
+                      <button id="enable" class="solid" hidden>订阅本机推送</button>
+                      <button id="repairPush" class="solid" hidden>修复本机订阅</button>
+                      <button id="testPush" class="solid" hidden>测试推送</button>
+                      <button id="disable" hidden>取消本机订阅</button>
+                    </div>
+                    <div id="deviceFocusRow" class="divided" hidden>
+                      <div class="pair">
+                        <div><h3 id="deviceFocusLabel">本机只提醒待处理事项</h3></div>
+                        <button id="deviceFocus" type="button" role="switch" aria-checked="false"
+                          aria-labelledby="deviceFocusLabel" aria-describedby="deviceFocusInfo"></button>
+                      </div>
+                      <p class="note" id="deviceFocusInfo">仅推送权限申请、主动提问、异常与错误。已关闭或静默的分类仍不推送，其他设备不受影响。</p>
+                    </div>
+                  </section>
+                  <details class="sheet fold" id="pushInventory" hidden>
+                    <summary><span data-icon="devices"></span>已订阅的设备</summary>
+                    <div id="pushList"></div>
+                    <p class="note">显示本账户各浏览器最近一次提交推送的结果。系统是否显示横幅，请在对应设备确认。</p>
+                  </details>
+                </div>
+              </div>
+            </details>
+            <button id="logout">退出登录</button>
+            <footer>AgentNote</footer>
           </div>
-        </details>
-        <details class="sheet fold" id="diagnostics">
-          <summary><span data-icon="desktop"></span>连接诊断</summary>
-          <div id="checks" role="status"></div>
-          <p id="checkPush" class="note"></p>
-          <div class="buttons">
-            <button type="button" id="recheck"><span data-icon="refresh"></span>重新检查</button>
-            <button type="button" id="checkSubscription">查看本机推送</button>
-          </div>
-        </details>
-        <details class="sheet fold" id="displayPrefs">
-          <summary><span data-icon="moon"></span>显示与阅读</summary>
-          <label>外观
-            <select id="displayTheme">
-              <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
-            </select>
-          </label>
-          <label>正文字号
-            <select id="displaySize">
-              <option value="normal">标准</option><option value="small">小</option>
-              <option value="large">大</option><option value="xl">特大</option>
-            </select>
-          </label>
-          <label>对话阅读宽度
-            <select id="displayWidth">
-              <option value="normal">标准</option><option value="narrow">窄</option><option value="wide">宽</option>
-            </select>
-          </label>
-          <div id="displaySample">正文预览。已核对 3 份文档，附录里还有两处需要确认。</div>
-          <p class="note" id="displayHint" role="status">自动保存在本机。对话宽度会根据可用空间调整。</p>
-          <button type="button" id="displayReset" class="plain">恢复默认显示</button>
-        </details>
-        <details class="sheet fold" id="versions" hidden>
-          <summary><span data-icon="refresh"></span>版本与更新</summary>
-          <div id="versionRows" aria-live="polite"></div>
-          <div class="buttons">
-            <button type="button" id="stableCheck">检查稳定版</button>
-            <a href="https://github.com/Witiy/AgentNote/blob/stable/CHANGELOG.md" target="_blank" rel="noreferrer">版本记录</a>
-            <a href="https://github.com/Witiy/AgentNote/blob/stable/docs/upgrade.md" target="_blank" rel="noreferrer">升级指南</a>
-          </div>
-          <p id="versionResult" role="status" class="note"></p>
-          <p class="note">点检查时由云端向 GitHub 查询。请等待任务结束，先更新电脑端，再更新云端。命令须在对应机器上确认执行。</p>
-          <div id="updateCommands"></div>
-        </details>
-        <button id="offlineShelf" class="sheet"><span data-icon="bookmark"></span>离线阅读<span data-icon="next"></span></button>
-        <button id="storageSettings" class="sheet" hidden><span data-icon="storage"></span>存储空间<span data-icon="next"></span></button>
-        <details class="sheet fold" id="mobile" hidden>
-          <summary><span data-icon="chat"></span>会话与隐私</summary>
-          <p id="mobileStatus" role="status" class="note"></p>
-          <fieldset id="mobilePrefs" hidden>
-            <legend class="sr">会话、通知预览和项目例外</legend>
-            <p class="note">
-              发送端也需授权项目。同步后，完整回复将保存在你的 AgentNote 服务器上。关闭全文同步也会暂停续聊。
-            </p>
-            <label class="check"><input id="syncFull" type="checkbox" />同步本轮全文</label>
-            <label class="check"><input id="allowReply" type="checkbox" />允许手机继续原会话</label>
-            <p class="note" id="permissionHelp">
-              手机续聊默认只读。要沿用电脑上 Codex 的权限，请在电脑上为项目开启「继承电脑权限」。首次回复时在本机输入项目验证码。保持登录可记住验证，退出登录后清除。
-            </p>
-            <label class="check"><input id="expandDefault" type="checkbox" />默认展开全文</label>
-            <label class="field"
-              >锁屏通知<select id="preview">
-                <option value="generic">仅提醒</option>
-                <option value="title">显示标题</option>
-                <option value="summary">显示摘要</option>
-              </select></label
-            >
-            <p id="previewHint" class="note" hidden>开启摘要后，锁屏会显示项目名和回答要点，旁人也可能看到。</p>
-            <label class="field"
-              >消息保留时间<select id="retention">
-                <option value="1">1 天</option>
-                <option value="7">7 天</option>
-                <option value="30">30 天</option>
-              </select></label
-            >
-            <p class="note">归档消息同样会到期。缩短时间可能清除较早的消息。</p>
-            <h3 class="divided">项目例外</h3>
-            <p class="note">要停用某个项目的续聊，添加项目规则并取消「允许手机续聊」。全局关闭全文或续聊后，项目内的对应开关不生效。</p>
-            <div id="rules"></div>
-            <button type="button" id="addRule" class="plain">＋ 添加项目规则</button>
-            <datalist id="projects"></datalist>
-            <button type="button" class="solid" id="saveMobile" disabled>保存会话设置</button>
-          </fieldset>
-          <button type="button" class="plain" id="reloadMobile" hidden>重新加载会话设置</button>
-        </details>
-        <div id="notifyTitle" class="subhead" hidden><h2>通知设置</h2></div>
-        <div id="prefError" role="alert" hidden>
-          <span id="prefHint"></span><button id="retry">重新加载</button>
         </div>
-        <p id="loading" role="status">正在读取服务器设置…</p>
-        <fieldset id="prefs" hidden>
-          <legend class="sr">所有订阅设备的通知偏好</legend>
-          <section class="sheet control">
-            <div class="pair">
-              <span class="badge" data-icon="bell"></span>
-              <div>
-                <h2 id="masterLabel">全局推送</h2>
-                <p id="masterHint">控制所有已订阅设备的提醒</p>
-              </div>
-              <button
-                id="master"
-                role="switch"
-                aria-labelledby="masterLabel"
-                aria-describedby="masterHint"
-                aria-checked="true"
-              ></button>
-            </div>
-            <div id="muted" class="notice" hidden></div>
-          </section>
-          <div class="subhead">
-            <h2>快捷模式</h2>
-            <span id="chosen"></span>
-          </div>
-          <div class="presets" id="presets" role="group" aria-label="一键应用分类设置"></div>
-          <div class="subhead"><h2>消息分类</h2></div>
-          <div class="sheet list" id="categories"></div>
-          <p class="note">
-            推送会保留消息并提醒你。静默只存入通知中心。关闭后，该类新消息不再进入通知中心。已授权的审批仍可在对话中处理。
-          </p>
-          <p id="askWarning" class="notice" role="status" hidden>
-            关闭主动提问后，新问题不会进入通知中心，你也无法在手机上回复。
-          </p>
-
-          <div class="subhead">
-            <h2>免打扰</h2>
-            <span>北京时间 · UTC+8</span>
-          </div>
-          <div class="sheet quiet">
-            <div class="row">
-              <h3>暂停推送</h3>
-              <button id="resume" class="plain" hidden>取消暂停</button>
-            </div>
-            <div class="pills" role="group" aria-label="暂停时长">
-              <button data-pause="30">30 分钟</button><button data-pause="60">1 小时</button
-              ><button data-pause="morning">至明早 8 点</button>
-            </div>
-            <p id="paused" class="note" role="status"></p>
-            <div class="pair divided">
-              <div>
-                <h3 id="quietLabel">每日定时免打扰</h3>
-                <p>可跨午夜，时段内不推送</p>
-              </div>
-              <button
-                id="quiet"
-                role="switch"
-                aria-labelledby="quietLabel"
-                aria-checked="false"
-              ></button>
-            </div>
-            <div id="times" hidden>
-              <label>开始<input type="time" id="start" required /></label>
-              <span data-icon="next"></span>
-              <label>结束<input type="time" id="end" required /></label>
-            </div>
-          </div>
-
-          <div class="sheet pair">
-            <div>
-              <h3 id="dedupLabel">合并重复通知</h3>
-              <p id="dedupInfo"></p>
-            </div>
-            <button
-              id="dedup"
-              role="switch"
-              aria-checked="true"
-              aria-labelledby="dedupLabel"
-              aria-describedby="dedupInfo"
-            ></button>
-          </div>
-        </fieldset>
-
-        <div class="subhead"><h2>当前设备</h2></div>
-        <section id="device" class="sheet">
-          <h3>系统推送</h3>
-          <p id="pushInfo" class="lead">正在检查订阅状态…</p>
-          <div class="buttons">
-            <button id="enable" class="solid" hidden>订阅本机推送</button>
-            <button id="repairPush" class="solid" hidden>修复本机订阅</button>
-            <button id="testPush" class="solid" hidden>测试推送</button>
-            <button id="disable" hidden>取消本机订阅</button>
-          </div>
-          <div id="deviceFocusRow" class="divided" hidden>
-            <div class="pair">
-              <div><h3 id="deviceFocusLabel">本机只提醒待处理事项</h3></div>
-              <button id="deviceFocus" type="button" role="switch" aria-checked="false"
-                aria-labelledby="deviceFocusLabel" aria-describedby="deviceFocusInfo"></button>
-            </div>
-            <p class="note" id="deviceFocusInfo">仅推送权限申请、主动提问、异常与错误。已关闭或静默的分类仍不推送，其他设备不受影响。</p>
-          </div>
-        </section>
-        <details class="sheet fold" id="pushInventory" hidden>
-          <summary><span data-icon="devices"></span>已订阅的设备</summary>
-          <div id="pushList"></div>
-          <p class="note">显示本账户各浏览器最近一次提交推送的结果。系统是否显示横幅，请在对应设备确认。</p>
-        </details>
-        <button id="logout">退出登录</button>
-        <footer>AgentNote</footer>
       </section>
 
       <div role="status" id="message" hidden></div>

@@ -24,6 +24,9 @@ python3 -m venv .venv
 .venv/bin/python -IB tests/login_smoke.py
 .venv/bin/python -IB tests/browser_smoke.py --conversations
 .venv/bin/python -IB tests/workspace_smoke.py
+.venv/bin/python -IB tests/directory_ui_smoke.py
+.venv/bin/python -IB tests/conversation_ui_smoke.py
+.venv/bin/python -IB tests/settings_ui_smoke.py
 ```
 
 已有 Chromium 时可以用 `CHROMIUM_PATH` 指定可执行文件。测试模拟推送权限和订阅，不会给真实设备发消息。加 `--screenshots` 会使用演示数据重新生成文档截图。装齐开发依赖会额外启动临时服务测试设备和项目隔离、对话搜索、历史分页、聊天草稿和 Markdown 渲染、只读追问、继承权限的项目验证与签名、刷新和退出登录、追加、归档和配对。可显式加 `--conversations` 强制运行。修改推送逻辑后，请另用 iPhone 主屏幕应用验证订阅、锁屏提醒、点击定位与回复。
@@ -37,7 +40,12 @@ python3 -m venv .venv
 ```bash
 .venv/bin/python -IB tests/diagram_smoke.py
 .venv/bin/python -IB tests/reader_smoke.py
+.venv/bin/python -IB tests/turn_files_smoke.py
+.venv/bin/python -IB tests/file_transport_smoke.py
+.venv/bin/python -IB tests/files_ui_smoke.py
 ```
+
+项目文件专项使用临时项目与账号，验证回合归属、预览、上传冲突和新窗口并发读取配对记录。给 `file_transport_smoke.py` 加 `--large` 可测试 8 MiB 原件双向传输。
 
 附件测试覆盖旧客户端使用的直接路径，以及仅转发收件箱、偏好、版本和消息接口的本机网关。检查手机和 Bridge 全链路、拒绝访问的原因提示、取消后的票据失效和 PDF worker 加载。无需访问线上实例。
 

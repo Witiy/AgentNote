@@ -30,5 +30,10 @@ jobs:
           python -IB tests/login_smoke.py
           python -IB tests/browser_smoke.py --conversations
           python -IB tests/workspace_smoke.py
+          python -IB tests/directory_ui_smoke.py
+          python -IB tests/conversation_ui_smoke.py
+          python -IB tests/settings_ui_smoke.py
+          python -IB tests/turn_files_smoke.py
+          python -IB tests/file_transport_smoke.py
           python -IB tests/diagram_smoke.py
           python -IB tests/reader_smoke.py

@@ -31,7 +31,7 @@ function initReadingPreferences() {
     html.dataset.readingSize = size.value;
     html.dataset.readingWidth = width.value;
     for (const meta of document.querySelectorAll('meta[name="theme-color"]'))
-      meta.content = dark ? '#101b19' : '#f4f6f3';
+      meta.content = dark ? '#151817' : '#f6f7f6';
   }
   function read() {
     let settings;
@@ -1337,18 +1337,22 @@ function progressPanel(events, live, open = live) {
   const details = element('details', 'run-progress', '');
   details.open = open;
   const head = element('summary', '', '');
-  head.append(icon('list'), element('strong', '', '运行过程'), element('span', '', ''), icon('down'));
+  head.append(icon('list'), element('strong', '', '运行过程'),
+    element('small', '', events.length + ' 条记录'), icon('down'));
   details.append(head);
   const list = element('ol', '', '');
   for (const event of events) {
     const tool = event.kind === 'tool';
     const step = element('li', tool ? 'tool-step' : '', '');
-    const time = new Date(event.created_at * 1000).toLocaleTimeString('zh-CN', {
+    const date = new Date(event.created_at * 1000);
+    const time = date.toLocaleTimeString('zh-CN', {
       hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
     });
     const mark = element('span', 'step-icon', '');
     mark.append(icon(tool ? 'shell' : 'chat'));
-    step.append(mark, element('time', '', time), element('div', '', event.text));
+    const at = element('time', '', time);
+    if (Number.isFinite(date.getTime())) at.dateTime = date.toISOString();
+    step.append(mark, at, element('div', '', event.text));
     list.append(step);
   }
   details.append(list);
@@ -1791,7 +1795,7 @@ async function fingerprint(bytes) {
 // and only with a remembered phone login. No secrets in URLs, CacheStorage
 // or the server's project catalog. The web origin must serve trusted JS.
 let fileActions = false;
-const fileKeys = new Map(), fileCalls = new Set();
+const fileKeys = new Map(), fileKeyReads = new Map(), fileCalls = new Set();
 const fileWaiters = [];
 let fileSlots = 0;
 const FILE_BLOCK_BYTES = 22 * 1024, FILE_WIRE_LIMIT = 12 * 1024 * 1024 + 28;
@@ -1816,15 +1820,24 @@ async function fileClient(project) {
 
 async function fileConnection(client) {
   const {auth,keyId} = client;
+  if (auth !== token) return;
   if (fileKeys.has(keyId)) return fileKeys.get(keyId);
-  if (auth !== token || savedLogin('localStorage') !== auth) return;
-  const record = await keyTransaction(store => store.get(keyId));
-  if (record && token === auth && savedLogin('localStorage') === auth &&
-      record.key?.type === 'secret' && record.key.extractable === false &&
-      record.key.algorithm.name === 'HKDF' && /^[0-9a-f]{32}$/.test(record.peer)) {
-    fileKeys.set(keyId, record);
-    return record;
-  }
+  if (savedLogin('localStorage') !== auth) return;
+  // A new window resolves its file route and turn cards together. IndexedDB
+  // clones each read, so share one record to preserve in-flight slot identity.
+  if (fileKeyReads.has(keyId)) return fileKeyReads.get(keyId);
+  const pending = keyTransaction(store => store.get(keyId)).then(record => {
+    if (fileKeyReads.get(keyId) !== pending || token !== auth || savedLogin('localStorage') !== auth)
+      return;
+    if (record?.key?.type === 'secret' && record.key.extractable === false &&
+        record.key.algorithm.name === 'HKDF' && /^[0-9a-f]{32}$/.test(record.peer)) {
+      fileKeys.set(keyId, record);
+      return record;
+    }
+  });
+  fileKeyReads.set(keyId, pending);
+  try { return await pending; }
+  finally { if (fileKeyReads.get(keyId) === pending) fileKeyReads.delete(keyId); }
 }
 
 async function filesPaired(project) {
@@ -1841,8 +1854,11 @@ async function fileNamespace(project) {
 function stopFileCalls(keyId) {
   for (const call of fileCalls)
     if (!keyId || call.keyId === keyId) call.control.abort();
-  if (keyId) fileKeys.delete(keyId);
-  else {
+  if (keyId) {
+    fileKeyReads.delete(keyId);
+    fileKeys.delete(keyId);
+  } else {
+    fileKeyReads.clear();
     fileActions = false;
     fileKeys.clear();
   }
@@ -1883,6 +1899,7 @@ async function pairFiles(project, code, options = {}) {
   const session = {peer,key:await fileImport(bytes)};
   const result = await runFileCall(client,bootstrap,{op:'status'},options,session,hex(bytes));
   if (client.auth !== token || options.signal?.aborted) throw fileTransportError();
+  fileKeyReads.delete(client.keyId);
   fileKeys.set(client.keyId, session);
   if (savedLogin('localStorage') === client.auth) {
     const saved = await keyTransaction(store => store.put(session,client.keyId));
@@ -2419,7 +2436,7 @@ function modelControls(prefix, models, commit) {
       controls.closest('form')?.querySelector('textarea')?.focus({ preventScroll: true });
     });
     const header = element('div', 'control-title', '');
-    header.append(cancel, element('b', '', '模型'), apply);
+    header.append(cancel, element('b', '', '模型与推理强度'));
     const list = element('div', 'model-list', '');
     list.setAttribute('role', 'group');
     list.setAttribute('aria-label', '可用模型');
@@ -2470,7 +2487,7 @@ function modelControls(prefix, models, commit) {
       list.append(option);
     }
     drawEfforts();
-    dialog.replaceChildren(header, list, group, warning, hint);
+    dialog.replaceChildren(header, list, group, warning, hint, apply);
     list.tabIndex = -1;
     dialog.onkeydown = (e) => {
       if (!e.target.matches('.model-option,.effort-option')) return;
@@ -2610,6 +2627,16 @@ async function fetchTurnFiles() {
     }
   }
 }
+// The shortcuts and the picker must refer to this conversation's newest
+// rendered turn, never a different turn from the same project.
+function currentTurnFiles(row) {
+  const card = [...$('cards').querySelectorAll('.turn-files')].reverse()
+    .find(el => fileCards.has(el) && sameChat(row, fileCards.get(el)));
+  if (!card || card.hidden) return [];
+  const key = JSON.stringify([deviceId(row), row.project, fileCards.get(card).id]);
+  return fileTurns.get(key)?.data?.items || [];
+}
+const fileRelations = new Map([['new','新增'], ['modified','已修改'], ['reference','仅引用']]);
 function drawTurnFiles(el,row,data) {
   const entries = data.items || [];
   el.replaceChildren();
@@ -2664,7 +2691,11 @@ function drawTurnFiles(el,row,data) {
   else if (!entries.length || !data.complete)
     el.append(element('small','',data.complete ? '未检测到新增或修改。' :
       entries.length?'仅列出能核实的文件。':'本轮文件记录不完整。'));
-  el.append(button('查看项目最近修改  ›','plain turn-more',()=>fileDesk.open(row,{recent:true})));
+  const shortcuts = element('div','turn-shortcuts','');
+  if (entries.length) shortcuts.append(button('本轮文件 · ' + entries.length,'plain turn-more',
+    () => fileDesk.open(row,{items:entries})));
+  shortcuts.append(button('查看项目最近修改  ›','plain turn-more',()=>fileDesk.open(row,{recent:true})));
+  el.append(shortcuts);
 }
 
 // Keep file labels only in this logged-in window. Persist only opaque handles
@@ -2770,10 +2801,7 @@ function fileComposer(row,key,form,input,toolbar) {
   const auth=token;
   const plus=button('＋','plain file-plus',()=>{
     if (chips.locked()) return;
-    const current=document.querySelectorAll('.turn-files');
-    const latest=Array.from(current).reverse().find(el=>fileCards.get(el) && sameChat(row,fileCards.get(el)));
-    const recent=latest && fileTurns.get(JSON.stringify([deviceId(row),row.project,fileCards.get(latest).id]))?.data?.items;
-    fileDesk.open(row,{items:recent||[],select: async list=>{
+    fileDesk.open(row,{items:currentTurnFiles(row),select: async list=>{
       if (auth!==token || chips.locked()) return false;
       return attachFiles(key,list);
     }});
@@ -2879,7 +2907,7 @@ function conversationInput(item, tools, root, steering) {
   input.maxLength = 4000;
   input.required = true;
   input.id = 'draft-' + item.id;
-  input.placeholder = steering ? '补充本轮要求…' : '继续这个会话…';
+  input.placeholder = steering ? '追加一条说明…' : '继续对话…';
   input.value = drafts.get(key) || '';
   const info = element(
     'label',
@@ -2941,12 +2969,17 @@ function conversationInput(item, tools, root, steering) {
     form.append(note);
   }
   if (docked) {
+    send.classList.add('compose-send');
+    compactAction(send, 'sendArrow');
     input.rows = 1;
-    input.addEventListener('input', () => {
+    const fitDraft = () => {
       input.style.height = 'auto';
       input.style.height = Math.min(input.scrollHeight + 2, 132) + 'px';
-    });
+    };
+    input.addEventListener('input', fitDraft);
+    if (input.value) queueMicrotask(fitDraft);
     caution.textContent = steering ? '补充本轮' : inherit ? '原会话审批' : '只读';
+    caution.className = 'compose-scope';
     if (inherit) {
       const note = form.querySelector('.permission-note');
       note.classList.add('sr');
@@ -2955,8 +2988,11 @@ function conversationInput(item, tools, root, steering) {
   }
   form.append(row);
   root.append(form);
+  const error = element('p', 'compose-error', '');
+  error.hidden = true;
+  error.setAttribute('role', 'alert');
+  form.insertBefore(error, row);
   const fileAdd = !steering && docked && fileActions ? fileComposer(item,key,form,input,row) : null;
-  const defaultCaution = caution.textContent;
   let submitted = false;
   function update() {
     input.disabled = submitted || sending.has(key);
@@ -2968,15 +3004,18 @@ function conversationInput(item, tools, root, steering) {
       verifier.action.disabled = input.disabled;
     }
     send.disabled = input.disabled || picker?.invalid() || !input.value.trim() || (inherit && !verifier.ready());
-    if (!input.disabled && input.value) send.textContent = sendLabel;
   }
   form.addEventListener('submission', ({ detail }) => {
     if (detail.key !== key) return;
-    if (detail.hint) caution.textContent = detail.hint;
+    if (detail.hint) {
+      error.textContent = detail.hint;
+      error.hidden = false;
+    }
     if (detail.accepted) {
-      if (caution.textContent !== defaultCaution && $('message').textContent === caution.textContent)
+      if (!error.hidden && $('message').textContent === error.textContent)
         $('message').hidden = true;
-      caution.textContent = defaultCaution;
+      error.textContent = '';
+      error.hidden = true;
       if (input.value.trim() === detail.accepted.text.split(fileMarker)[0]) {
         input.value = '';
         if (docked) input.style.height = 'auto';
@@ -3969,18 +4008,25 @@ function approvalCard(item) {
 function reviewApproval(item) {
   if (!actionable(item)) return show(approvalStatus(item));
   const auth = token, chat = thread, a = item.approval;
-  const view = sheet('核对权限申请', sessionLabel(item));
+  const patch = a.tool === 'apply_patch';
+  const view = sheet(patch ? '允许应用此补丁吗？' : '允许执行这条命令吗？', '会话 ' + item.session.slice(-6));
   const current = () => view === sheetID && auth === token && chat === thread;
   const deadline = element('span', 'approval-clock', '');
   const header = element('div', 'row', '');
+  const scope = element('div', 'approval-scope', '');
+  scope.append(icon('desktop'), element('b', '', deviceTitle(item)), icon('project'), element('span', '', item.project));
   header.append(element('b', '', a.tool), deadline);
   const form = element('div', 'approval-review', '');
-  const patch = a.tool === 'apply_patch';
+  const operation = element('section', 'approval-operation', '');
+  const description = element('div', 'row', '');
+  const copy = copyControl(a.command, patch ? '复制补丁' : '复制命令');
+  compactAction(copy, 'copy');
+  description.append(icon(patch ? 'file' : 'shell'), element('b', '', patch ? '完整补丁' : '完整命令'), copy);
+  operation.append(description, element('pre', 'history-command', a.command));
   const risk = note(patch
     ? '允许后，电脑可能放宽沙箱限制并按补丁修改文件。请核对路径和所有改动。'
     : '允许执行可能放宽沙箱限制，命令可联网或修改文件。请核对命令、路径和参数。');
-  form.append(header, element('p', '', a.reason || '电脑未提供操作说明。'),
-    element('pre', 'history-command', a.command), risk);
+  form.append(scope, header, element('p', '', a.reason || '电脑未提供操作说明。'), operation, risk);
   content.append(form);
   let busy = false, decision = null;
   const fail = (message) => report(view, { status: 409, message });
@@ -5697,7 +5743,95 @@ function sessionEntry(row, showPath) {
   node.append(bottom);
   return withActions(node, row);
 }
+// Combine the same device-scoped projects used by the directory, including
+// projects with a grant or a draft but no conversation yet.
+function directoryRows() {
+  const available = [...catalog];
+  const known = new Set(catalog.map(draftKey));
+  for (const grant of [...historyProjects, ...createProjects, ...newDrafts.values()]) {
+    const key = draftKey(grant);
+    if (!known.has(key)) available.push(grant);
+    known.add(key);
+  }
+  return available;
+}
+function chooseProject(create) {
+  if (!catalog) return;
+  const groups = groupBy(directoryRows().filter(row =>
+    row.project && (deviceKey === null || deviceKey === deviceId(row))), draftKey);
+  const open = row => {
+    if (create) composeNew(row);
+    else fileDesk.open({...row, session:null, id:null});
+  };
+  if (groups.size === 1) return open(groups.values().next().value[0]);
+  sheet(create ? '新建对话' : '项目文件', '选择电脑和项目');
+  if (!groups.size) {
+    content.append(note('暂无项目。请先在电脑上运行 anc manage，核对项目授权。', 'desktop'));
+    return;
+  }
+  for (const [key, [row]] of groups) {
+    const detail = [deviceTitle(row)];
+    if (create && newDrafts.has(key)) detail.push(newDrafts.get(key).id ? '查看进度' : '有草稿');
+    content.append(toolRow(row.project, 'project', () => {
+      closeHistory();
+      const latest = catalog && directoryRows().find(candidate => draftKey(candidate) === key);
+      if (latest) open(latest);
+      else show('项目已变化，请刷新目录。');
+    }, detail.join(' · ')));
+  }
+}
+$('quickCreate').onclick = () => chooseProject(true);
+$('quickFiles').onclick = () => chooseProject(false);
+
+// Count calendar days in the browser's time zone, including 23/25-hour days.
+function localDay(date) {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+}
+let directoryDay;
+const directoryLimits = new Map();
+function appendDirectoryPage(list, rows, render, limit) {
+  // Keep already revealed entries across read receipts and status refreshes.
+  const key = list.dataset.period || list.id;
+  let count = 0;
+  const next = button('', 'plain dir-more', () => {
+    next.remove();
+    const first = append(limit);
+    directoryLimits.set(key, count);
+    (first.matches('.dir-entry') ? first : first.querySelector('.dir-entry'))?.focus();
+  });
+  function append(size) {
+    const page = rows.slice(count, count + size).map(render);
+    list.append(...page);
+    count += page.length;
+    if (count < rows.length) {
+      next.textContent = '显示更多（余 ' + (rows.length - count) + '）';
+      list.append(next);
+    }
+    return page[0];
+  }
+  append(directoryLimits.get(key) || limit);
+}
+function showRecent(rows, today) {
+  const byDay = groupBy(rows, row => {
+    const days = today - localDay(new Date(row.created_at * 1000));
+    return days <= 0 ? '今天' : days === 1 ? '昨天' : days <= 7 ? '过去 7 天' : '更早';
+  });
+  const recent = $('recentRows');
+  const prior = new Map([...recent.children].map(group => [group.dataset.period, group.open]));
+  recent.replaceChildren();
+  for (const [label, entries] of byDay) {
+    const group = element('details', 'dir-period', '');
+    group.dataset.period = label;
+    group.open = prior.get(label) ?? true;
+    const heading = element('summary', '', label);
+    heading.append(icon('next'));
+    group.append(heading);
+    appendDirectoryPage(group, entries, row => sessionEntry(row, true), 10);
+    recent.append(group);
+  }
+}
 function drawDirectory() {
+  directoryDay = localDay(new Date());
   refreshQuotaRing();
   const query = $('search').value.trim().toLocaleLowerCase();
   const senders = [...bridges.keys()].sort();
@@ -5707,6 +5841,7 @@ function drawDirectory() {
     deviceKey,
     projectKey,
     query,
+    directoryDay,
     senders.map((id) => [id, bridges.get(id)[0].source]),
     historyProjects.map((p) => [deviceId(p), p.project, p.prompts, p.device_name, p.project_pinned]),
     createProjects.map((p) => [deviceId(p), p.project, p.device_name, p.project_pinned, p.epoch]),
@@ -5714,14 +5849,7 @@ function drawDirectory() {
   ]);
   if (signature === directorySignature) return;
   directorySignature = signature;
-  // A grant can exist even before this project has sent a single notification.
-  const available = [...catalog];
-  const known = new Set(catalog.map(draftKey));
-  for (const grant of [...historyProjects, ...createProjects, ...newDrafts.values()]) {
-    const key = draftKey(grant);
-    if (!known.has(key)) available.push(grant);
-    known.add(key);
-  }
+  const available = directoryRows();
   const devices = groupBy(available, deviceId);
   // A live Bridge with no projects is visible, but grants no actions.
   for (const id of senders) if (!devices.has(id)) devices.set(id, []);
@@ -5737,9 +5865,14 @@ function drawDirectory() {
   const device = sender(deviceKey) ? deviceTitle(sender(deviceKey)) : '设备';
   const home = deviceKey === null,
     projects = projectKey === null;
-  for (const id of ['deviceRows', 'projectRows', 'sessionRows', 'pinnedRows', 'runningRows', 'recentRows'])
+  for (const id of ['deviceRows', 'projectRows', 'sessionRows', 'pinnedRows', 'runningRows', 'shortcutRows'])
     $(id).replaceChildren();
+  if (!home || query) $('recentRows').replaceChildren();
   $('dirPath').hidden = home;
+  $('dirHeading').hidden = home && !query;
+  $('homeProjects').hidden = true;
+  $('quickCreate').hidden = $('quickFiles').hidden =
+    !projects || !!query || !(home ? available : deviceRows).some(row => row.project);
   $('openTasks').hidden = !home || !!query;
   const live = catalog.filter((r) => taskGroup(r) === 'live').length;
   const waiting = catalog.filter((r) => taskGroup(r) === 'approval' && r.approval_status !== 'decided').length;
@@ -5774,6 +5907,7 @@ function drawDirectory() {
       ),
     );
   if (!rows.length && !(home && !query && devices.size)) {
+    $('recentRows').replaceChildren();
     $('dirEmpty').hidden = false;
     $('dirEmpty').textContent = query
       ? searchEnabled ? '目录中没有匹配项。试试「全文搜索」。' : '没有匹配的对话。'
@@ -5798,17 +5932,25 @@ function drawDirectory() {
       $('deviceRows').append(entry);
     }
     $('devices').hidden = false;
-    const groups = groupBy(rows, (r) => JSON.stringify([deviceId(r), r.project]));
-    for (const group of groups.values())
-      if (group[0].project_pinned) $('pinnedRows').append(projectEntry(group, true));
+    const shortcuts = [];
+    for (const group of groupBy(rows, draftKey).values()) {
+      const row = group[0];
+      if (row.project_pinned) $('pinnedRows').append(projectEntry(group, true));
+      else if (row.project) shortcuts.push(row);
+    }
+    $('homeProjects').hidden = !shortcuts.length;
+    appendDirectoryPage($('shortcutRows'), shortcuts, row =>
+      listEntry('project', row.project, devices.size > 1 ? deviceTitle(row) : '',
+        () => navigate(deviceId(row), row.project)), 4);
+    const recent = [];
     for (const row of catalog) {
       const group = taskGroup(row);
       if (group === 'live' || group === 'approval')
         $('runningRows').append(sessionEntry(row, true));
       else if (row.pinned) $('pinnedRows').append(sessionEntry(row, true));
-      else if ($('recentRows').childElementCount < 5)
-        $('recentRows').append(sessionEntry(row, true));
+      else recent.push(row);
     }
+    showRecent(recent, directoryDay);
     for (const id of ['running', 'pinned', 'recent']) $(id).hidden = !$(id + 'Rows').childElementCount;
   } else {
     const projects = [...groupBy(rows, (r) => r.project).values()];
@@ -6108,6 +6250,7 @@ $('dirBack').onclick = () => navigate(projectKey === null ? null : deviceKey, nu
 $('searchToggle').onclick = () => {
   if (!$('searchBar').hidden) return $('searchClose').click();
   $('searchBar').hidden = false;
+  if (splitView()) $('directory').scrollTop = 0;
   $('searchToggle').setAttribute('aria-expanded', 'true');
   $('search').focus();
 };
@@ -6317,8 +6460,8 @@ function clearWorkspace(announce) {
   try { sessionStorage.removeItem('agentnote.tabs.' + workStore); } catch {}
 }
 
-// Keep one editable pane. The other is independently scrollable, with an
-// explicit handover before a user can send, stop or approve in that scope.
+// Drafts are scoped independently. Only the foreground conversation may
+// submit, stop or approve after fetching the current state of its target.
 const pairWidth = matchMedia('(min-width: 1120px)');
 let otherPane = null;
 function closeOtherPane() {
@@ -6328,7 +6471,7 @@ function closeOtherPane() {
   $('inbox').classList.remove('paired');
 }
 function updatePaneWidth() {
-  const active = !!otherPane && !!thread?.chat && pairWidth.matches && collapsed;
+  const active = !!otherPane && !!thread?.chat && pairWidth.matches;
   $('inbox').classList.toggle('paired', active);
   $('sideChat').hidden = !active;
   if (active && !otherPane.tag && !otherPane.loading) refreshOtherPane();
@@ -6339,8 +6482,33 @@ function beside(row) {
   closeOtherPane();
   otherPane = { row, tag: '' };
   touchTab(row, false);
-  collapsed = true;
   layout();
+}
+function sideEditor(pane, data, swap) {
+  const latest = data.items.find(item => item.category === 'stop' && !item.history);
+  const {allowed, steering, resume} = composerState(latest, pane.row);
+  if (!allowed || data.items.some(actionable) || !sameChat(latest,pane.row)) return swap;
+  const key = conversationKey(latest, steering, resume ? latest.followup.id : undefined);
+  if (sending.has(key) || retryIds.has(key)) return swap;
+  if (pane.editor?.key === key) return pane.editor;
+  const box = element('div','side-compose','');
+  box.key = key;
+  const input = element('textarea','','');
+  input.rows = 2;
+  input.maxLength = 4000;
+  input.placeholder = steering ? '起草补充说明…' : '在此起草回复…';
+  input.setAttribute('aria-label', topic(pane.row) + ' · 并排草稿');
+  input.value = drafts.get(key) || '';
+  input.oninput = () => {
+    if (pane !== otherPane || !box.isConnected || sending.has(key)) return;
+    if (input.value) drafts.set(key,input.value);
+    else drafts.delete(key);
+    persistDraft(key);
+  };
+  const actions = element('div','row','');
+  actions.append(element('span','','切换后核对并发送'),swap);
+  box.append(input,actions);
+  return box;
 }
 async function refreshOtherPane() {
   const pane = otherPane;
@@ -6377,11 +6545,18 @@ async function refreshOtherPane() {
       const turn = element('article', 'side-turn', '');
       turn.dataset.id = msg.id;
       if (msg.desktop_prompt) turn.append(element('div', 'user-message', msg.desktop_prompt));
-      if (msg.category === 'permission')
-        turn.append(element('p', 'note', '权限申请 · 切换到此对话核对最新状态'));
-      else if (!msg.mobile_start && (msg.full_text || msg.body)) {
+      if (msg.category === 'permission') {
+        const notice = element('div', 'side-approval', '');
+        if (actionable(msg)) {
+          notice.append(element('b','','等待审批 · ' + msg.approval.tool),
+            element('p','',msg.approval.reason), element('pre','history-command',msg.approval.command),
+            element('small','','切换到此对话核对最新权限申请'));
+        } else notice.append(element('span','note',approvalStatus(msg)));
+        turn.append(notice);
+      } else if (!msg.mobile_start && (msg.full_text || msg.body)) {
         const answer = element('div', 'agent-text', '');
         answer.append(markdown(msg.full_text || msg.body, null));
+        if (msg.progress?.length) turn.append(progressPanel(msg.progress, false));
         turn.append(answer);
       }
       for (const { entry } of followupEntries(msg.followup))
@@ -6389,11 +6564,18 @@ async function refreshOtherPane() {
       body.append(turn);
     }
     if (data.pending_input?.text) body.append(element('div', 'user-message', data.pending_input.text));
+    if (data.pending_progress?.length) body.append(progressPanel(data.pending_progress, true));
     if (data.has_more) body.prepend(element('p', 'note', '切换到此对话可查看更早的消息'));
     if (!body.childElementCount) body.append(element('p', 'note', '正在等待消息'));
     const swap = button('切换到此对话', 'side-swap', () => openThread(pane.row, true));
     const y = old?.scrollTop;
-    host.replaceChildren(heading, scope, body, swap);
+    const editor = sideEditor(pane,data,swap);
+    // Keep a focused editor mounted across background updates, including IME input.
+    if (pane.editor === editor && editor.isConnected) {
+      for (const node of [...host.children]) if (node !== editor) node.remove();
+      host.prepend(heading,scope,body);
+    } else host.replaceChildren(heading,scope,body,editor);
+    pane.editor = editor;
     if (y !== undefined) body.scrollTop = y;
     else {
       const saved = positions.get(routeOf(pane.row));
@@ -6541,8 +6723,8 @@ function paintTabs() {
   $('recentSwitch').hidden = !catalog || !(openTabs.length || closedTabs.length);
   host.hidden = !current || !splitView() || !openTabs.length;
   if (host.hidden) return;
-  const sig = JSON.stringify(openTabs.map(({ row, pinned }) =>
-    [routeOf(row), pinned, topic(row), row.unread, taskGroup(row), activeChat(row)]));
+  const sig = JSON.stringify([!!otherPane, !!previous, openTabs.map(({ row, pinned }) =>
+    [routeOf(row), pinned, topic(row), row.unread, taskGroup(row), activeChat(row)])]);
   if (sig === tabSignature) return;
   tabSignature = sig;
   host.replaceChildren();
@@ -6567,6 +6749,16 @@ function paintTabs() {
   list.setAttribute('aria-label', list.title);
   list.append(icon('list'));
   host.append(strip, list);
+  const split = button('', 'plain tab-split', () => {
+    if (otherPane) { closeOtherPane(); layout(); }
+    else if (previousTab()) beside(previousTab());
+    else switcher();
+  });
+  split.append(icon('split'));
+  split.title = otherPane ? '结束并排' : '并排查看上个对话';
+  split.setAttribute('aria-label',split.title);
+  split.setAttribute('aria-pressed',String(!!otherPane));
+  if (previous || otherPane) host.append(split);
   const active = strip.querySelector('[aria-current]')?.parentNode;
   if (active) strip.scrollLeft = active.offsetLeft - (strip.clientWidth - active.clientWidth) / 2;
 }
@@ -6832,6 +7024,11 @@ function layout() {
   paintTabs();
 }
 
+function compactAction(control, symbol) {
+  control.title = control.textContent;
+  control.replaceChildren(icon(symbol), element('span', 'sr', control.title));
+  return control;
+}
 // The history contains synced final answers and follow-ups from AgentNote.
 // Never infer a missing desktop prompt from model output.
 function chatTurn(item, previousText) {
@@ -6878,16 +7075,25 @@ function chatTurn(item, previousText) {
     block.append(text);
     if (item.category==='stop' && !item.history && item.full_text && item.session && item.project && fileActions)
       block.append(turnCard(item));
-    const copy = copyControl(content, '复制回答');
-    copy.prepend(icon('copy'));
+    const copy = compactAction(copyControl(content, '复制回答'), 'copy');
     block.append(copy);
     if (searchEnabled && item.full_text && item.session && item.project) {
       const save = button(item.favorite ? '已收藏' : '收藏', 'plain answer-save',
         () => item.favorite ? favoriteDetails(item.id) : editFavorite(item));
-      save.prepend(icon('bookmark'));
+      compactAction(save, 'star');
       save.setAttribute('aria-pressed', String(!!item.favorite));
       copy.classList.add('with-favorite');
       block.append(save);
+    }
+    if (navigator.share && content) {
+      const share = button('分享回答', 'plain answer-share', async () => {
+        try {
+          await navigator.share({ text: content });
+        } catch (err) {
+          if (err.name !== 'AbortError' && block.isConnected) show('无法分享，请复制回答。');
+        }
+      });
+      block.append(compactAction(share, 'share'));
     }
   } else if (!item.mobile_start) {
     const notice = element('aside', 'chat-notice', '');
@@ -6937,18 +7143,22 @@ document.addEventListener('visibilitychange', () => {
     }
   }
 });
-function chatComposer(latest) {
-  const root = $('composer');
+function composerState(latest, row) {
   const step = latest?.followup;
-  const task = taskState(thread.info);
+  const task = taskState(row);
   const uncertain =
     task === 'disconnected' ||
-    (task === 'unknown' && (step?.status === 'running' || thread.info?.started_at));
+    (task === 'unknown' && (step?.status === 'running' || row?.started_at));
   const steering = !uncertain && step?.status === 'running' && step.steerable;
   const busy = uncertain || task === 'approval' || liveStates.has(task);
   const resume = !busy && canContinue(latest);
   const allowed = latest && !latest.stop_disabled && permissionMode(latest) &&
     (steering || resume || (!busy && !step && latest.can_reply));
+  return {step, task, uncertain, steering, busy, resume, allowed};
+}
+function chatComposer(latest) {
+  const root = $('composer');
+  const {step,task,uncertain,steering,busy,resume,allowed} = composerState(latest,thread.info);
   const recover = !busy && canRecover(latest);
   const retry = !busy && canRetry(latest);
   const row = thread.info;
@@ -7024,6 +7234,29 @@ function chatComposer(latest) {
                   : '当前仅可查看，需从最新可回复的会话继续。';
     root.append(element('p', 'chat-state', message));
   }
+}
+// Keep a stop shortcut next to an empty steering field, or beside the read-only
+// run status. Refresh a changed ticket without reconstructing a focused editor.
+function syncComposerStop() {
+  const root = $('composer');
+  const host = root.querySelector('.continue .actions, .chat-state');
+  const previous = root.querySelector('.compose-stop');
+  const row = thread?.info;
+  if (!host || taskState(row) !== 'running' || row?.interrupt?.state !== 'ready' || !row.interrupt.ticket) {
+    previous?.remove();
+    return;
+  }
+  const ticket = row.interrupt.ticket;
+  if (previous?.ticket === ticket) return;
+  previous?.remove();
+  const stop = button('停止本轮运行', 'compose-stop', () => {
+    const current = thread?.info;
+    if (stop.isConnected && taskState(current) === 'running' &&
+        current.interrupt?.state === 'ready' && current.interrupt.ticket === ticket)
+      confirmInterrupt(current);
+  });
+  stop.ticket = ticket;
+  host.append(compactAction(stop, 'stopSquare'));
 }
 // Use a turn anchor instead of the total page height, which changes on iPad
 // rotation and when new answers arrive. Do not redirect a notification tap.
@@ -7245,6 +7478,7 @@ function drawChat(prepend = false) {
   $('importOlder').hidden =
     !historyEnabled || !current.info?.project || current.hasMore || current.info.temporary;
   chatComposer(latest);
+  syncComposerStop();
   if (prepend) return;
   // Do not move a reader who is scrolling through previous turns. Long new
   // answers start at their own heading, never at the last line of a code block.
@@ -7474,6 +7708,8 @@ function clearLogin(announce = true) {
   collapsed = false;
   $('dirOffline').hidden = true;
   $('directory').scrollTop = 0;
+  $('homeProjects').open = true;
+  directoryLimits.clear();
   deviceAliases.clear();
   directory = true;
   composerSignature = directorySignature = boardSignature = '';
@@ -7487,6 +7723,7 @@ function clearLogin(announce = true) {
     'composer',
     'deviceRows',
     'projectRows',
+    'shortcutRows',
     'sessionRows',
     'recentRows',
     'threadPermission',
@@ -7499,7 +7736,7 @@ function clearLogin(announce = true) {
   ])
     $(id).replaceChildren();
   $('dirTitle').textContent = $('dirParent').textContent = '';
-  $('newChat').onclick = $('findLocal').onclick = null;
+  $('projectFiles').onclick = $('newChat').onclick = $('findLocal').onclick = null;
   $('newLabel').textContent = '新建对话';
   $('cards').replaceChildren();
   $('project').replaceChildren();
@@ -7642,6 +7879,7 @@ async function sync(onConnected, automatic = false) {
         hour12: false,
       }) + ' 更新';
     if (result.unchanged) {
+      if (!$('directory').hidden && directoryDay !== localDay(new Date())) drawDirectory();
       // Older pagination is not part of the current page's validator.
       if (thread?.chat && items.some((i) => !i.history && i.created_at <= result.cutoff)) {
         items = items.filter((i) => i.history || i.created_at > result.cutoff);
@@ -8534,6 +8772,8 @@ action('deviceFocus', async () => {
 
 // Phone-only preferences. Server time anchors pauses even if this phone travels.
 const icons = {
+  compose: 'M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6M9 15l1-4 9-9 3 3-9 9z',
+  gear: 'M10 2h4l.7 2.4 2.1 1.2 2.4-.6 2 3.5-1.7 1.8v3.4l1.7 1.8-2 3.5-2.4-.6-2.1 1.2L14 22h-4l-.7-2.4-2.1-1.2-2.4.6-2-3.5 1.7-1.8v-3.4L2.8 8.5l2-3.5 2.4.6 2.1-1.2ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0',
   table: 'M4 4h16v16H4z M4 9h16M4 14h16M10 9v11',
   grid: 'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',
   transfer: 'M7 3v15M3 14l4 4 4-4M17 21V6m-4 4 4-4 4 4',
@@ -8541,6 +8781,7 @@ const icons = {
   star: 'm12 3 2.9 5.8 6.4.9-4.65 4.55 1.1 6.4L12 17.6l-5.75 3.05 1.1-6.4L2.7 9.7l6.4-.9z',
   clip: 'M21 11 12 20a6 6 0 0 1-8-8L14 2a4 4 0 0 1 5.7 5.7L9.3 18.1a2.1 2.1 0 0 1-3-3l9-9',
   bookmark: 'M6 3h12v18l-6-4-6 4z',
+  split: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M12 4v16',
   sidebar: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M9 4v16',
   expand: 'M8 4H4v4M16 4h4v4M20 16v4h-4M8 20H4v-4',
   code: 'M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16',
@@ -8550,6 +8791,8 @@ const icons = {
   save: 'M12 3v12m-4-4 4 4 4-4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4',
   minus: 'M4 12h16',
   plus: 'M4 12h16M12 4v16',
+  sendArrow: 'M12 20V4M5 11l7-7 7 7',
+  stopSquare: 'M6 6h12v12H6z',
   fit: 'M9 3v6H3m12-6v6h6m0 6h-6v6M3 15h6v6',
   shell: 'm4 6 6 6-6 6m9 0h7',
   list: 'M8 5h12M8 12h12M8 19h12M3 5h1M3 12h1M3 19h1',
@@ -8729,8 +8972,7 @@ const fileDesk = (() => {
   function sideLayout() {
     const s = active;
     const together = !!s && !s.parent && !!thread?.chat && !!thread.info &&
-      sameProject(s.row,thread.info) && !s.options.select &&
-      (pairWidth.matches || (!!s.side && matchMedia('(min-width: 800px)').matches));
+      sameProject(s.row,thread.info) && !s.options.select && s.side && splitView();
     const panel = !!s && !together;
     const before = document.body.classList.contains('fd-beside');
     const stayAtEnd = thread?.chat && $('jumpLatest').hidden;
@@ -8738,6 +8980,7 @@ const fileDesk = (() => {
       .find(el => el.getBoundingClientRect().bottom > $('threadBar').offsetHeight);
     const anchorY = anchor?.getBoundingClientRect?.().top;
     document.body.classList.toggle('fd-beside', together);
+    $('threadFiles').setAttribute('aria-expanded', String(!!s));
     document.body.classList.toggle('fd-alone', panel);
     $('inbox').inert = panel;
     if (before !== together) {
@@ -8807,6 +9050,21 @@ const fileDesk = (() => {
     };
     const head = box('head', tool(back ? '返回' : '关闭文件', 'prev', back || close),
       header(title, sub), ...actions);
+    if (thread?.info && sameProject(s.row,thread.info) && !s.options.select && !s.parent && screen !== 'pair') {
+      const toggle = () => {
+        side.replaceChildren(icon(s.side ? 'expand' : 'sidebar'));
+        side.title = s.side ? '全屏查看文件' : '与对话并排';
+        side.setAttribute('aria-label',side.title);
+      };
+      const side = tool('与对话并排','sidebar',() => {
+        s.side = !s.side;
+        toggle();
+        sideLayout();
+      });
+      side.classList.add('fd-toggle-side');
+      toggle();
+      head.append(side);
+    }
     if (back) head.append(tool('关闭文件', 'close',close));
     s.head = head;
     s.tabs = box('tabs');
@@ -8897,7 +9155,7 @@ const fileDesk = (() => {
     s.selecting = !!s.options.select;
     const {items,item,recent,upload} = s.options;
     if (s.options.select) Object.assign(s.memo,{q:'',kind:'',dates:'',mode:'list',scroll:0});
-    if (items?.length && !item) s.memo.mode = 'turn';
+    if (items?.length) Object.assign(s.memo,{mode:'turn',q:'',kind:'',dates:'',scroll:0});
     else if (s.memo.mode === 'turn' && !items?.length) s.memo.mode = 'list';
     if (recent) setMode(s,'recent');
     else if (item && item.kind !== 'dir') preview(s,item);
@@ -8912,6 +9170,7 @@ const fileDesk = (() => {
     const center = box('main'), rail = element('aside','fd-rail','');
     const s = active = {
       auth:token, row:{...row}, options, center, rail, memo:fresh(), page:0, selected:new Map(),
+      side:!options.route,
       offsets:new Map(), lifetime:new AbortController(),returnTo:document.activeElement,
       parent:!!document.querySelector('dialog[open]'),
     };
@@ -9438,8 +9697,14 @@ const fileDesk = (() => {
       let result;
       try {
         if (op==='turn') {
-          const entries=s.options.items || [];
-          result={items:entries.slice(offset,offset+50),more:entries.length>offset+50};
+          // A turn is already a bounded set of verified references. Group it
+          // locally without another file listing or disclosing paths.
+          const entries = s.options.items.filter(f => (!m.kind || f.kind === m.kind) &&
+            (!range.since || f.mtime >= range.since) && (!range.until || f.mtime < range.until));
+          const order = m.sort === 'time' ? 'mtime' : m.sort;
+          entries.sort((a,b) => (m.desc ? -1 : 1) * (order === 'name'
+            ? a.name.localeCompare(b.name,'zh-CN',{numeric:true}) : a[order] - b[order]));
+          result={items:entries};
         } else if (op==='favorites') {
           const entries=[...m.favorites].map(([id,version]) => ({id,version}));
           const rows=[];
@@ -9481,8 +9746,16 @@ const fileDesk = (() => {
           if (m.kind || m.dates || (m.subtree && op==='search')) summary.append(small(
             [types[m.kind],m.dates && '按时间筛选',m.subtree && '当前目录及其子目录'].filter(Boolean).join(' · ')));
         }
+        if (op === 'turn') {
+          for (const [kind,title] of fileRelations) {
+            const group = entries.filter(f => f.relation === kind);
+            if (!group.length) continue;
+            list.append(box('group',label(title + ' · ' + group.length)));
+            for (const f of group) list.append(fileRow(s,f,!!m.grid));
+          }
+        }
         let previous = null;
-        for (const f of entries) {
+        if (op !== 'turn') for (const f of entries) {
           const group = f.kind==='dir' ? '目录' : '文件';
           if (op==='list' && !m.grid && !append && previous!==group) {
             list.append(box('group',label(group),small((m.sort==='name'?'按名称':m.sort==='time'?'按修改时间':'按大小') +
@@ -9674,11 +9947,6 @@ const fileDesk = (() => {
     const title = bar(path,small(byteSize(f.size)+' · '+time(f.mtime)));
     title.classList.add('fd-subtitle');
     body.classList.add('fd-preview');
-    if (thread?.info && sameProject(s.row,thread.info) && !s.options.select && !s.parent) {
-      const side=current(tool('与对话并排','sidebar',()=>{ s.side=!s.side; current(side,s.side); sideLayout(); }),s.side);
-      side.classList.add('fd-toggle-side');
-      title.append(side);
-    }
     body.before(title);
     const citeFile = act('引用到对话','clip',()=>cite(s,[s.file]),'solid');
     const save = act('下载','save',()=>download(s,s.file),'fd-soft');
@@ -10000,8 +10268,9 @@ const fileDesk = (() => {
   }
   function update() {
     if (!active) return;
-    if (document.body.classList.contains('fd-beside') &&
-        (!thread?.info || !sameProject(thread.info,active.row))) close();
+    if (!$('panel').hidden || (document.body.classList.contains('fd-beside') &&
+        (!thread?.info || !sameProject(thread.info,active.row) ||
+        (active.row.session && !sameChat(active.row,thread.info))))) close();
     else sideLayout();
   }
   desk.addEventListener('cancel',event=>{
@@ -10057,7 +10326,7 @@ const fileDesk = (() => {
   window.addEventListener('hashchange',close);
   $('threadFiles').onclick=()=> {
     if (active) close();
-    else if (thread?.info) open(thread.info);
+    else if (thread?.info) open(thread.info,{items:currentTurnFiles(thread.info)});
   };
   return {open,close,reset,update,thumb};
 })();
@@ -10098,6 +10367,9 @@ function clearCode() {
 function closeExtras() {
   $('codexQuota').open = false;
   clearQuota();
+  $('projectScope').replaceChildren();
+  $('projectScope').hidden = true;
+  $('pushInventory').open = false;
   checkSeq++;
   versionSeq++;
   $('versions').open = false;
@@ -10152,7 +10424,7 @@ function drawQuotaRing(nodes, current) {
   ring.hidden = false;
   if (ringSheet?.open) {
     const ordered = [node, ...choices.filter(n => n !== node)];
-    $('ringDetails').replaceChildren(...ordered.map(n => quotaCard(n,current,true,ordered.length > 1)));
+    $('ringDetails').replaceChildren(...ordered.map(n => quotaCard(n, current)));
   }
   const expiry = Math.min(...choices.flatMap(n => [n.stamp + 45, n.quota.sampled + 150,
     n.quota.primary?.reset, n.quota.secondary?.reset].filter(t => t > current)));
@@ -10170,7 +10442,7 @@ $('quotaRing').onclick = () => {
   const close = button('', 'plain', () => sheet.close());
   close.setAttribute('aria-label', '关闭额度详情');
   close.append(icon('close'));
-  head.append(element('h3', '', '使用限额'), close);
+  head.append(element('h3', '', 'Codex 账号与额度'), close);
   $('quotaRing').setAttribute('aria-expanded', 'true');
   const details = element('div', '', '');
   details.id = 'ringDetails';
@@ -10197,6 +10469,7 @@ function clearQuota() {
 }
 function quotaPeriod(minutes, key) {
   if (!minutes) return key === 'primary' ? '主要窗口' : '次要窗口';
+  if (minutes === 10080) return '每周';
   if (minutes % 1440 === 0) return minutes / 1440 + ' 天';
   if (minutes % 60 === 0) return minutes / 60 + ' 小时';
   return minutes + ' 分钟';
@@ -10204,42 +10477,48 @@ function quotaPeriod(minutes, key) {
 function quotaPlan(q) {
   return q.plan ? 'ChatGPT ' + q.plan[0].toUpperCase() + q.plan.slice(1) : 'ChatGPT';
 }
-function quotaCard(node, current, compact = false, multiple = false) {
+function quotaCard(node, current) {
   const q = node.quota;
   const card = element('section', 'quota-card', '');
-  card.append(element('h3', '', compact ? node.source + (multiple ? ' · ' + node.node : '') + ' · ' + quotaPlan(q) + (q.initial ? ' · ' + q.initial + '•••' : '') : node.source + ' · ' + node.node));
+  const source = deviceTitle(node) + ' · 节点 ' + node.node;
   const message = !node.online ? '桥接离线' : !node.daemon ? 'Codex 未运行' :
     !q ? '暂无上报。请检查电脑端版本及 V 开关。' :
+    q.sampled <= current - 150 ? '快照已过期，请刷新。' :
     q.kind === 'apiKey' ? 'API Key 登录 · 无 ChatGPT 套餐额度' :
     q.kind === 'signedOut' ? 'Codex 未登录' :
     q.kind !== 'chatgpt' ? '暂时无法读取账号' : '';
   if (message) {
-    card.append(element('p', 'note', message));
+    card.append(element('h3', '', source), element('p', 'note', message));
     return card;
   }
-  const title = element('div', 'quota-line', '');
-  if (!compact) {
-    title.append(element('strong', '', quotaPlan(q)), element('span', 'note', q.initial ? q.initial + '•••' : '已登录'));
-    card.append(title);
-  }
+  const title = element('div', 'quota-identity', '');
+  const name = element('div', '', '');
+  name.append(element('h3', '', quotaPlan(q)), element('p', 'note', source));
+  const avatar = element('span', 'quota-initial', q.initial?.toUpperCase() || 'C');
+  title.append(avatar, name);
+  card.append(title);
   for (const key of ['primary', 'secondary']) {
     const w = q[key];
     if (!w) continue;
-    const label = compact && w.minutes === 10080 ? '每周限额' : quotaPeriod(w.minutes, key) + (compact ? '限额' : '');
+    const label = quotaPeriod(w.minutes, key) + '限额';
     const row = element('div', 'quota-line', '');
     const expired = w.reset && w.reset <= current;
-    row.append(element('span', '', label), element('strong', '', expired ? '等待更新' : '剩余 ' + w.remaining + '%'));
+    const low = !expired && w.remaining <= 10;
+    row.append(
+      element('span', '', label),
+      element('strong', low ? 'low' : '', expired ? '等待更新' : '剩余 ' + w.remaining + '%'),
+    );
     card.append(row);
     if (expired) continue;
     const bar = element('progress', '', '');
     bar.setAttribute('aria-label', label + '剩余额度');
     bar.max = 100;
     bar.value = w.remaining;
-    if (w.remaining <= 10) bar.className = 'low';
+    if (low) bar.className = 'low';
     card.append(bar, element('div', 'note', w.reset ? stamp(w.reset) + ' 重置' : '未提供重置时间'));
   }
   if (!q.primary && !q.secondary) card.append(element('p', 'note', '暂时无法读取额度'));
-  card.append(element('div', 'note quota-time', shortTime(q.sampled) + ' 采集'));
+  card.append(element('div', 'note quota-time', '采集于 ' + stamp(q.sampled)));
   return card;
 }
 async function showQuota() {
@@ -10294,9 +10573,9 @@ async function versions(check) {
         'v' + version + (version === data.version ? ' · 与云端一致' : ' · 与云端版本不同');
       rows.append(deviceRow(item.source + ' · ' + item.node, (item.online ? '在线 · ' : '上次上报 · ') + status));
     }
-    if (versionOrder(data.version, '0.12.0') >= 0 &&
-        nodes.some(item => !item.version || versionOrder(item.version,'0.12.0') < 0))
-      rows.append(note('检测到旧版或未报告版本的电脑。请先升级电脑端到 v0.12.0，以免重启时无法连接。'));
+    if (versionOrder(data.version, '0.13.0') >= 0 &&
+        nodes.some(item => !item.version || versionOrder(item.version,'0.13.0') < 0))
+      rows.append(note('检测到旧版或未报告版本的电脑。请先升级电脑端到 v0.13.0，以免重启时无法连接。'));
     const command = (label, cmd) => {
       const row = deviceRow(label, cmd);
       row.append(copyControl(cmd));
@@ -10383,7 +10662,10 @@ async function diagnose() {
   }
 }
 $('diagnostics').ontoggle = () => {
-  if ($('diagnostics').open && token) diagnose();
+  // Subscription repairs share one set of controls and the same browser state.
+  const open = $('diagnostics').open;
+  $(open ? 'diagnostics' : 'notificationPrefs').querySelector('.settings-page').append($('browserPush'));
+  if (open && token) diagnose();
 };
 $('recheck').onclick = diagnose;
 $('checkSubscription').onclick = () => $('device').scrollIntoView({ block: 'center' });
@@ -10691,8 +10973,33 @@ async function mobileSettings(save) {
 }
 $('reloadMobile').onclick = () => mobileSettings(false);
 $('saveMobile').onclick = () => mobileSettings(true);
+function showProjectScope() {
+  const scope = $('projectScope');
+  scope.hidden = true;
+  scope.replaceChildren();
+  // Only report capabilities listed in the last catalog for this exact sender
+  // and project. A notification preference is never a local Codex grant.
+  const row = thread?.info || (directory && projectKey && !$('search').value.trim() &&
+    [...(catalog || []), ...createProjects, ...historyProjects]
+      .find(r => deviceId(r) === deviceKey && r.project === projectKey));
+  if (!row?.project || !$('offline').hidden || navigator.onLine === false) return;
+  const create = createGrant(row);
+  const history = historyProjects.find(r => sameProject(r, row));
+  const reported = [];
+  if (create) reported.push('新建对话（' + (create.access === 'workspace' ? '可写入工作区' : '只读') + '）');
+  if (history) reported.push('查找历史对话');
+  if (history?.prompts) reported.push('导入历史提问');
+  scope.append(
+    element('h3', '', '当前项目 · ' + projectPath(row)),
+    element('p', 'note', reported.length ? '上次同步的授权包括' + reported.join('、') + '。' : '暂无项目授权信息。'),
+    element('p', 'note', '在电脑的项目目录运行 anc manage 查看或修改授权。'),
+  );
+  scope.hidden = false;
+}
 $('mobile').ontoggle = () => {
-  if ($('mobile').open && !mobileBase && token) mobileSettings(false);
+  if (!$('mobile').open || !token) return;
+  showProjectScope();
+  if (!mobileBase) mobileSettings(false);
 };
 const $prefs = $('prefs');
 let base = null,
@@ -10744,11 +11051,14 @@ function canLeave() {
   return (!dirty() && !mobileDirty()) || window.confirm('更改还未保存，确定放弃吗？');
 }
 function setDirty() {
-  const changed = dirty() || mobileDirty();
-  const busy = saving || (mobileBusy && mobileDirty());
+  const notificationsChanged = dirty(), mobileChanged = mobileDirty();
+  const changed = notificationsChanged || mobileChanged;
+  const busy = saving || (mobileBusy && mobileChanged);
   $('save').disabled = !changed || busy;
   $('save').textContent = busy ? '保存中' : changed ? '保存' : '已保存';
   $('panel').classList.toggle('changed', changed);
+  $('mobileChanged').hidden = !mobileChanged;
+  $('notificationsChanged').hidden = !notificationsChanged;
 }
 function updateTimers() {
   $('quickState').hidden = !base;
@@ -10898,11 +11208,36 @@ async function loadPreferences(background = false) {
 $('retry').onclick = () => {
   if (canLeave()) loadPreferences();
 };
-$('settings').onclick = $('quickState').onclick = () => {
+const settingsWide = matchMedia('(min-width: 800px)');
+const settingsEntries = document.querySelectorAll('#settingsIndex > details');
+function selectSettings(entry) {
+  // Keep a single active page on older browsers without grouped details.
+  for (const other of settingsEntries) other.open = other === entry;
+  if (entry) entry.querySelector('.settings-page').scrollTop = 0;
+}
+for (const entry of settingsEntries) {
+  entry.querySelector('summary').onclick = event => {
+    event.preventDefault();
+    if (accountBusy) return show('正在更新账户，请稍候。');
+    const next = entry.open ? (settingsWide.matches ? $('notificationPrefs') : null) : entry;
+    selectSettings(next);
+    if (next && !settingsWide.matches) next.scrollIntoView({ block: 'start' });
+  };
+}
+settingsWide.addEventListener('change', () => {
+  if (settingsWide.matches && !$('settingsIndex').querySelector(':scope > details[open]'))
+    selectSettings($('notificationPrefs'));
+});
+$('settings').onclick = $('quickState').onclick = event => {
   oldY = window.scrollY;
+  fileDesk.close();
   $('inbox').hidden = true;
   $('panel').hidden = false;
+  selectSettings($('notificationPrefs'));
+  $('settingsIndex').scrollTop = 0;
   window.scrollTo(0, 0);
+  if (event.currentTarget === $('quickState') && !settingsWide.matches)
+    $('notificationPrefs').scrollIntoView({ block: 'start' });
   $('panelTitle').focus({ preventScroll: true });
   loadPreferences();
   pushState().catch(() => show('正在获取本机订阅状态，请稍后再试。'));
@@ -10924,7 +11259,12 @@ $('back').onclick = () => {
 $('save').onclick = async () => {
   if (mobileDirty()) {
     await mobileSettings(true);
-    if (mobileDirty() || !token) return;
+    if (!token) return;
+    if (mobileDirty()) {
+      selectSettings($('mobile'));
+      $('mobileStatus').scrollIntoView({ block: 'center' });
+      return;
+    }
   }
   if (!dirty() || saving) return;
   if (
@@ -10932,6 +11272,7 @@ $('save').onclick = async () => {
     (!draft.quiet_start || !draft.quiet_end || draft.quiet_start === draft.quiet_end)
   ) {
     show('请选择两个不同的免打扰时间。');
+    if (!$('notificationPrefs').open) selectSettings($('notificationPrefs'));
     $('start').focus();
     return;
   }
@@ -10967,7 +11308,8 @@ $('save').onclick = async () => {
           : '未确认保存成功。请检查网络并重试。';
     prefError(message);
     show(message);
-    if (err.status === 409) window.scrollTo(0, 0);
+    selectSettings($('notificationPrefs'));
+    $('prefError').scrollIntoView({ block: 'center' });
   } finally {
     saving = $prefs.disabled = false;
     setDirty();
